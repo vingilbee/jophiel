@@ -294,6 +294,11 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     # A wake (not a reply to the user's message): nobody is waiting, so she thinks before she decides and speaks.
     if context.wake is not None and reasoning is None and not context.model_override:
         reasoning = settings.wake_mind_reasoning_effort
+    # A typed message of theirs: she thinks a little before she decides what they meant and what to do (2026-11-28,
+    # the user's choice). Voice stays quick: waiting to hear the first word is felt.
+    if (context.wake is None and context.game_event is None and context.nudge is None and not context.voice
+            and reasoning is None and not context.model_override):
+        reasoning = settings.message_mind_reasoning_effort
     if context.desktop is not None and context.desktop_usable and context.game_event is None and context.nudge is None:
         direct_tools.extend(build_desktop_control_tools(context.user_id, turn_id=context.turn_id,
                                                         conversation_id=context.conversation_id,

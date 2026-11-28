@@ -122,6 +122,9 @@ class Settings(BaseSettings):
     # batch). A reply that only talks stays quick. None: no thinking there. Desktop and game efforts win.
     phone_control_reasoning_effort: str | None = "low"
     wake_mind_reasoning_effort: str | None = "low"
+    # Replies to a typed message of theirs: she thinks before she decides what they meant (2026-11-28, the user's
+    # choice; before, these stayed on chat_reasoning_effort "none"). Voice replies stay quick. None: no thinking.
+    message_mind_reasoning_effort: str | None = "low"
     chat_max_tokens: int = 4096
     # Only this many persisted messages are replayed into a live turn. The DB
     # remains the complete transcript; this is the agent's bounded working

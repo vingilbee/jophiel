@@ -446,7 +446,7 @@ Each line is the rule you need while coding. The detail lives in the module docs
 
 **Foundations**
 - **Auth:** server-side sessions, not JWT. An opaque `httpOnly` cookie token; only its SHA-256 hash is stored. Argon2 passwords. Routes under `/api/auth`.
-- **Chatbot:** LangChain `ChatOpenAI` + LangGraph ReAct agent, default `gpt-6-luna` with reasoning off (`CHAT_MODEL`, `VOICE_CHAT_MODEL`, `CHAT_REASONING_EFFORT`). Needs `OPENAI_API_KEY`. Model client and graph are cached, not rebuilt per request.
+- **Chatbot:** LangChain `ChatOpenAI` + LangGraph ReAct agent, default `gpt-6-luna` (`CHAT_MODEL`, `VOICE_CHAT_MODEL`, `CHAT_REASONING_EFFORT`); replies to typed messages think at `low` (`message_mind_reasoning_effort`, Responses API, 2026-11-28), voice replies stay on `none`. Needs `OPENAI_API_KEY`. Model client and graph are cached, not rebuilt per request.
 - **ML:** inference only (training lives in another repo). MacroVision = ZoeDepth + cross-attention ViT + an optional VLM (`qwen` or `openai` backend, only the chosen one loads). Use `get_predictor()`. Weights are gitignored. bitsandbytes is CUDA-only.
 - **Orchestrator + one sub-agent per toolset:** the orchestrator gets one delegation tool per specialist (`app/ai/subagents/registry.py`). Rules the orchestrator must enforce itself go in the spec's `orchestrator_rules`. Adding a toolset = a registry entry + `tools/<name>/config.json`. Exceptions that sit on the orchestrator directly: `look_at_screen`, memory tools, game tools.
 - **MacroVision MCP is mounted, not spawned:** it needs both `mount_macrovision_mcp(app)` and `macrovision_mcp_lifespan()`. Forgetting the second hangs every request.
