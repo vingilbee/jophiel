@@ -75,9 +75,9 @@ Key = Literal["back", "home", "recents", "notifications", "quick_settings"]
 
 REASONS = {
     "no_accessibility": "Jophiel's accessibility service is off on the phone (Android Settings → Accessibility; "
-                        "Samsung turns it off after a crash or reinstall). Ask them to turn it on",
-    "locked": "the phone is locked. Ask them to unlock it (you can't use it while it's locked)",
-    "screen_off": "the phone's screen is off. Ask them to turn it on and unlock it",
+                        "Samsung turns it off after a crash or reinstall); only they can turn it on",
+    "locked": "the phone is locked: you can't use it while it's locked, and only they can unlock it",
+    "screen_off": "the phone's screen is off: only they can turn it on and unlock it",
     "switched_off": "Phone control is switched off in the Jophiel app's settings. That's theirs to change; you can "
                     "ask, never flip it yourself",
     "stale_screen": "that screen is no longer the phone's latest. Call read_phone_screen and act on the new numbers",
@@ -360,7 +360,7 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         battle, a timer, a video): if what they asked isn't finished, keep going in this turn. Waiting on something (a
         download, a page loading)? Read again with wait_ms while they're here. After a turn where you acted on the
         screen you look again a few seconds later, for a few minutes at most; beyond that you can't use their screen
-        on your own, so if it takes longer, say so, and come_back_to it (on="phone") to ask them how it went."""
+        on your own; come_back_to (on="phone") brings you back to it later."""
         if why := stopped():
             return why, None
         control.allowed = True

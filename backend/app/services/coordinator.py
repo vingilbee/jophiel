@@ -947,8 +947,7 @@ def render_wake(info: dict) -> str:
     for p in info.get("awaiting") or ():
         done = f" (done when: {p['done_when']})" if p.get("done_when") else ""
         lines.append(f"Your promise [{p['item'][:8]}] was waiting for this ({p.get('when')}): \"{p['text']}\"{done}. "
-                     "It's owed now: keep it (mark it fulfilled in the reply that does it), or if it can't be kept, "
-                     "say so honestly.")
+                     "It's owed now (it's fulfilled in the reply that keeps it).")
     lines += [f"- {fact}" for fact in info.get("speech_facts") or ()]
     return "\n".join(line for line in lines if line)
 

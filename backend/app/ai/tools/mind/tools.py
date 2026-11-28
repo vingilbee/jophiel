@@ -72,7 +72,7 @@ def build_mind_tools(ev) -> list[BaseTool]:
                 input_versions={})
             if pending is None:
                 return ("Not started: background thinking couldn't be started just now. Nothing is being thought "
-                        "over: don't say it is.")
+                        "over.")
             ev.pending = pending
             mind = next((p for p in pending if p.kind == "mind"), pending[-1])
             return (f"Started [work:{mind.work_id[:8]}] ({mind.status}). You'll be woken with the conclusion; a new "
@@ -107,7 +107,7 @@ def build_mind_tools(ev) -> list[BaseTool]:
         When: exactly one of
           in_seconds: how long from now, in seconds (30 for thirty seconds; at most 60 days);
           at: an exact time: "YYYY-MM-DD HH:MM" in their local time, "HH:MM" for today, or with a UTC offset.
-        The result says the exact time it was kept for: tell them that time, not a rounded one.
+        The result says the exact time it was kept for.
         item: the id in brackets of the promise, intention or question in your working memory it's about, if any:
         closing that item drops this.
         moves: to postpone or re-time something already scheduled (including the one that just woke you), its

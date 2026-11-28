@@ -134,6 +134,6 @@ def render(info: dict) -> str:
              f"What they asked: \"{look.get('text') or '(not kept)'}\"",
              "Your answer is the last thing you said above. You can use their screen in this turn, for what they "
              "asked only: read_phone_screen to see where it's got to. If what they asked isn't finished, carry on. "
-             "If there's something worth telling them, tell them. If it's done or there's nothing to do, "
-             "stay_silent. Their touch or their next words take the phone back at once."]
+             "It's their own screen, in front of them: what happens on it, they can see. Staying silent "
+             "(stay_silent) loses nothing. Their touch or their next words take the phone back at once."]
     return "\n".join(lines)

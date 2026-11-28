@@ -200,7 +200,7 @@ def test_phone_reasons_are_said_plainly(monkeypatch):
     named = tools_by_name(tools)
     assert "you can read it but not act in it" in asyncio.run(named["read_phone_screen"].ainvoke({}))
     assert "Call read_phone_screen and act on the new numbers" in asyncio.run(named["phone_tap"].ainvoke({"n": 3}))
-    assert "Ask them to unlock it" in asyncio.run(named["phone_press"].ainvoke({"key": "back"}))
+    assert "only they can unlock it" in asyncio.run(named["phone_press"].ainvoke({"key": "back"}))
 
 
 def test_an_action_that_happened_before_the_takeover_is_said_to_have_happened(monkeypatch):

@@ -503,8 +503,8 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
 
 def _held_by_check(check) -> str:
     reveals = f" (it would reveal: {'; '.join(check.reveals)})" if check.reveals else ""
-    return (f"Held by the check before sending: {check.why}{reveals}. Nothing was sent. Tell the user what it "
-            "would give away, or send it otherwise if they want.")
+    return (f"Held by the check before sending: {check.why}{reveals}. Nothing was sent. If they "
+            "still want it sent, another way is open.")
 
 
 def build_people_tools(user_id: uuid.UUID, message_id: uuid.UUID | None = None) -> list[BaseTool]:

@@ -513,7 +513,7 @@ def test_her_prompt_says_whether_notifications_reach_her(channel):
     line = phone_notifications.prompt_line(channel.user)
     assert line.startswith("Notifications: shared from their phone") and "reaches you" in line
     prompt = prompts.build_system_prompt(AgentRuntimeContext(channel.user, phone=line))
-    assert "## Their phone" in prompt and "note_commitment" in prompt and "you can; say so plainly" in prompt
+    assert "## Their phone" in prompt and "note_commitment" in prompt and "you can see their notifications" in prompt
     assert "## Their phone" not in prompts.build_system_prompt(AgentRuntimeContext(channel.user))
     post(channel, {"all_removed": True})
     assert phone_notifications.prompt_line(channel.user).startswith("Notifications: not shared right now")
