@@ -207,6 +207,14 @@ def test_edits_are_checked_against_what_the_updater_was_shown():
         _edit("remove", keep="lasting", id="L1"),
         _edit("add", keep="lasting", kind="landmark", text="Signpost by the spawn.")]), next_sitting=2)
     assert moved.world == "START" and not moved.lasting_remove and len(moved.lasting_add) == 1
+    # Controls are the whole place's: still the updater's to fix in another world.
+    with_control = P.Picture(place="Growtopia", world="BUSYFARM", lasting=(
+        P.Entry(id="L1", text="Inventory button, lower right.", kind="control", key="c1"),
+        P.Entry(id="L2", text="World door, far left.", kind="landmark", key="k1")))
+    moved = P.apply(with_control, P.Update(world="START", doing="", where="", edits=[
+        _edit("change", keep="lasting", id="L1", text="Inventory button, lower right, a backpack."),
+        _edit("remove", keep="lasting", id="L2")]), next_sitting=1)
+    assert moved.lasting_change == {"c1": "Inventory button, lower right, a backpack."} and not moved.lasting_remove
     # Full lists refuse adds.
     full = P.Picture(place="x", sitting=tuple(P.Entry(id=f"s{n}", text="t") for n in range(P.SITTING_MAX)))
     assert P.apply(full, P.Update(world="", doing="", where="", edits=[_edit("add", text="one more")]),
@@ -294,21 +302,35 @@ def test_lasting_entries_are_kept_per_place_and_world(db_env, world, monkeypatch
         P.Update(world="BUSYFARM", doing="Farming.", where="On the farm.", edits=[
             _edit("add", keep="lasting", kind="thing", near="L1", text="Chest with seeds, top-left of the farm.")]),
         P.Update(world="START", doing="Visiting.", where="", edits=[
-            _edit("add", keep="lasting", kind="landmark", text="Signpost by the spawn.")]),
+            _edit("add", keep="lasting", kind="landmark", text="Signpost by the spawn."),
+            _edit("add", keep="lasting", kind="control", text="Inventory button, lower right.")]),
+        P.Update(world="BUSYFARM", doing="Back home.", where="By the door.", edits=[]),
+        P.Update(world="START", doing="Visiting again.", where="", edits=[]),
     ]
+    texts = []
     for n, answer in enumerate(answers):
         place_memory.offer(user, "Growtopia", _jpeg(), size=(720, 1600), action="walked → s1", now=10.0 + n)
-        place_memory.run_once(client=client, now=10.0 + n, model=lambda text, images, a=answer: a)
+        place_memory.run_once(client=client, now=10.0 + n,
+                              model=lambda text, images, a=answer: texts.append(text) or a)
     with db_env.db() as db:
         [row] = place_memory.list_places(db, user)
         by_text = {e.text: e for e in row.entries}
         assert {(e.world, e.kind) for e in row.entries} == {("BUSYFARM", "landmark"), ("BUSYFARM", "area"),
-                                                            ("BUSYFARM", "thing"), ("START", "landmark")}
+                                                            ("", "control"), ("BUSYFARM", "thing"),
+                                                            ("START", "landmark")}
+        # Each time she came into a world is counted; the updater reads the counts.
+        assert {k: v["visits"] for k, v in row.worlds.items()} == {"busyfarm": 2, "start": 2}
         # L1 was the newest-seen entry when the second update read the list: the farm area (added last).
         chest = by_text["Chest with seeds, top-left of the farm."]
         assert chest.near_id is not None and db.get(type(chest), chest.near_id).kind in ("area", "landmark")
+    assert "Worlds kept here before: none yet." in texts[0]
+    assert "- BUSYFARM: 1 visit" in texts[2] and "- START: 1 visit" in texts[3]
+    # Back in BUSYFARM: the control kept while she was in START is there too.
+    assert "Inventory button, lower right." in texts[4] and "Signpost by the spawn." not in texts[4]
     picture = place_memory.read(user, "Growtopia")
-    assert picture.world == "START" and [e.text for e in picture.lasting] == ["Signpost by the spawn."]
+    # Another world: the place's controls come with it, the other world's entries don't.
+    assert picture.world == "START" and sorted(e.text for e in picture.lasting) == [
+        "Inventory button, lower right.", "Signpost by the spawn."]
     assert "Kept with what you know of Growtopia, for next time too." == place_memory.keep_in_mind(
         user, "Growtopia", "Sell extra seeds.", lasting=True)
     with db_env.db() as db:

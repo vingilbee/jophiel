@@ -92,6 +92,10 @@ track of; Redis, gone an hour after last use and with her screens' wipe; out of 
 Shown with a place's screens when it changed (lasting entries in full once a turn) and in her moment; her own lines
 via `keep_in_mind`; `/api/practice/places` (+ `/entries/{id}`) and the System page's Learning part.
 Positions: pixels only for controls fixed to the screen, things in the place by what's around them (the reviewer too).
+Worlds of a place (2026-11-28): migration `c9d2e6a4f8b1` (`place_layouts.worlds`). Controls are kept once per place
+(world `''`), only landmarks, areas and things per world; a control says where it is and what it's for, never the
+value it shows. Each time she comes into a world it's counted and the updater reads the counts, so it tells names
+that come back (her village) from one visit (an opponent's base, a match): no app-specific rule.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

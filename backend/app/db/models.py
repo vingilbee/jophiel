@@ -3283,6 +3283,8 @@ class PlaceLayout(Base):
     surface: Mapped[str] = mapped_column(String(16), nullable=False)
     place: Mapped[str] = mapped_column(String(80), nullable=False)
     her_layout: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    # The worlds she came into here, by lowered name: {"name", "visits", "last"} (migration c9d2e6a4f8b1).
+    worlds: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(),
@@ -3294,7 +3296,8 @@ class PlaceLayout(Base):
 class PlaceEntry(Base):
     """One thing she knows of a place that holds next time (migration f5c1a8e3b7d2): a control fixed to the screen,
     a landmark or area of her own village, farm or world, or a thing she saw there (``near`` the landmark or area
-    it's by). Per ``world`` (the name the screens give it; empty when the place has none). Written by the updater
+    it's by). Per ``world`` (the name the screens give it; empty when the place has none, and always for a control:
+controls are the whole place's, migration c9d2e6a4f8b1). Written by the updater
     from her screenshots, as edits; the owner can fix or remove one (/api/practice/places)."""
 
     __tablename__ = "place_entries"
