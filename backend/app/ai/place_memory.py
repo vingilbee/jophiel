@@ -103,7 +103,9 @@ edits to the entries and the three lines (world, doing, where).
   shape, where they sit) as well as the name the screen gives them.
 - world: the name of the world, level or server she's in when it's hers or one she comes back to (her own
   village or farm, a Growtopia world's name, a level number, a server). A name the screen gives someone else's base,
-  a match, an opponent or a player she visits isn't a world: keep the one before. The worlds kept here before, with
+  a match, an opponent or a player she visits isn't a world: keep the one before. Nor is the name of a group she or
+  someone else belongs to (a clan, a guild, a team, shown on one building or beside a player's name): it's a label
+  on a thing, never the place's name. The worlds kept here before, with
   how many times she came into each, show which names come back and which were one visit. Keep the one before when
   this screenshot doesn't show one; empty when the place has none. Lasting entries other than controls belong to
   the world you answer with.
