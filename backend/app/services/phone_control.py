@@ -276,6 +276,9 @@ def wipe(user_id: uuid.UUID | str, *, client: redis.Redis | None = None) -> None
     practice.wipe(user_id, client=client)
     from app.services import place_memory  # and this sitting's pictures of places, with their waiting screenshots
     place_memory.wipe(user_id, client=client)
+    from app.services import strategy  # her plans from those screens, and the strategy reviews waiting on them
+    strategy.wipe(user_id, client=client)
+    strategy.wipe_jobs(user_id, client=client)
     try:
         client.incr(_wipe_key(user_id))
     except redis.RedisError:

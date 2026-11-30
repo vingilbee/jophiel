@@ -122,6 +122,9 @@ class Settings(BaseSettings):
     # batch). A reply that only talks stays quick. None: no thinking there. Desktop and game efforts win.
     phone_control_reasoning_effort: str | None = "low"
     wake_mind_reasoning_effort: str | None = "low"
+    # Replies to a typed message of theirs: she thinks before she decides what they meant (2026-11-28, the user's
+    # choice; before, these stayed on chat_reasoning_effort "none"). Voice replies stay quick. None: no thinking.
+    message_mind_reasoning_effort: str | None = "low"
     chat_max_tokens: int = 4096
     # Only this many persisted messages are replayed into a live turn. The DB
     # remains the complete transcript; this is the agent's bounded working
@@ -571,6 +574,17 @@ class Settings(BaseSettings):
     place_memory_model: str = "gpt-6-luna"
     place_memory_reasoning_effort: str | None = None
     practice_trail_seconds: int = Field(default=6 * 3600, ge=600)
+    # Her planner (services/strategy.py, plan_ahead): one call with no tools before her hands act, always at medium
+    # (the user's decision, 2026-11-28).
+    # A time she gives is a hard timeout; without one it has PLANNER_MAX_SECONDS.
+    planner_model: str = "gpt-6-luna"
+    planner_reasoning_effort: str | None = "medium"
+    planner_max_tokens: int = Field(default=12000, ge=1024)
+    planner_max_seconds: float = Field(default=180.0, ge=10)
+    # Her strategy reviewer (services/strategy.py): after the place review of a stretch of play.
+    strategy_review_model: str = "gpt-6-luna"
+    strategy_review_reasoning_effort: str | None = "medium"
+    strategy_review_max_tokens: int = Field(default=16000, ge=1024)
     strands_decider_url: str = "http://127.0.0.1:8765"
 
     def is_owner(self, email: str | None) -> bool:

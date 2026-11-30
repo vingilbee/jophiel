@@ -42,10 +42,12 @@ from typing import Literal
 from langchain_core.tools import BaseTool, tool
 
 from app.ai.tools.desktop_control.tools import PHONE_ARTIFACT_KEY
-from app.ai.tools import phone_grounding, phone_picture
+from app.ai.messages import refused
+from app.ai.tools import phone_grounding, phone_picture, phone_under
 from app.ai import practice as practice_notes
 from app.ai import place_memory as place_pictures
-from app.services import phone_actions, phone_control, phone_look, place_memory, practice
+from app.ai import strategy as strategy_notes
+from app.services import phone_actions, phone_control, phone_look, place_memory, practice, strategy
 
 log = logging.getLogger(__name__)
 
@@ -53,7 +55,8 @@ MAX_ACTIONS_PER_TURN = 80
 TEXT_CHARS = 4000  # the phone's own cap on typed text
 TOOL_NAMES = ("read_phone_screen", "phone_tap", "phone_long_press", "phone_type", "phone_scroll", "phone_tap_point",
               "phone_tap_points", "phone_swipe", "phone_pinch", "phone_gesture", "phone_press", "end_phone_control",
-              "recent_phone_screens", "keep_phone_note", "phone_zoom", "keep_in_mind")
+              "recent_phone_screens", "keep_phone_note", "phone_zoom", "keep_in_mind", "plan_ahead", "plan_step",
+              "end_plan")
 OPTIONAL_TOOL_NAMES = ("phone_tap_on",)  # offered only with their outside setup (the pointing model's key)
 MAX_FINGERS = 5  # the phone's own cap on fingers in one gesture
 MAX_POINTS = 20  # the phone's own cap on taps in one phone_tap_points
@@ -62,7 +65,8 @@ TAP_GAP_MAX_MS = 1000
 _POINT_TARGET = re.compile(r"\(?\s*(\d{1,5})\s*[, ]\s*(\d{1,5})\s*\)?")
 # The tools whose answers carry a screen: any record of her turn keeps only their first line
 # (services/phone_control.record_line).
-SCREEN_TOOLS = frozenset(TOOL_NAMES + OPTIONAL_TOOL_NAMES) - {"end_phone_control", "keep_phone_note", "keep_in_mind"}
+SCREEN_TOOLS = frozenset(TOOL_NAMES + OPTIONAL_TOOL_NAMES) - {"end_phone_control", "keep_phone_note", "keep_in_mind",
+                                                              "plan_ahead", "plan_step", "end_plan"}
 
 # Her tool for each phone action (the practice trail names the tool she used; phone_tap_on passes its own).
 ACTION_TOOLS = {"read_screen": "read_phone_screen", "tap": "phone_tap", "long_press": "phone_long_press",
@@ -75,9 +79,9 @@ Key = Literal["back", "home", "recents", "notifications", "quick_settings"]
 
 REASONS = {
     "no_accessibility": "Jophiel's accessibility service is off on the phone (Android Settings → Accessibility; "
-                        "Samsung turns it off after a crash or reinstall). Ask them to turn it on",
-    "locked": "the phone is locked. Ask them to unlock it (you can't use it while it's locked)",
-    "screen_off": "the phone's screen is off. Ask them to turn it on and unlock it",
+                        "Samsung turns it off after a crash or reinstall); only they can turn it on",
+    "locked": "the phone is locked: you can't use it while it's locked, and only they can unlock it",
+    "screen_off": "the phone's screen is off: only they can turn it on and unlock it",
     "switched_off": "Phone control is switched off in the Jophiel app's settings. That's theirs to change; you can "
                     "ask, never flip it yourself",
     "stale_screen": "that screen is no longer the phone's latest. Call read_phone_screen and act on the new numbers",
@@ -144,6 +148,12 @@ class PhoneControl:
     watching: dict[str, list[str]] = field(default_factory=dict)  # place -> what she watches for there (read once)
     pictured: dict[str, tuple] = field(default_factory=dict)  # place -> the version of its picture she last saw
     place_seen: dict[str, set] = field(default_factory=dict)  # place -> its lasting entries she read this turn
+    screen_text: str | None = None  # the latest screen as text (what her planner reads beside its picture)
+    looked: str | None = None  # the picture last kept as a look (practice.last_look): not kept twice
+    plan: strategy_notes.LivePlan | None = None  # her plan for the sitting (read once a turn, kept as she marks it)
+    plan_read: bool = False
+    plan_shown: set = field(default_factory=set)  # plan ids shown in full this turn
+    strategies_told: set = field(default_factory=set)  # places whose strategy count she was told this turn
     _finished: bool = False
 
     def note_app(self, screen: dict) -> None:
@@ -168,9 +178,11 @@ class PhoneControl:
     def _finish(self) -> None:
         if self.answered:  # her own finish: this turn's steps are what she did lately, for the turns after it
             phone_control.answered(self.user_id, self.turn)
-        if self.acted and self.picture:  # how the screen stood when her turn ended, for her practice review
+        if self.picture and self.picture is not self.looked:  # how the screen stood when her turn ended, for her reviews
             practice.last_look(self.user_id, self.picture,
-                               caption=f"the screen when this turn of yours ended ({self.place or 'unknown app'})")
+                               caption=f"the screen when a turn of yours ended at {time.strftime('%H:%M:%S')} "
+                                       f"({self.place or 'unknown app'}" + ("" if self.acted else ", a look: you "
+                                                                             "only read the screen") + ")")
         try:
             # The line first: a turn that was cut off is read back from it by the next one (services/chat.py),
             # which can start before the phone answers end_control.
@@ -194,6 +206,15 @@ class PhoneControl:
                                     asked=self.asked, zone=self.zone)
             except Exception:  # noqa: BLE001 - no look again: the turn itself is unaffected
                 log.exception("phone_control: scheduling her look again")
+
+
+def _below_first(text: str, line: str | None) -> str:
+    """Her tool's answer with ``line`` after its first line: the first line is what records of her turn keep
+    (``phone_control.record_line``), and what was under her finger is screen content, never stored."""
+    if not line:
+        return text
+    first, _, rest = (text or "").partition("\n")
+    return f"{first}\n{line}" + (f"\n{rest}" if rest else "")
 
 
 def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, turn_id: uuid.UUID,
@@ -282,6 +303,11 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
                 text += "\n\n" + practice_notes.notes_text(control.place, notes)
                 await asyncio.to_thread(practice.shown, user_id,
                                         [n.id for n in notes[:practice_notes.NOTES_SHOWN]])
+            if control.place not in control.strategies_told:  # that her planner has strategies here, once a turn
+                control.strategies_told.add(control.place)
+                kept = await asyncio.to_thread(practice.strategies_for, user_id, control.place)
+                if kept:
+                    text += "\n\n" + strategy_notes.strategies_hint(control.place, len(kept))
         # What she watches for there (her reviews' lines on mistakes that keep coming back): with every screen, so
         # it sits next to the screen she's deciding on, not 15 screens back with her notes.
         if outcome.screen and control.place:
@@ -289,6 +315,18 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
                 control.watching[control.place] = await asyncio.to_thread(practice.watch_for, user_id, control.place)
             if control.watching[control.place]:
                 text += "\n\n" + practice_notes.watch_text(control.place, control.watching[control.place])
+        # Her plan for the place (plan_ahead): in full with its first screen in a turn, then where she is in it.
+        if outcome.screen and control.place:
+            if not control.plan_read:
+                control.plan_read = True
+                control.plan = await asyncio.to_thread(strategy.current, user_id)
+            plan = control.plan
+            if plan is not None and plan.place == control.place:
+                if plan.id in control.plan_shown:
+                    text += "\n\n" + strategy_notes.plan_reminder(plan)
+                else:
+                    control.plan_shown.add(plan.id)
+                    text += "\n\n" + strategy_notes.plan_text(plan)
         # What she knows of the place (kept from her screenshots there), whenever it changed since she last saw it.
         if outcome.screen and control.place:
             pictured = await asyncio.to_thread(place_memory.read, user_id, control.place)
@@ -322,6 +360,7 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
             control.picture = image["jpeg_base64"] if image else None
             text = phone_control.render(screen, picture=bool(image))
             as_text = phone_control.render(screen, picture=False)
+            control.screen_text = as_text
             phone_control.remember(user_id, screen, as_text)
             phone_control.note_screen(user_id, turn, as_text)
             shown = control.picture  # the phone's own picture stays unmarked (pointing, zoom, her practice)
@@ -360,11 +399,22 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         battle, a timer, a video): if what they asked isn't finished, keep going in this turn. Waiting on something (a
         download, a page loading)? Read again with wait_ms while they're here. After a turn where you acted on the
         screen you look again a few seconds later, for a few minutes at most; beyond that you can't use their screen
-        on your own, so if it takes longer, say so, and come_back_to it (on="phone") to ask them how it went."""
+        on your own; come_back_to (on="phone") brings you back to it later."""
         if why := stopped():
             return why, None
         control.allowed = True
-        return await send("read_screen", {"wait_ms": max(0, min(int(wait_ms or 0), 5000))}, acting=False)
+        text, artifact = await send("read_screen", {"wait_ms": max(0, min(int(wait_ms or 0), 5000))}, acting=False)
+        if control.picture and control.picture is not control.looked:
+            # Watching inside a turn (a battle going on between her drops): each look is a picture for her
+            # reviews, while her hands have a stretch on the trail (practice.last_look; Redis only, wiped as it is).
+            picture, place = control.picture, control.place
+            if await asyncio.to_thread(practice.steps_so_far, user_id) > 0:
+                control.looked = picture
+                await asyncio.to_thread(
+                    practice.last_look, user_id, picture,
+                    caption=f"the screen as you read it at {time.strftime('%H:%M:%S')} ({place or 'unknown app'}, "
+                            "a look: you only read the screen)")
+        return text, artifact
 
     @tool(response_format="content_and_artifact")
     async def phone_tap(n: int, screen: str | None = None) -> tuple[str, dict | None]:
@@ -399,15 +449,30 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
             args["n"] = n
         return await send("scroll", args)
 
+    async def tapped(points, sending) -> tuple[str, dict | None, str | None]:
+        """A tap and, alongside it on the picture it was aimed on, what was under each point (phone_under): the
+        line only when the tap happened."""
+        task = (asyncio.create_task(phone_under.under(control.picture, [tuple(p) for p in points], control.size))
+                if control.picture else None)
+        try:
+            text, artifact = await sending
+        except BaseException:
+            if task is not None:
+                task.cancel()
+            raise
+        line = await task if task is not None else None
+        return text, artifact, (line if line and text and not refused(text) and not control.taken_over else None)
+
     @tool(response_format="content_and_artifact")
     async def phone_tap_point(x: int, y: int, screen: str | None = None) -> tuple[str, dict | None]:
         """Tap a point of the phone screen's picture (its pixels), for something with no number: a spot on a map, a
         game, an unlabeled custom view. Use a number whenever there is one: a point can miss. When the picture has a
         coordinate grid, read the point off its labelled lines rather than guessing it. For something small or
         crowded, phone_zoom on it first and read the point off the zoom's finer grid. The picture after it marks
-        where your finger went. screen: whose picture
+        where your finger went, and the answer says what was under it. screen: whose picture
         (default the latest). Answers with the screen after it."""
-        return await send("tap_point", {"screen": screen_from(screen), "x": x, "y": y})
+        text, artifact, line = await tapped([(x, y)], send("tap_point", {"screen": screen_from(screen), "x": x, "y": y}))
+        return _below_first(text, line), artifact
 
     @tool(response_format="content_and_artifact")
     async def phone_tap_on(targets: list[str], gap_ms: int = 150) -> tuple[str, dict | None]:
@@ -421,7 +486,8 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         point of the picture as "x,y" (its pixels, like phone_tap_points): tapped exactly there, no model asked.
         targets: 1 to 20, found at once on the same picture, then tapped in order gap_ms apart (0 to 1000) in one
         step: the phone looks only after the last. If any can't be found or a point is off the picture, nothing is
-        tapped. If one missed (the screen after it shows), describe it differently, or give its point."""
+        tapped. The answer says what was under each point when it was tapped. If one missed (the screen after it
+        shows), describe it differently, or give its point."""
         if why := stopped():
             return why, None
         targets = [" ".join(str(t).split()) for t in targets or []]
@@ -448,15 +514,16 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         said = "; ".join(targets)
         aims = [{"said": t, "at": p} for t, p in zip(targets, points)]
         if len(points) == 1:
-            text, artifact = await send("tap_point", {"screen": screen_from(None), "x": points[0][0],
-                                                      "y": points[0][1]}, tool_name="phone_tap_on", said=said, aims=aims)
+            sending = send("tap_point", {"screen": screen_from(None), "x": points[0][0], "y": points[0][1]},
+                           tool_name="phone_tap_on", said=said, aims=aims)
         else:
-            text, artifact = await send("tap_points", {"screen": screen_from(None), "points": points,
-                                                       "gap_ms": max(0, min(int(gap_ms or 0), TAP_GAP_MAX_MS))},
-                                        tool_name="phone_tap_on", said=said, aims=aims)
+            sending = send("tap_points", {"screen": screen_from(None), "points": points,
+                                          "gap_ms": max(0, min(int(gap_ms or 0), TAP_GAP_MAX_MS))},
+                           tool_name="phone_tap_on", said=said, aims=aims)
+        text, artifact, line = await tapped(points, sending)
         where = "; ".join(f"{x},{y}" if _POINT_TARGET.fullmatch(t) else f"“{t[:80]}” at {x},{y}"
                           for t, (x, y) in zip(targets, points))
-        return f"Pointed and tapped, in order: {where}.\n{text}", artifact
+        return _below_first(f"Pointed and tapped, in order: {where}.\n{text}", line), artifact
 
     @tool(response_format="content_and_artifact")
     async def phone_tap_points(points: list[list[int]], gap_ms: int = 150,
@@ -465,11 +532,13 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         in one step: the phone doesn't wait or look between them, only after the last. For a game where several
         quick taps go together (troops along an edge, a spell then where it lands). points: [x, y] each, 1 to 20,
         tapped in order. Any point off the picture and none is tapped. screen: whose picture (default the latest).
-        Answers with the screen after the last tap."""
+        Answers with what was under each point and the screen after the last tap."""
         if not 1 <= len(points or []) <= MAX_POINTS or any(len(p) != 2 for p in points):
             return f"Not done: give 1 to {MAX_POINTS} points, each as [x, y].", None
-        return await send("tap_points", {"screen": screen_from(screen), "points": [[int(v) for v in p] for p in points],
-                                         "gap_ms": max(0, min(int(gap_ms or 0), TAP_GAP_MAX_MS))})
+        ints = [[int(v) for v in p] for p in points]
+        text, artifact, line = await tapped(ints, send("tap_points", {
+            "screen": screen_from(screen), "points": ints, "gap_ms": max(0, min(int(gap_ms or 0), TAP_GAP_MAX_MS))}))
+        return _below_first(text, line), artifact
 
     @tool(response_format="content_and_artifact")
     async def phone_swipe(x1: int, y1: int, x2: int, y2: int, ms: int = 300,
@@ -570,30 +639,36 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
                                            "label": f"Zoom of phone screen {control.latest}"}}
 
     @tool
-    async def keep_phone_note(app: str, note: str, replaces: list[str] | None = None) -> str:
-        """Keep a note the user gave you about using an app or game on their phone ("in Clash of Clans, drop the
-        Warden last"), in their words: you'll read it with the screen whenever that app is in front, beside the
-        notes you keep from your own practice there (those are kept for you after you use the phone). app: as the
-        screen names it. One concrete thing per note; about the app or game, never about the conversation.
-        replaces: when the user already has notes for this app, the ids of the ones this note replaces (a note
-        that changes or repeats one of theirs replaces it), or [] when it's a separate thing. Leave it out the
-        first time: if they have notes there, you're shown them with their ids to decide."""
+    async def keep_phone_note(app: str, note: str, replaces: list[str] | None = None,
+                              kind: Literal["tool", "strategy"] = "tool") -> str:
+        """Keep a note the user gave you about an app or game on their phone, in their words. kind: "tool" for how
+        to use your hands there ("tap the troop card before the map"): you read it with the screen whenever that app
+        is in front. "strategy" for how to play there ("against a Town Hall in the middle, Dragon Duke at a top
+        corner first"): free text, read by your planner whenever you plan_ahead there. Your own notes of both kinds
+        are kept for you after you use the phone. app: as the screen names it. One concrete thing per note; about
+        the app or game, never about the conversation. replaces: when the user already has notes of that kind for
+        this app, the ids of the ones this note replaces (a note that changes or repeats one of theirs replaces
+        it), or [] when it's a separate thing. Leave it out the first time: if they have notes there, you're shown
+        them with their ids to decide."""
         def keep() -> str:
             from app.db.session import SessionLocal
             with SessionLocal() as db:
-                theirs = practice.user_notes(db, user_id, app)
+                theirs = practice.user_notes(db, user_id, app, kind=kind)
                 if theirs and replaces is None:
                     listed = "\n".join(f"- {r.id}: {r.text}" for r in theirs)
                     return (f"Not kept yet: the user already has {len(theirs)} note(s) for {app}:\n{listed}\n"
                             "Call keep_phone_note again with replaces: the ids of the ones this note replaces "
                             "(it changes or repeats them), or [] if it's a separate thing.")
                 try:
-                    practice.keep_user_note(db, user_id, place=app, text=note, replaces=replaces)
+                    practice.keep_user_note(db, user_id, place=app, text=note, replaces=replaces, kind=kind)
                 except ValueError as exc:
                     return f"Not kept: {exc}."
                 db.commit()
             control.noted.pop(" ".join(app.split())[:80], None)
+            control.strategies_told.discard(" ".join(app.split())[:80])
             gone = f" (replacing {len(replaces)})" if replaces else ""
+            if kind == "strategy":
+                return f"Kept{gone}: your planner reads it whenever you plan_ahead in {app}."
             return f"Kept{gone}: you'll read it whenever {app} is in front."
         return await asyncio.to_thread(keep)
 
@@ -612,9 +687,55 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         control.pictured.pop(place, None)
         return kept
 
+    @tool
+    async def plan_ahead(goal: str) -> str:
+        """Think a plan through before your hands act in the app or game in front: a planner with no tools looks
+        at the newest picture of the screen and your strategy notes for that place (the user's and yours) and
+        answers with steps in order, what to do if things go differently, and which notes it used. Your hands wait
+        while it thinks; nothing happens on the phone. goal: what the plan is for, in your words, with anything the
+        user asked for it. It takes what it needs: there's no deadline to give it. The plan stays
+        with that place's screens for an hour, in your next turns too: plan_step marks a step done or skipped,
+        end_plan leaves it, a new plan_ahead replaces it."""
+        if why := stopped():
+            return why
+        if not control.allowed or not control.picture or not control.place:
+            return "Not done: there's no picture of the screen to plan from. Call read_phone_screen first."
+        words = " ".join((goal or "").split())
+        if not words:
+            return "Not done: say what the plan is for."
+        plan, said = await strategy.make_plan(user_id, place=control.place, goal=words, budget=None,
+                                              picture_b64=control.picture, size=control.size,
+                                              screen_text=control.screen_text, asked=asked)
+        if plan is not None:
+            control.plan, control.plan_read = plan, True
+            control.plan_shown.add(plan.id)
+        if await asyncio.to_thread(phone_control.superseded, user_id, turn):
+            said += "\n(This turn was taken over while it planned: the plan is kept for your next turn.)"
+        return said
+
+    @tool
+    async def plan_step(step: int, status: Literal["done", "skipped"], why: str = "") -> str:
+        """Mark a step of your plan: done when your hands did it, skipped when you didn't (why: a few words, what
+        made you leave it). The plan's next step is the first one not marked."""
+        plan, said = await asyncio.to_thread(strategy.mark, user_id, step, status, why)
+        if plan is not None:
+            control.plan, control.plan_read = plan, True
+        return said
+
+    @tool
+    async def end_plan(why: str = "") -> str:
+        """Leave your plan (it's done, or it no longer fits what's on the screen). why: a few words."""
+        said = await asyncio.to_thread(strategy.end, user_id, why)
+        control.plan, control.plan_read = None, True
+        return said
+
+    times = strategy.recent_times(user_id)
+    if times:  # a fact from its own trace, oldest first: how long it took, never a rule about what to give it
+        plan_ahead.description += f" Your planner's latest times, oldest first: {times}."
     tools: list[BaseTool] = [read_phone_screen, phone_tap, phone_long_press, phone_type, phone_scroll,
                              phone_tap_point, phone_tap_points, phone_swipe, phone_pinch, phone_gesture, phone_press, phone_zoom,
-                             end_phone_control, recent_phone_screens, keep_phone_note, keep_in_mind]
+                             end_phone_control, recent_phone_screens, keep_phone_note, keep_in_mind, plan_ahead,
+                             plan_step, end_plan]
     if phone_grounding.available():  # outside setup: the pointing model's key
         tools.insert(6, phone_tap_on)
     return tools, control

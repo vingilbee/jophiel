@@ -19,6 +19,13 @@ kept narrow:
 - Never on a wake someone else's words caused (``third_party``): those never reach a reply turn's phone either.
 - The phone's own refusals still stand (locked, screen off, her own app), and the newest turn wins on both sides,
   so the user's words or touch stop her at once.
+
+Her own looks (2026-11-29, the owner's decision): code's look comes 10 s after a turn whose hands acted, and none
+after one that only read (a battle with nothing left to deploy). When she chooses the time herself with
+``come_back_to(on="phone")`` on a turn that has their screen for their message, that wake is a look too (``own``):
+the same message, the same window, the same checks, made when she sets it and again when it comes due. Past the
+window or after a newer message of theirs it still wakes her, without the screen (``screen_for``). Code's next look
+never replaces hers.
 """
 from __future__ import annotations
 
@@ -67,7 +74,50 @@ def _still_theirs(db, conversation_id: uuid.UUID, message: ChatMessage, now: dat
 
 
 def is_look(inp: dict | None) -> bool:
-    return str((inp or {}).get("origin") or "").startswith(f"{ORIGIN}:")
+    return str((inp or {}).get("origin") or "").startswith(f"{ORIGIN}:") or is_own(inp)
+
+
+def is_own(inp: dict | None) -> bool:
+    """A look whose time she chose (come_back_to on the phone), not code's."""
+    return bool(((inp or {}).get("look") or {}).get("own"))
+
+
+def own_look(db, work: CoordinatorWork, *, asked: uuid.UUID, turn: str | None,
+             now: datetime | None = None) -> bool:
+    """She chose to come back to their phone on a turn that has their screen for ``asked``: the wake carries that
+    message as a look of her own, if its window is still open when it comes due and they haven't written since.
+    True when it does (the caller tells her either way)."""
+    now = now or _now()
+    message = _asked(db, asked)
+    due = (work.input or {}).get("due_at")
+    try:
+        ahead = max(0.0, (datetime.fromisoformat(due) - now).total_seconds()) if due else 0.0
+    except (TypeError, ValueError):
+        ahead = 0.0
+    if message is None or (work.input or {}).get("third_party") or (work.input or {}).get("phone_follow_up") \
+            or not _still_theirs(db, work.conversation_id, message, now, ahead=ahead):
+        if is_own(work.input):  # moved past the window: it comes back without the screen
+            work.input = {k: v for k, v in (work.input or {}).items() if k != "look"}
+        return False
+    work.input = {**(work.input or {}), "look": {
+        "asked": str(asked), "turn": turn, "own": True, "ended_at": now.isoformat(),
+        "text": " ".join((message.content or "").split())[:ASKED_CHARS]}}
+    return True
+
+
+def screen_for(info: dict | None) -> uuid.UUID | None:
+    """The user's message a wake may use their screen for: code's look (checked at dispatch) or hers, checked here
+    as it comes due. None: no screen."""
+    inp = (info or {}).get("input")
+    asked = asked_of(inp)
+    if asked is None or not is_own(inp):
+        return asked
+    try:
+        with SessionLocal() as db:
+            work = db.get(CoordinatorWork, uuid.UUID(str((info or {}).get("work_id"))))
+            return asked if work is not None and valid(db, work) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def schedule(*, user_id: uuid.UUID, conversation_id: uuid.UUID, turn: str, asked: uuid.UUID,
@@ -90,7 +140,7 @@ def schedule(*, user_id: uuid.UUID, conversation_id: uuid.UUID, turn: str, asked
                  cancellation_generation=CoordinatorWork.cancellation_generation + 1))
         work = coordinator.schedule_wake(
             db, user_id=user_id, conversation_id=conversation_id, zone=zone, asked_by="mind",
-            about="Look at their phone again: is what they asked finished?",
+            about="Look at their phone again, where you left it.",
             due_at=now + timedelta(seconds=LOOK_SECONDS), origin=f"{ORIGIN}:{turn}", origin_message=asked)
         work.input = {**work.input, "look": {"asked": str(asked), "turn": turn, "ended_at": now.isoformat(),
                                              "text": " ".join((message.content or "").split())[:ASKED_CHARS]}}
@@ -129,11 +179,23 @@ def render(info: dict) -> str:
         when = f"{ago} s ago"
     except (KeyError, TypeError, ValueError):
         when = "a moment ago"
-    lines = [f"[wake:{str(info.get('work_id') or '')[:8]}] Your turn using their phone's screen ended {when}; you're "
-             "looking again (code woke you for this, nobody asked).",
-             f"What they asked: \"{look.get('text') or '(not kept)'}\"",
-             "Your answer is the last thing you said above. You can use their screen in this turn, for what they "
-             "asked only: read_phone_screen to see where it's got to. If what they asked isn't finished, carry on. "
-             "If there's something worth telling them, tell them. If it's done or there's nothing to do, "
-             "stay_silent. Their touch or their next words take the phone back at once."]
+    if look.get("own"):
+        if screen_for(info) is None:
+            head = [f"[wake:{str(info.get('work_id') or '')[:8]}] came due: something you chose to come back to.",
+                    f"What you wrote when you set it: {inp.get('about')}",
+                    f"What they asked: \"{look.get('text') or '(not kept)'}\"",
+                    "Their screen isn't yours in this turn: they wrote since, or it's past "
+                    f"{int(WINDOW_SECONDS // 60)} min from what they asked."]
+            return "\n".join(head)
+        lines = [f"[wake:{str(info.get('work_id') or '')[:8]}] came due: you chose to come back to their phone "
+                 f"(set {when}).", f"What you wrote when you set it: {inp.get('about')}"]
+    else:
+        lines = [f"[wake:{str(info.get('work_id') or '')[:8]}] You were on their phone until {when}; code woke "
+                 "you to look again (nobody asked)."]
+    lines += [f"It started from their message: \"{look.get('text') or '(not kept)'}\"",
+              "Your last message above is the last they heard from you: what's in it, they know. You can use "
+              "their screen in this turn for that same thing: read_phone_screen shows it as it is now, and if "
+              "you're in the middle of it, you can carry on. They're looking at the same screen: what happens "
+              "on it, they see as it happens. Staying silent (stay_silent) loses nothing. Their touch or their "
+              "next words take the phone back at once."]
     return "\n".join(lines)

@@ -274,15 +274,15 @@ def begin(ev, action: str, detail: dict) -> uuid.UUID | str:
         if tried >= MAX_PER_CHANGE:
             db.commit()
             return (f"Not done: you've tried {tried} times for this already and it still isn't as they asked; "
-                    "nothing more was sent. Don't claim it worked: tell them what you tried and what you couldn't do.")
+                    "nothing more was sent, and no more tries are left for this change.")
         hour = db.scalar(select(func.count()).select_from(FollowThroughAttempt).where(
             FollowThroughAttempt.user_id == ev.user_id, FollowThroughAttempt.item_id == entry.id,
             FollowThroughAttempt.issued_at > now - timedelta(hours=1),
             FollowThroughAttempt.status != "cancelled")) or 0
         if hour >= MAX_PER_HOUR:
             db.commit()
-            return (f"Not done: {hour} tries for this in the last hour; nothing more was sent. Tell them it keeps "
-                    "happening and ask whether they still want it.")
+            return (f"Not done: {hour} tries for this in the last hour; nothing more was sent, and no more will be "
+                    "this hour.")
         row = FollowThroughAttempt(
             id=uuid.uuid4(), user_id=ev.user_id, item_id=entry.id, conversation_id=ev.conversation_id,
             transition=episode, wake_work_id=uuid.UUID(str(ev.wake_work_id)) if ev.wake_work_id else None,
@@ -382,7 +382,7 @@ def finish(ev, attempt_id: uuid.UUID, status: str, text: str) -> str:
             db.commit()
             left = MAX_PER_CHANGE - _tried(db, row)
             return (f"Attempt {ref} failed: the device didn't do it. It isn't done; {left} more "
-                    f"{'try' if left == 1 else 'tries'} for this change. If there's no way, tell them.")
+                    f"{'try' if left == 1 else 'tries'} for this change.")
         if row.observe is None and status == "done":
             row.status, row.settled_at, row.settled_reason = "achieved", now, "the device's own answer confirms it"
             db.commit()
@@ -390,10 +390,12 @@ def finish(ev, attempt_id: uuid.UUID, status: str, text: str) -> str:
         row.status = "pending"
         work = _schedule_check(db, row, ev)
         db.commit()
-        took = "took the command" if status == "done" else "may or may not have done it (no answer yet)"
+        took = (f"did it (\"{row.result}\")" if status == "done"
+                else "may or may not have done it (no answer yet)")
         when = f"A check wakes you in {CHECK_DELAYS[0]} s" if work is not None else "No check could be scheduled"
-        return (f"Attempt {ref}: the device {took}, but that isn't the result. {when} to read a fresh report of "
-                f"{row.observe or 'its state'}; until then nothing more is sent for this, and don't say it worked.")
+        return (f"Attempt {ref}: the device {took}. What it changed shows only in a fresh report of "
+                f"{row.observe or 'its state'}, not known yet. {when} to read it; until then nothing more is sent "
+                "for this.")
 
 
 def _late_answer(db, row: FollowThroughAttempt, status: str, text: str, now: datetime) -> str:
@@ -642,9 +644,9 @@ def settle(ev, attempt: str, outcome: str, evidence: str) -> str:
         return ("Settled: achieved. The promise itself stays as it is (open while it still holds; update_item "
                 "when it's done or they let it go).")
     if outcome == "not_achieved":
-        return (f"Settled: not achieved. {left} more {'try' if left == 1 else 'tries'} for this change; if your tools "
-                "can't do it, tell them what you couldn't do.")
-    return "Settled: unresolved. Don't say it worked; nothing more follows from this attempt unless you act again."
+        return f"Settled: not achieved. {left} more {'try' if left == 1 else 'tries'} for this change."
+    return ("Settled: unresolved: whether it worked isn't known. Nothing more follows from this attempt unless you "
+            "act again.")
 
 
 # --------------------------------------------------------------------------- #
@@ -706,9 +708,7 @@ def render(follow: Follow, extra_lines: list[str]) -> list[str]:
             "if it's already as they want, do nothing (stay_silent). Otherwise do what your tools here allow. A "
             "command the device takes isn't the result: only a fresh report is. Judge a pending attempt with "
             "settle_attempt only on a fresh report (achieved / not_achieved, or unresolved when it can't tell); "
-            "without one, leave it pending for its check. If your tools "
-            "can't do what they asked, tell them so instead of trying something else. Never say it worked without a "
-            "fresh report showing it."]
+            "without one, leave it pending for its check. Whether it worked is known only from a fresh report."]
 
 
 def item_closed(db, entry: WorkingItem) -> int:

@@ -629,7 +629,7 @@ def schedule_wake(db, *, user_id: uuid.UUID, conversation_id: uuid.UUID, about: 
         chain = old.get("chain") or str(moves.id)
         inherited = {k: old.get(k) for k in ("purpose", "asked_by", "origin_message", "origin", "their_urgency",
                                              "first_scheduled_at", "item", "channel_identity_id", "third_party",
-                                             "phone_follow_up", "on", *FOLLOW_KEYS)}
+                                             "phone_follow_up", "on", "look", *FOLLOW_KEYS)}
         revisions = list(old.get("revisions") or [])
         # A follow-up with someone on the phone keeps its recipient through every revision: the same intention never
         # moves to another person or conversation (a new one is a new come_back_to).
@@ -671,6 +671,8 @@ def schedule_wake(db, *, user_id: uuid.UUID, conversation_id: uuid.UUID, about: 
                or inherited.get("channel_identity_id"),
                "moved": moved, "revisions": revisions[-12:],
                **({"phone_follow_up": phone_follow_up} if phone_follow_up else {}),
+               # A look moved stays a look (services/phone_look.py; whether it still has the screen is checked).
+               **({"look": inherited["look"]} if inherited.get("look") else {}),
                **({"on": on or inherited.get("on"), "delay_s": max(0.0, (due_at - now).total_seconds()),
                    "since": now.isoformat(), "resets": 0}
                   if (on or inherited.get("on")) in ON_BODIES else {}),
@@ -847,8 +849,9 @@ def follow_up_still_valid(work_id: uuid.UUID) -> tuple[bool, dict | None]:
             if not autonomous_speech.valid(db, work):
                 return False, None
         from app.services import phone_look
-        if phone_look.is_look(work.input) and not phone_look.valid(db, work):
+        if phone_look.is_look(work.input) and not phone_look.is_own(work.input) and not phone_look.valid(db, work):
             return False, None  # their window closed or they wrote since: their new turn holds the phone
+        # (A look she chose herself still wakes her then, without the screen: phone_look.screen_for.)
         trigger = _trigger(db, work)
         promised = awaiting(db, work)
         if work.kind != "wake" and trigger is not None and trigger.conversation_sequence is not None \
@@ -947,8 +950,7 @@ def render_wake(info: dict) -> str:
     for p in info.get("awaiting") or ():
         done = f" (done when: {p['done_when']})" if p.get("done_when") else ""
         lines.append(f"Your promise [{p['item'][:8]}] was waiting for this ({p.get('when')}): \"{p['text']}\"{done}. "
-                     "It's owed now: keep it (mark it fulfilled in the reply that does it), or if it can't be kept, "
-                     "say so honestly.")
+                     "It's owed now (it's fulfilled in the reply that keeps it).")
     lines += [f"- {fact}" for fact in info.get("speech_facts") or ()]
     return "\n".join(line for line in lines if line)
 

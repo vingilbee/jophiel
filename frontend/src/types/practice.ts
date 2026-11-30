@@ -1,11 +1,15 @@
 /** Her practice notes: what she learned using her tools, per app (backend services/practice.py). */
 export type PracticeNoteStatus = 'known' | 'to_try'
+/** tool: how to use her hands in a place (read with the screen); strategy: how to play there (read by her planner). */
+export type PracticeNoteKind = 'tool' | 'strategy' | 'thing'
 
 export interface PracticeNote {
   id: string
   surface: string
   place: string
   tool: string | null
+  kind: PracticeNoteKind
+  basis?: 'seen' | 'general'
   status: PracticeNoteStatus
   source: 'practice' | 'user'
   text: string

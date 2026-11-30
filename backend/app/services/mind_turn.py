@@ -58,6 +58,7 @@ class Evaluation:
     zone: str | None = None
     user_name: str | None = None
     wake: dict[str, Any] | None = None  # coordinator.follow_up_still_valid's info, for a wake
+    phone_asked: uuid.UUID | None = None  # this turn has their screen for this message of theirs (phone_look)
     # Memory, checked once for this moment.
     recall_turn: recall_references.TurnRecall | None = None
     memory_status: str = "not_searched"  # matched / partial / no_match / failed / not_searched
@@ -207,6 +208,11 @@ _SEARCH_WORDS = {
 _WORK_WORDS = {"queued": "queued, not started yet", "waiting_for_memory": "waiting for a memory lookup",
                "running": "under way"}
 
+
+
+def _refused(action: dict) -> bool:
+    from app.ai.messages import refused
+    return refused(str(action.get("result") or ""))
 
 def _ago(seconds: float) -> str:
     seconds = abs(seconds)
@@ -684,6 +690,9 @@ def finish(ev: Evaluation | None, *, outcome: str, reply: str, assistant_message
                                                  .encode()).hexdigest()[:16],
                        "tool_calls": turn.tool_calls if turn is not None else 0},
             "tools": [a.get("tool") for a in ev.actions],
+            # Her tool calls that didn't do what she asked: what she asked (never typed text) and the answer.
+            "refused": [{"tool": a.get("tool"), "args": a.get("args"), "result": a.get("result")}
+                        for a in ev.actions if _refused(a)],
             "did": {"silent": ev.silent is not None, "spoke": spoke,
                     "thinking_started": [p.work_id for p in ev.pending], "scheduled": list(ev.scheduled),
                     "moved": [d["from"] for d in ev.deferred],

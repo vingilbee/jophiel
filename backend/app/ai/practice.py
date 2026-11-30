@@ -65,6 +65,7 @@ class Note:
     history: list[dict] = field(default_factory=list)  # earlier versions, newest first: {"text", "at", ...}
     had: bool = False  # in front of her during the stretch being reviewed
     pinned: bool = False  # the user pinned it: a review never rewrites or removes it
+    basis: str = "seen"  # seen (play, screens, the user) or general (what the model knows of the game, thing notes)
 
     @property
     def fixed(self) -> bool:
@@ -113,6 +114,7 @@ class Stretch:
     notes: list[Note] = field(default_factory=list)  # her notes for the places in this stretch
     past: list[Past] = field(default_factory=list)  # earlier reviews of these places, newest first
     watch: dict[str, list[str]] = field(default_factory=dict)  # place -> what she watches for there now
+    plans: list[str] = field(default_factory=list)  # her plans in this stretch, as text (app/ai/strategy.py)
 
 
 class NoteChange(BaseModel):
@@ -148,6 +150,9 @@ class Unwatch(BaseModel):
 class Review(BaseModel):
     # Field order is the order the model writes them in: it looks back before it changes any note.
     summary: str = Field(description="one or two sentences: what she was doing and how it went with her tools")
+    play: bool = Field(False, description="true when this stretch was play where strategy matters (an attack, a "
+                                          "match, a level, a puzzle), not only getting around an app: your "
+                                          "strategy review looks at it next")
     result: str = Field("", description="how the task ended, as the screens show it, in a few words (\"57%, one "
                                         "star, victory\"; \"ended before the result screen\"); empty when there's "
                                         "no outcome to see. A fact for the record only: it never decides how "
@@ -352,6 +357,9 @@ def render_stretch(stretch: Stretch) -> str:
             if p.user_notes:
                 line += f" The user's advice: {_cut(p.user_notes, 300)}"
             out.append(line)
+    if stretch.plans:
+        out.append("Your plans in this stretch (made before acting; the steps you marked done or skipped, and where):")
+        out += stretch.plans
     watching = [(p, lines) for p, lines in sorted(stretch.watch.items()) if lines]
     if watching:
         out.append("What you watch for now (you saw it with every screen there):")

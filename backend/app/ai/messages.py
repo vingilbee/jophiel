@@ -52,3 +52,9 @@ def extract_text(content: Any) -> str:
                 parts.append(block.get("text", ""))
         return "".join(parts)
     return ""
+
+
+def refused(result: str) -> bool:
+    """A tool's answer that it didn't do what she asked (her tools' own wording: "Not done: ..." / "Failed: ...")."""
+    head = (result or "").lstrip()[:12].lower()
+    return head.startswith(("not done", "failed"))

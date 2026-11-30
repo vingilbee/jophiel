@@ -10,7 +10,8 @@
   (every entry with an id), her own lines, the actions, the screenshot it saw last time and the newest one (with
   where she aimed drawn on). It answers with edits (``app/ai/place_memory.apply`` checks them): this sitting's
   lines and entries go in Redis (forgotten ``NOW_SECONDS`` after the place was last used), lasting entries in
-  ``place_entries`` under the place's ``place_layouts`` row, per world. Screenshots are never stored: the newest
+  ``place_entries`` under the place's ``place_layouts`` row (controls once for the place, the rest per world;
+  each time she comes into a world it's counted in ``place_layouts.worlds``, which the updater reads). Screenshots are never stored: the newest
   waits at most ``PENDING_SECONDS`` and, once read, is kept that long again only as the next update's "before".
 - **Her own lines** (``keep_in_mind``): beside this sitting (Redis) or the place (``place_layouts.her_layout``);
   never rewritten by the updater.
@@ -34,7 +35,7 @@ import uuid
 from datetime import datetime, timezone
 
 import redis
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.ai import place_memory as P
@@ -138,8 +139,10 @@ def _layout_row(db: Session, user_id, surface: str, place: str) -> PlaceLayout |
 def _lasting_rows(db: Session, row: PlaceLayout | None, world: str) -> list[PlaceEntry]:
     if row is None or row.id is None:
         return []
+    # The place's controls (one set, whatever world) and this world's entries.
     return list(db.scalars(select(PlaceEntry).where(
-        PlaceEntry.place_id == row.id, func.lower(PlaceEntry.world) == world.lower(),
+        PlaceEntry.place_id == row.id,
+        or_(PlaceEntry.kind == "control", func.lower(PlaceEntry.world) == world.lower()),
     ).order_by(PlaceEntry.seen_at.desc(), PlaceEntry.created_at.desc()).limit(P.LASTING_MAX)))
 
 
@@ -177,7 +180,29 @@ def _picture(db: Session, client, user_id, surface: str, place: str, epoch: int 
     return P.Picture(place=row.place if row else place, world=world, doing=str(state.get("doing") or ""),
                      where=str(state.get("where") or ""), sitting=sitting, lasting=lasting,
                      her_now=part.get("her", ""), her_layout=row.her_layout if row else "",
-                     now_at=float(part["at"]) if part.get("at") else None)
+                     now_at=float(part["at"]) if part.get("at") else None, worlds=_worlds(row))
+
+
+def _worlds(row: PlaceLayout | None) -> tuple[P.World, ...]:
+    kept = (getattr(row, "worlds", None) or {}) if row is not None else {}
+    out = []
+    for value in kept.values() if isinstance(kept, dict) else ():
+        if isinstance(value, dict) and value.get("name"):
+            out.append(P.World(name=str(value["name"]), visits=int(value.get("visits") or 1),
+                               last=float(value["last"]) if value.get("last") is not None else None))
+    return tuple(out)
+
+
+def _entered(row: PlaceLayout, world: str, now: float) -> None:
+    """She came into a world of this place: counted, the least recently entered dropped past WORLDS_KEPT."""
+    kept = dict(row.worlds or {})
+    key = world.lower()
+    was = kept.get(key) if isinstance(kept.get(key), dict) else {}
+    kept[key] = {"name": world, "visits": int(was.get("visits") or 0) + 1, "last": now}
+    if len(kept) > P.WORLDS_KEPT:
+        for old in sorted(kept, key=lambda k: float(kept[k].get("last") or 0))[:len(kept) - P.WORLDS_KEPT]:
+            del kept[old]
+    row.worlds = kept  # a new dict: the JSONB change is seen
 
 
 def read(user_id: uuid.UUID | str, place: str | None, *, surface: str = "phone") -> P.Picture | None:
@@ -369,7 +394,7 @@ def _update_place(client: redis.Redis, member: str, model) -> bool:
         with SessionLocal() as db:
             before = _picture(db, client, user_id, surface, place, epoch)
             text = P.update_text(before, list(record.get("actions") or []), size=size, caption=caption,
-                                 had_before=before_jpeg is not None)
+                                 had_before=before_jpeg is not None, now=time.time())
             update = model(text, ([before_jpeg] if before_jpeg else []) + [newest])
             state = _state(_now_part(client, user_id, surface, place, epoch))
             applied = P.apply(before, update, next_sitting=int(state.get("next") or 1))
@@ -401,11 +426,17 @@ def _update_place(client: redis.Redis, member: str, model) -> bool:
 
 
 def _apply_lasting(db: Session, user_id, surface: str, place: str, before: P.Picture, applied: P.Applied) -> dict:
-    """The lasting edits written to place_entries (under the place's header row). Returns counts for the trace."""
+    """The lasting edits written to place_entries (under the place's header row), and her coming into a world
+    counted. Returns counts for the trace."""
     counts = {"added": 0, "changed": 0, "removed": 0}
-    if not (applied.lasting_add or applied.lasting_change or applied.lasting_remove):
+    entered = bool(applied.world) and applied.world.lower() != before.world.lower()
+    if not (applied.lasting_add or applied.lasting_change or applied.lasting_remove or entered):
         return counts
     row = _header(db, user_id, surface, place)
+    if entered:
+        _entered(row, applied.world, time.time())
+    if not (applied.lasting_add or applied.lasting_change or applied.lasting_remove):
+        return counts
     now = datetime.now(timezone.utc)
     keys = {e.id: e.key for e in before.lasting}
     for key, text in applied.lasting_change.items():
@@ -422,7 +453,8 @@ def _apply_lasting(db: Session, user_id, surface: str, place: str, before: P.Pic
         near = keys.get(e.near) if e.near else None
         if near in applied.lasting_remove:
             near = None
-        db.add(PlaceEntry(place_id=row.id, world=applied.world, kind=e.kind or "thing", text=e.text,
+        world = "" if e.kind == "control" else applied.world  # controls are the whole place's
+        db.add(PlaceEntry(place_id=row.id, world=world, kind=e.kind or "thing", text=e.text,
                           near_id=uuid.UUID(near) if near else None, seen_at=now))
         counts["added"] += 1
     row.revision = (row.revision or 0) + 1

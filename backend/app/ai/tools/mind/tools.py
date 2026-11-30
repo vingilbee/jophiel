@@ -32,7 +32,7 @@ async def _run(fn: Callable[..., str]) -> str:
 
 def build_mind_tools(ev) -> list[BaseTool]:
     """``ev``: this evaluation (``mind_turn.Evaluation``). Tools that need a conversation are left out without one."""
-    from app.services import coordinator, memory_manager
+    from app.services import coordinator, memory_manager, phone_look
 
     @tool(return_direct=True)
     async def stay_silent(reason: str) -> str:
@@ -72,7 +72,7 @@ def build_mind_tools(ev) -> list[BaseTool]:
                 input_versions={})
             if pending is None:
                 return ("Not started: background thinking couldn't be started just now. Nothing is being thought "
-                        "over: don't say it is.")
+                        "over.")
             ev.pending = pending
             mind = next((p for p in pending if p.kind == "mind"), pending[-1])
             return (f"Started [work:{mind.work_id[:8]}] ({mind.status}). You'll be woken with the conclusion; a new "
@@ -107,12 +107,12 @@ def build_mind_tools(ev) -> list[BaseTool]:
         When: exactly one of
           in_seconds: how long from now, in seconds (30 for thirty seconds; at most 60 days);
           at: an exact time: "YYYY-MM-DD HH:MM" in their local time, "HH:MM" for today, or with a UTC offset.
-        The result says the exact time it was kept for: tell them that time, not a rounded one.
+        The result says the exact time it was kept for.
         item: the id in brackets of the promise, intention or question in your working memory it's about, if any:
         closing that item drops this.
         moves: to postpone or re-time something already scheduled (including the one that just woke you), its
         id in brackets ("wake:1a2b3c4d"): it stays the same intention, with its original request, and only one
-        time stays live. reason: why you're moving it (required with moves).
+        time stays live. reason: why you're moving it (without one, what says why).
         their_urgency: only what they said themselves about urgency or consequences, in their words.
         phone: when it's a follow-up with someone in a conversation on their phone (seeing how their audition went),
         that conversation's notification handle ("notif:1a2b3c4d"): who and where are kept, and when it comes due you
@@ -124,16 +124,34 @@ def build_mind_tools(ev) -> list[BaseTool]:
         """
         from app.ai.mind import when as W
 
+        # Her two usual slips (every refusal captured until 2026-11-29 was one of them): a device named in ``phone``
+        # (that's ``on``; ``phone`` is a conversation's notif: handle), and a wake's id in ``item`` (that's
+        # ``moves``). Read as what she meant, and say so in the answer.
+        read_as = []
+        if phone and phone.strip().lower() in ("phone", "desktop", "on"):
+            device = phone.strip().lower()
+            if device != "on" and on is None:
+                on = device  # type: ignore[assignment]
+            read_as.append(f'phone="{phone}" as on="{on}"' if on else f'phone="{phone}" as nothing')
+            phone = None
+        if item and item.strip().strip("[]").lower().startswith("wake:"):
+            if moves:  # both: the wake's id is what moves names; item is for working-memory ids
+                read_as.append(f'item="{item}" as nothing (moves names the wake)')
+                item = None
+            else:
+                read_as.append(f'item="{item}" as moves="{item}"')
+                moves, item = item.strip().strip("[]"), None
+
         def do(db) -> str:
             now = datetime.now(timezone.utc)
             due = W.resolve(in_seconds=in_seconds, at=at, zone=ev.zone, now=now)
             moving = None
+            why = (reason or "").strip()
             if moves:
                 moving = coordinator.find_wake(db, ev.user_id, moves, also=waking)
                 if moving is None:
                     raise ValueError(f"nothing scheduled with the id {moves}")
-                if not (reason or "").strip():
-                    raise ValueError("say why you're moving it (reason)")
+                why = why or " ".join(what.split())[:300]  # no reason given: what she's coming back to says why
             entry = memory_manager.item(db, ev.user_id, item) if item else None
             if entry is not None and entry.closed_at is not None:
                 raise ValueError(f"that {entry.kind} is already {entry.status}")
@@ -181,11 +199,22 @@ def build_mind_tools(ev) -> list[BaseTool]:
                 item_id=entry.id if entry is not None else None, origin=f"turn:{ev.request_id}", zone=ev.zone,
                 channel=ev.channel, channel_identity_id=ev.channel_identity_id, asked_by="user" if asked_by == "user" else "mind",
                 origin_message=ev.trigger_message_id if not ev.is_wake else None,
-                their_urgency=their_urgency, moves=moving, reason=reason, third_party=ev.third_party,
+                their_urgency=their_urgency, moves=moving, reason=why or None, third_party=ev.third_party,
                 phone_follow_up=follow_up, on=on)
+            looking = ""
+            asked = getattr(ev, "phone_asked", None) if on == "phone" else None
+            if asked is None and phone_look.is_own(row.input):
+                asked = phone_look.asked_of(row.input)
+            if asked is not None:
+                db.flush()
+                if phone_look.own_look(db, row, asked=asked, turn=str(ev.request_id)):
+                    looking = " Their screen is yours again then, for what they asked."
+                else:
+                    looking = (" Their screen won't be yours then: it's past "
+                               f"{int(phone_look.WINDOW_SECONDS // 60)} min from what they asked, or they wrote since.")
             ev.scheduled.append(str(row.id))
             if moving is not None:
-                ev.deferred.append({"from": str(moving.id), "to": str(row.id), "reason": reason})
+                ev.deferred.append({"from": str(moving.id), "to": str(row.id), "reason": why})
             moved = (f" It replaces [wake:{str(moving.id)[:8]}] (same intention, revision "
                      f"{len(row.input.get('revisions') or [])})." if moving is not None else
                      " It replaces the time you had set for that item." if row.input.get("moved") else "")
@@ -194,7 +223,8 @@ def build_mind_tools(ev) -> list[BaseTool]:
             later = (f" If you use your {on} again before then, it moves to {W.span((due - now).total_seconds())} "
                      "after your last use." if on else "")
             return (f"Scheduled [wake:{str(row.id)[:8]}] for {W.describe(due, ev.zone)} "
-                    f"({W.span((due - now).total_seconds())} from now).{moved}{kept}{hint}{later}")
+                    f"({W.span((due - now).total_seconds())} from now).{moved}{kept}{hint}{later}{looking}"
+                    + (f" (Read {'; '.join(read_as)}.)" if read_as else ""))
         try:
             result = await _run(do)
         except memory_manager.MemoryError as exc:

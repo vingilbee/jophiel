@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 import logging
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -39,7 +40,7 @@ from mcp.types import Tool as MCPTool
 from app.ai.agent import build_agent, get_agent
 from app.ai.context import AgentRuntimeContext
 from app.ai.mcp_registry import build_server_config
-from app.ai.messages import ChatTurn, extract_text, to_lc_messages
+from app.ai.messages import ChatTurn, extract_text, refused, to_lc_messages
 from app.ai.loop_timing import LoopTimer
 from app.ai.prompts import build_prompt_parts
 from app.ai.subagents import SUBAGENT_TAG, build_subagent_tool, subagents_for
@@ -294,6 +295,11 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     # A wake (not a reply to the user's message): nobody is waiting, so she thinks before she decides and speaks.
     if context.wake is not None and reasoning is None and not context.model_override:
         reasoning = settings.wake_mind_reasoning_effort
+    # A typed message of theirs: she thinks a little before she decides what they meant and what to do (2026-11-28,
+    # the user's choice). Voice stays quick: waiting to hear the first word is felt.
+    if (context.wake is None and context.game_event is None and context.nudge is None and not context.voice
+            and reasoning is None and not context.model_override):
+        reasoning = settings.message_mind_reasoning_effort
     if context.desktop is not None and context.desktop_usable and context.game_event is None and context.nudge is None:
         direct_tools.extend(build_desktop_control_tools(context.user_id, turn_id=context.turn_id,
                                                         conversation_id=context.conversation_id,
@@ -327,6 +333,8 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
             control_tools, context.phone_control = build_phone_control_tools(
                 context.user_id, context.conversation_id, turn_id=context.turn_id, asked=asked, zone=context.zone)
             direct_tools.extend(control_tools)
+            if context.mind is not None:  # her come_back_to(on="phone") can be a look of her own (phone_look)
+                context.mind.phone_asked = asked
             hook = hook or screenshot_hook
             hands = frozenset(t.name for t in control_tools)
     # Her reading of what people on the phone said (affinity B2: shadow records, requests for space): only on her
@@ -420,6 +428,36 @@ async def _speaker_from_tags(tags: Sequence[str] | None) -> str | None:
             return tag.removeprefix("subagent:")
     return None
 
+ARGS_NOT_KEPT = {"phone_type"}  # what she types on their phone is never stored, refused or not
+
+
+class _ToolArgs:
+    """Her tool calls' arguments as they stream in pieces, by call id (kept only for a refused call's record)."""
+
+    def __init__(self) -> None:
+        self._by_index: dict[int, str] = {}
+        self._args: dict[str, str] = {}
+
+    def add(self, pieces) -> None:
+        for piece in pieces:
+            index = piece.get("index") or 0
+            if piece.get("id"):
+                self._by_index[index] = piece["id"]
+                self._args.setdefault(piece["id"], "")
+            call_id = self._by_index.get(index)
+            if call_id is not None and piece.get("args"):
+                self._args[call_id] += piece["args"]
+
+    def of(self, call_id: str | None) -> dict | str | None:
+        raw = self._args.get(call_id or "")
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw[:500]
+
+
 async def stream_chat(
     *,
     messages: Sequence[ChatTurn],
@@ -444,6 +482,7 @@ async def stream_chat(
                 config = _run_config(context)
                 if on_stage is not None:
                     config = {**(config or {}), "callbacks": [LoopTimer(on_stage)]}
+                calls = _ToolArgs()
                 async for chunk, metadata in agent.astream(inputs, config, stream_mode="messages"):
                     if SUBAGENT_TAG in (metadata.get("tags") or ()):
                         continue  # belongs to a subagent; it already pushed itself
@@ -453,10 +492,15 @@ async def stream_chat(
                         if chunk.name in PHONE_SCREEN_TOOLS:
                             # A phone screen is never stored: the record keeps which screen and app, not what's on it.
                             result = phone_control_record_line(result)
-                        context.mind.actions.append({"tool": chunk.name, "status": getattr(chunk, "status", None),
-                                                     "result": result[:300]})
+                        action = {"tool": chunk.name, "status": getattr(chunk, "status", None), "result": result[:300]}
+                        if refused(result) and chunk.name not in ARGS_NOT_KEPT:
+                            action["args"] = calls.of(chunk.tool_call_id)  # what she asked for, to see why
+                        context.mind.actions.append(action)
                         continue
-                    if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
+                    if isinstance(chunk, AIMessageChunk) and chunk.tool_call_chunks:
+                        calls.add(chunk.tool_call_chunks)
+                        continue
+                    if not isinstance(chunk, AIMessageChunk):
                         continue
                     if not _her_words(metadata):
                         continue  # a model a tool ran (a check's verdict): diagnostic, never her reply

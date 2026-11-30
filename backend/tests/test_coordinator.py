@@ -540,9 +540,6 @@ def test_putting_it_off_revises_the_same_intention_with_a_reason_and_one_live_sc
     drain(env)
 
     async def put_off(use, context):
-        refused = await use("come_back_to", what="remind them", asked_by="user", in_seconds=120,
-                            moves=f"wake:{str(first.id)[:8]}")
-        assert refused.startswith("Not done") and "reason" in refused
         moved = await use("come_back_to", what="remind them to ask Sam about Lantern Finch", asked_by="user",
                           in_seconds=120, moves=f"wake:{str(first.id)[:8]}", reason="they said they were driving")
         assert f"It replaces [wake:{str(first.id)[:8]}] (same intention, revision 1)" in moved
@@ -782,3 +779,47 @@ def test_a_stopped_reply_keeps_what_she_had_done_on_their_phone(env):
     assert "step by step" not in stepped[3]["marker"]
     # Only her latest reply, if it was cut off, brings its last screen; this one's latest (quiet) used no phone.
     assert "last screen you saw" not in stepped[1]["content"]
+
+
+def test_her_usual_slips_with_come_back_to_are_read_as_what_she_meant(env):
+    """Every refusal captured until 2026-11-29: a device in phone (meant on), a wake's id in item (meant moves),
+    moves without a reason."""
+    said(env, "check on the Lantern Finch build later")
+
+    async def agree(use, context):
+        await use("come_back_to", what="check on the build", asked_by="me", in_seconds=60)
+        return "Okay."
+
+    env.scripts.append(agree)
+    run_job(env)
+    [first] = wakes(env)
+    _due(env)
+    drain(env)
+
+    async def slips(use, context):
+        device = await use("come_back_to", what="look at the battle again", asked_by="me", in_seconds=30,
+                           phone="phone")
+        assert device.startswith("Scheduled") and 'Read phone="phone" as on="phone"' in device
+        moved = await use("come_back_to", what="the build is still running", asked_by="me", in_seconds=90,
+                          item=f"[wake:{str(first.id)[:8]}]")
+        assert f"It replaces [wake:{str(first.id)[:8]}]" in moved and "as moves=" in moved
+        return ""
+
+    env.scripts.append(slips)
+    run_job(env)
+    live = [w for w in wakes(env) if w.status == "queued"]
+    assert {w.input.get("on") for w in live} == {"phone", None}
+    moved = next(w for w in live if w.input.get("chain") == str(first.id))
+    assert moved.input["revisions"][0]["reason"] == "the build is still running"
+    trace = [json.loads(line) for line in env.trace.read_text().splitlines()]
+    assert all(t.get("refused") == [] for t in trace if t.get("component") == "mind")
+
+
+def test_a_refused_tool_call_is_kept_with_what_she_asked():
+    from app.ai.chat import _ToolArgs
+    from app.ai.messages import refused
+    calls = _ToolArgs()
+    calls.add([{"index": 0, "id": "c1", "name": "come_back_to", "args": '{"what": "x", '}])
+    calls.add([{"index": 0, "id": None, "args": '"phone": "Sam"}'}])
+    assert calls.of("c1") == {"what": "x", "phone": "Sam"} and calls.of("nope") is None
+    assert refused("Not done: there's no notification Sam") and refused("Failed: timeout") and not refused("Done.")

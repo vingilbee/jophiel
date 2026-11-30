@@ -8,10 +8,14 @@ this module says what the updater reads and writes, and how a picture reads to h
   place (one line, by what's around her), the world she's in when the screen names one (a Growtopia world, a level,
   a server), and a short list of what she's keeping track of (troops she dropped and where, what's still in hand, a
   timer, a price she saw). An entry stays until she sees it's gone: out of view is not gone.
-- **What lasts** (kept for next time, per place and world): entries of four kinds: ``control`` (fixed to the
-  screen, in pixels with the screen's size), ``landmark`` and ``area`` (her own village, farm or world: by how
-  they look and what's around them), ``thing`` (what she saw somewhere, filed ``near`` a landmark or area so she
-  still knows it after she moves on). Someone else's things (an opponent's base) never last.
+- **What lasts** (kept for next time): entries of four kinds: ``control`` (fixed to the screen, in pixels with the
+  screen's size: where it is and what it's for, never the value it shows; one set for the whole place, whatever
+  world), ``landmark`` and ``area`` (her own village, farm or world: by how they look and what's around them),
+  ``thing`` (what she saw somewhere, filed ``near`` a landmark or area so she still knows it after she moves on);
+  all but controls per world. Someone else's things (an opponent's base) never last.
+- **Worlds** (2026-11-28): the world is one that's hers or that she comes back to, never a match, an opponent or a
+  player she visits. Code counts how many times she came into each world kept for a place (``place_layouts.worlds``)
+  and the updater reads those counts: which names come back is learned from them, in any app or game.
 - **Edits, not rewrites.** The updater gets the picture so far with an id on every entry, her actions since its
   last update, the screenshot it saw last time and the newest one, and answers with edits (add / change / remove),
   each with a ``why`` that goes to the trace and never into her memory. Nothing to change = no edits: an entry it
@@ -33,7 +37,9 @@ ENTRY_CHARS = 240
 WORLD_CHARS = 80
 HER_CHARS = 400
 SITTING_MAX = 15  # entries kept for this sitting
-LASTING_MAX = 60  # lasting entries per place and world
+LASTING_MAX = 60  # lasting entries read at once: the place's controls and this world's entries
+WORLDS_KEPT = 40  # worlds counted per place; the least recently entered goes
+WORLDS_SHOWN = 12  # worlds the updater reads, the most visited first
 LASTING_SHOWN = 30  # lasting entries in her moment (controls first, then the most recently seen)
 ACTIONS_READ = 20  # her actions since the last update, the newest kept
 BUSY_SECONDS = 60  # one update per place at a time; its claim lapses after this if the worker died mid-update
@@ -58,8 +64,9 @@ class Edit(BaseModel):
 
 
 class Update(BaseModel):
-    world: str = Field(description="the name the screens give the world, level or server she's in; the same as "
-                                   "before when this screenshot doesn't show it; empty when the place has none")
+    world: str = Field(description="the name of her own world, level or server, or one she comes back to; the "
+                                   "same as before when this screenshot doesn't show one or shows someone else's "
+                                   "base or a match; empty when the place has none")
     edits: list[Edit] = Field(description="only what changed; empty when nothing did")
     doing: str = Field(description="what she's doing here now, one line; under %d characters" % LINE_CHARS)
     where: str = Field(description="where she is in the place, by what's around her; empty when the place has no "
@@ -85,16 +92,25 @@ edits to the entries and the three lines (world, doing, where).
 - lasting entries: what will be the same next time: control (the app's or game's own buttons, bars and counters
   fixed to the screen, on any of its screens, an opponent's base included: give it in the screenshot's pixels with
   its size, orientation and the screen it's on, "Next button on opponent preparation, lower right, about
-  x1080-1245 y370-445, landscape 1280x576"); landmark and area (parts of her own village, farm or world, by how
+  x1080-1245 y370-445, landscape 1280x576"). A control is where it is and what it's for, never what it shows now:
+  a count, an amount or a timer on it changes ("coin counter, upper right", not "262,055 coins"); the value goes in
+  sitting when she needs it. Controls are kept once for the whole place, whatever world she's in. Landmark and area (parts of her own village, farm or world, by how
   they look and what's around them); thing (what she saw somewhere in it, with near = the id of the landmark or
   area it is in or by). At most {last} for a world. Someone else's things (an opponent's buildings, another
   player's world) are never lasting; the controls over them are.
 - Things in the place move on the screen with every zoom and pan: describe them by what is around them ("10 tiles
   right of the world door", "left of the tall tower"), never by pixels. Describe things by how they look (colour,
   shape, where they sit) as well as the name the screen gives them.
-- world: the name the screens give the world, level or server she's in (a Growtopia world's name, a level number);
-  keep the one before when this screenshot doesn't show one; empty when the place has none. Lasting entries belong
-  to the world you answer with.
+- world: the name of the world, level or server she's in when it's hers or one she comes back to (her own
+  village or farm, a Growtopia world's name, a level number, a server). A name the screen gives someone else's base,
+  a match, an opponent or a player she visits isn't a world: keep the one before. Nor is the name of a group she or
+  someone else belongs to (a clan, a guild, a team, shown on one building or beside a player's name): it's a label
+  on a thing, never the place's name. The worlds kept here before, with
+  how many times she came into each, show which names come back and which were one visit. Keep the one before when
+  this screenshot doesn't show one; empty when the place has none. Lasting entries other than controls belong to
+  the world you answer with.
+- Two lasting entries that say the same thing (the same button, the same landmark): change one to say it whole and
+  remove the other.
 - doing: what she is doing here now, one line. where: where she is in the place, by what's around her (empty for a
   menu or an app's own screens).
 - Only what the screenshots and her actions show, never what you'd expect from knowing the app or game.
@@ -125,6 +141,15 @@ class Entry:
 
 
 @dataclass(frozen=True)
+class World:
+    """A world kept for a place: how many times she came into it, and when last (epoch seconds)."""
+
+    name: str
+    visits: int = 1
+    last: float | None = None
+
+
+@dataclass(frozen=True)
 class Picture:
     """A place's picture as it stands."""
 
@@ -137,6 +162,7 @@ class Picture:
     her_now: str = ""
     her_layout: str = ""
     now_at: float | None = None  # when this sitting was last written (by the updater or by her)
+    worlds: tuple[World, ...] = ()  # the worlds kept for this place, with her visits (the updater reads them)
 
     @property
     def empty(self) -> bool:
@@ -168,14 +194,30 @@ def _lasting_lines(entries: tuple[Entry, ...] | list[Entry], *, ids: bool) -> li
     return out
 
 
+def _worlds_lines(worlds: tuple[World, ...], *, now: float | None) -> list[str]:
+    if not worlds:
+        return ["Worlds kept here before: none yet."]
+    shown = sorted(worlds, key=lambda w: (-w.visits, -(w.last or 0)))[:WORLDS_SHOWN]
+    more = len(worlds) - len(shown)
+    out = [f"Worlds kept here before (how many times she came into each{', and when last' if now else ''}):"]
+    for w in shown:
+        when = f", last {_age(now - w.last)}" if now and w.last else ""
+        out.append(f"- {w.name}: {w.visits} {'visit' if w.visits == 1 else 'visits'}{when}")
+    if more > 0:
+        out.append(f"- and {more} more with fewer visits")
+    return out
+
+
 def update_text(picture: Picture, actions: list[str], *, size: tuple[int, int] | None, caption: str,
-                had_before: bool) -> str:
+                had_before: bool, now: float | None = None) -> str:
     """What the updater reads beside the screenshots."""
-    out = [f"Place: {picture.place}.", f"world so far: {picture.world or '(none)'}",
+    out = [f"Place: {picture.place}.", *_worlds_lines(picture.worlds, now=now),
+           f"world so far: {picture.world or '(none)'}",
            f"doing so far: {picture.doing or '(nothing yet)'}", f"where so far: {picture.where or '(nothing yet)'}"]
     out.append(f"sitting entries ({len(picture.sitting)} of {SITTING_MAX}):")
     out += [f"- {e.id} {e.text}" for e in picture.sitting] or ["(none)"]
-    out.append(f"lasting entries for this world ({len(picture.lasting)} of {LASTING_MAX}):")
+    out.append(f"lasting entries: the place's controls and this world's entries ({len(picture.lasting)} of "
+               f"{LASTING_MAX}):")
     out += _lasting_lines(picture.lasting, ids=True) or [
         "(none yet: nothing is kept for next time, not even where this place's own controls are)"]
     if picture.her_now:
@@ -214,11 +256,11 @@ class Applied:
 
 def apply(picture: Picture, update: Update, *, next_sitting: int) -> Applied:
     """The updater's answer checked against the picture it was given: ids must be ones it was shown, counts stay
-    bounded, lasting entries only for the world they were read for. Pure."""
+    bounded, lasting entries only for the world they were read for (controls are the whole place's). Pure."""
     world = cut(update.world, WORLD_CHARS)
     same_world = world.lower() == picture.world.lower()
     sitting = {e.id: e for e in picture.sitting}
-    lasting = {e.id: e for e in picture.lasting} if same_world else {}
+    lasting = {e.id: e for e in picture.lasting if same_world or e.kind == "control"}
     out = Applied(world=world, doing=cut(update.doing, LINE_CHARS), where=cut(update.where, LINE_CHARS), sitting=[])
     added_lasting = 0
     n = next_sitting
