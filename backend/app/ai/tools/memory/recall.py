@@ -188,7 +188,49 @@ def build_recall_tools(turn) -> list[BaseTool]:
             return memory_directory.render(directory, now=turn.now, zone=turn.zone)
         return await asyncio.to_thread(budgeted, run, show)
 
-    tools = [search_memories, read_memory, read_timeline, what_i_know]
+    @tool
+    async def read_play_notes(place: str | None = None, hands: bool = False) -> str:
+        """Your notes on a game or app you've used with your hands on the user's phone: your strategies there (how
+        you play it), and what you know of the things in it (buildings, traps, heroes, your troops and spells: what
+        each did when you met it), each with how sure it is (known, to try, or the user's own words). Only what
+        your play and the user gave you; nothing about a place you never used. place: as the screen names it
+        ("Clash of Clans"); without one, the places you have notes for. hands: true to add your notes on using your
+        hands there. Counts as one memory tool call."""
+        def run(db):
+            from app.services import practice
+
+            if not place:
+                return ("places", practice.note_places(db, turn.user_id))
+            known = {p.lower(): p for p, _ in practice.note_places(db, turn.user_id)}
+            name = known.get(" ".join(place.split()).lower())
+            if name is None:
+                return ("none", sorted(known.values()))
+            view = practice._view
+            return ("place", (name, [view(r) for r in practice._rows(db, turn.user_id, "phone", [name],
+                                                                      kind="strategy")],
+                              [view(r) for r in practice._rows(db, turn.user_id, "phone", [name], kind="thing")],
+                              [view(r) for r in practice._rows(db, turn.user_id, "phone", [name], kind="tool")]
+                              if hands else None))
+
+        def show(result) -> str:
+            from app.ai import strategy as S
+
+            what, data = result
+            turn.tool_statuses.append(f"play_notes_{what}")
+            if what == "places":
+                if not data:
+                    return "You have no notes on any game or app yet."
+                return "Places you have notes for:\n" + "\n".join(
+                    f"- {p}: " + ", ".join(f"{n} {k if k != 'tool' else 'on your hands'}" for k, n in counts.items())
+                    for p, counts in data)
+            if what == "none":
+                return (f"You have no notes on {place!r}."
+                        + (f" You have notes for: {', '.join(data)}." if data else " You have none for any place yet."))
+            name, strategies, things, tools_ = data
+            return S.play_notes_text(name, strategies, things, tools_)
+        return await asyncio.to_thread(budgeted, run, show)
+
+    tools = [search_memories, read_memory, read_timeline, what_i_know, read_play_notes]
     from app.services import recall_history as histories
 
     def shown(run) -> str:

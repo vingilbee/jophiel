@@ -43,6 +43,7 @@ from app.db.session import SessionLocal
 log = logging.getLogger(__name__)
 
 SURFACES = ("phone",)
+LOOKS_REVIEWED = 6  # her turns' last screens a review sees at most (spread over the stretch, always the last)
 PICTURES_KEPT = 80  # per stretch in Redis (one turn's action limit); the review reads up to P.PICTURES_REVIEWED
 PICTURE_SIDE = 2048  # only larger pictures are shrunk: positions she reads are the pixels she taps
 MARK = (230, 30, 30)
@@ -53,7 +54,7 @@ USER_NOTE_CHARS = 600  # the user's own notes (and hers on their word)
 HISTORY_KEPT = 5  # a note's earlier versions kept (the reviewer reads P.HISTORY_SHOWN)
 PAST_READ = 60  # recent reviews on a surface looked through for the ones about a stretch's places
 _DUE = "practice:due"
-KINDS = ("meta", "convs", "asked", "steps", "pics", "shown")
+KINDS = ("meta", "convs", "asked", "steps", "pics", "shown", "plans")  # plans: id -> her plan (services/strategy.py)
 
 
 def _client() -> redis.Redis | None:
@@ -130,7 +131,9 @@ def record(user_id: uuid.UUID | str, step: P.Step, *, surface: str = "phone", as
 
 def last_look(user_id: uuid.UUID | str, jpeg_b64: str | None, *, caption: str, surface: str = "phone",
               client: redis.Redis | None = None) -> None:
-    """The screen as it stood when a turn of hers ended (a result screen, a half-done task): kept for the review."""
+    """The screen as it stood when a turn of hers ended (a battle going on between her looks, a result screen, a
+    half-done task): kept for the review, every turn's, read-only looks too (2026-11-29: the reviewers saw her
+    taps and almost nothing of what happened between them)."""
     client = client or _client()
     if client is None or not jpeg_b64:
         return
@@ -138,9 +141,56 @@ def last_look(user_id: uuid.UUID | str, jpeg_b64: str | None, *, caption: str, s
     if index is None:
         return
     try:
-        client.hset(_key("meta", user_id, surface), "last_look", str(index))
+        meta = _key("meta", user_id, surface)
+        old = client.hget(meta, "looks") or b""
+        old = old.decode() if isinstance(old, bytes) else str(old)
+        kept = [k for k in old.split(",") if k][-(PICTURES_KEPT - 1):]
+        client.hset(meta, mapping={"last_look": str(index), "looks": ",".join([*kept, str(index)])})
     except redis.RedisError:
         pass
+
+
+def looks_of(meta: dict) -> list[int]:
+    """Her turns' last screens in a taken stretch, oldest first."""
+    raw = [k for k in str(meta.get("looks") or "").split(",") if k.strip().isdigit()]
+    if not raw and str(meta.get("last_look") or "").isdigit():
+        raw = [meta["last_look"]]
+    return [int(k) for k in raw]
+
+
+def chosen_looks(looks: list[int], pics: dict) -> list[int]:
+    """The looks a review sees: spread over the stretch, always the last."""
+    there = [k for k in looks if k in pics]
+    if not there:
+        return []
+    return sorted(set(_spread(there[:-1], LOOKS_REVIEWED - 1)) | {there[-1]})
+
+
+def keep_plan(user_id: uuid.UUID | str, plan: dict, *, surface: str = "phone",
+              client: redis.Redis | None = None) -> int:
+    """Her plan as it stands (made, a step marked, left), for the stretch's reviews. Returns how many of her steps
+    the stretch has so far (where a mark sits among them); 0 when unknown. Never raises."""
+    client = client or _client()
+    if client is None:
+        return 0
+    try:
+        key = _key("plans", user_id, surface)
+        client.hset(key, str(plan["id"]), json.dumps(plan, ensure_ascii=False))
+        client.expire(key, int(get_settings().practice_trail_seconds))
+        return int(client.llen(_key("steps", user_id, surface)) or 0)
+    except redis.RedisError:
+        log.warning("practice: her plan couldn't be kept for the review")
+        return 0
+
+
+def steps_so_far(user_id: uuid.UUID | str, *, surface: str = "phone", client: redis.Redis | None = None) -> int:
+    client = client or _client()
+    if client is None:
+        return 0
+    try:
+        return int(client.llen(_key("steps", user_id, surface)) or 0)
+    except redis.RedisError:
+        return 0
 
 
 def shown(user_id: uuid.UUID | str, note_ids: list[str], *, surface: str = "phone",
@@ -202,6 +252,8 @@ def _take(client: redis.Redis, user_id: str, surface: str) -> dict | None:
             "pics": ({int(k): json.loads(v) for k, v in client.hgetall(taken["pics"]).items()}
                      if "pics" in taken else {}),
             "shown": [v.decode() for v in client.smembers(taken["shown"])] if "shown" in taken else [],
+            "plans": ([json.loads(v) for v in client.hgetall(taken["plans"]).values()]
+                      if "plans" in taken else []),
         }
     finally:
         client.delete(*taken.values())
@@ -216,7 +268,7 @@ def _take(client: redis.Redis, user_id: str, surface: str) -> dict | None:
 def _remember(row: PracticeNote) -> None:
     """Keep a note's current version in its history before it's rewritten."""
     at = row.updated_at.strftime("%Y-%m-%d %H:%M") if row.updated_at else None
-    row.history = ([{"text": row.text, "status": row.status, "tool": row.tool, "at": at}]
+    row.history = ([{"text": row.text, "status": row.status, "tool": row.tool, "source": row.source, "at": at}]
                    + list(row.history or []))[:HISTORY_KEPT]
 
 
@@ -237,33 +289,64 @@ def _past(db: Session, user_id, surface: str, places: list[str]) -> list[P.Past]
     return out
 
 
-def _view(row: PracticeNote) -> P.Note:
+def _view(row: PracticeNote, *, had: bool = False) -> P.Note:
     return P.Note(id=str(row.id), place=row.place, tool=row.tool, status=row.status, text=row.text,  # type: ignore[arg-type]
                   source=row.source, evidence=row.evidence,  # type: ignore[arg-type]
-                  revision=row.revision or 1, history=list(row.history or []), pinned=bool(row.pinned),
+                  revision=row.revision or 1, history=list(row.history or []), pinned=bool(row.pinned), had=had,
+                  basis=row.basis or "seen",
                   updated=row.updated_at.date().isoformat() if row.updated_at else None)
 
 
-def _rows(db: Session, user_id, surface: str, places: list[str]) -> list[PracticeNote]:
+def _rows(db: Session, user_id, surface: str, places: list[str], *, kind: str = "tool") -> list[PracticeNote]:
+    """A place's notes of one kind: ``tool`` (her hands read them, the place reviewer keeps them), ``strategy`` or
+    ``thing`` (her planner reads them, the strategy reviewer keeps them)."""
     if not places:
         return []
     lowered = [p.lower() for p in places]
     from sqlalchemy import func
     return list(db.scalars(select(PracticeNote).where(
-        PracticeNote.user_id == user_id, PracticeNote.surface == surface,
+        PracticeNote.user_id == user_id, PracticeNote.surface == surface, PracticeNote.kind == kind,
         func.lower(PracticeNote.place).in_(lowered)).order_by(
         PracticeNote.pinned.desc(), PracticeNote.source.desc(),
         PracticeNote.updated_at.desc())))  # pinned first, then the user's, then the newest
 
 
-def for_place(user_id: uuid.UUID, place: str, *, surface: str = "phone") -> list[P.Note]:
-    """Her notes for one place, pinned and the user's first. A failure is no notes (logged)."""
+def for_place(user_id: uuid.UUID, place: str, *, surface: str = "phone", kind: str = "tool") -> list[P.Note]:
+    """Her notes of one kind for one place, pinned and the user's first. A failure is no notes (logged)."""
+    return _notes_for(user_id, place, surface=surface, kind=kind)
+
+
+def _notes_for(user_id: uuid.UUID, place: str, *, surface: str, kind: str) -> list[P.Note]:
     try:
         with SessionLocal() as db:
-            return [_view(r) for r in _rows(db, user_id, surface, [place])]
+            return [_view(r) for r in _rows(db, user_id, surface, [place], kind=kind)]
     except Exception:  # noqa: BLE001 - she goes without her notes this time
         log.exception("practice: reading notes for %r", place)
         return []
+
+
+def strategies_for(user_id: uuid.UUID, place: str, *, surface: str = "phone") -> list[P.Note]:
+    """Her strategy notes for one place (what her planner reads), pinned and the user's first."""
+    return _notes_for(user_id, place, surface=surface, kind="strategy")
+
+
+def things_for(user_id: uuid.UUID, place: str, *, surface: str = "phone") -> list[P.Note]:
+    """What she knows of the things in one place (buildings, troops, heroes...): her planner and her mind read them."""
+    return _notes_for(user_id, place, surface=surface, kind="thing")
+
+
+def note_places(db: Session, user_id: uuid.UUID, *, surface: str = "phone") -> list[tuple[str, dict[str, int]]]:
+    """Every place she has notes for, with how many of each kind, most recently changed first."""
+    from sqlalchemy import func
+    rows = db.execute(select(PracticeNote.place, PracticeNote.kind, func.count(), func.max(PracticeNote.updated_at))
+                      .where(PracticeNote.user_id == user_id, PracticeNote.surface == surface)
+                      .group_by(PracticeNote.place, PracticeNote.kind)).all()
+    places: dict[str, dict[str, int]] = {}
+    newest: dict[str, object] = {}
+    for place, kind, count, at in rows:
+        places.setdefault(place, {})[kind] = count
+        newest[place] = max(filter(None, [newest.get(place), at]), default=None)
+    return sorted(places.items(), key=lambda kv: str(newest.get(kv[0]) or ""), reverse=True)
 
 
 def _watching(db: Session, user_id, surface: str, places: list[str]) -> dict[str, list[str]]:
@@ -299,36 +382,53 @@ def list_notes(db: Session, user_id: uuid.UUID, *, surface: str | None = None) -
     return list(db.scalars(query.order_by(PracticeNote.surface, PracticeNote.place, PracticeNote.updated_at.desc())))
 
 
-def user_notes(db: Session, user_id: uuid.UUID, place: str, *, surface: str = "phone") -> list[PracticeNote]:
-    """The user's own notes for a place, newest first."""
-    return [r for r in _rows(db, user_id, surface, [" ".join((place or "").split())[: P.PLACE_CHARS]])
+def user_notes(db: Session, user_id: uuid.UUID, place: str, *, surface: str = "phone",
+               kind: str = "tool") -> list[PracticeNote]:
+    """The user's own notes of one kind for a place, newest first."""
+    return [r for r in _rows(db, user_id, surface, [" ".join((place or "").split())[: P.PLACE_CHARS]], kind=kind)
             if r.source == "user"]
 
 
+def _limits(kind: str) -> tuple[int, int]:
+    """(characters, notes of the user's per place) for a kind of note."""
+    if kind == "strategy":
+        from app.ai import strategy as S
+        return S.STRATEGY_CHARS, S.USER_STRATEGIES_PER_PLACE
+    if kind == "thing":
+        from app.ai import strategy as S
+        return S.THING_CHARS, S.USER_THINGS_PER_PLACE
+    if kind == "tool":
+        return USER_NOTE_CHARS, P.USER_NOTES_PER_PLACE
+    raise ValueError("kind is tool, strategy or thing")
+
+
 def keep_user_note(db: Session, user_id: uuid.UUID, *, place: str, text: str, tool: str | None = None,
-                   surface: str = "phone", replaces: list[str] | None = None) -> PracticeNote:
-    """The user's own note for a place (their words, or hers on their word). A review never changes it.
-    ``replaces``: ids of the user's notes for this place that this one takes the place of (they're removed in the
-    same transaction). At most ``P.USER_NOTES_PER_PLACE`` of theirs per place: past it, one has to be replaced."""
+                   surface: str = "phone", replaces: list[str] | None = None, kind: str = "tool") -> PracticeNote:
+    """The user's own note for a place (their words, or hers on their word). The place reviewer never changes a tool
+    note of theirs; the strategy reviewer may rewrite a strategy of theirs that a plan played and play showed wrong
+    (app/ai/strategy.check), never remove it. ``replaces``: ids of the user's notes of the same kind for this place
+    that this one takes the place of (removed in the same transaction). At most so many of theirs per place and kind
+    (``_limits``): past it, one has to be replaced."""
+    chars, per_place = _limits(kind)
     text = " ".join((text or "").split())
     place = " ".join((place or "").split())[: P.PLACE_CHARS]
     if not text or not place:
         raise ValueError("a note needs a place and text")
-    if len(text) > USER_NOTE_CHARS:
-        raise ValueError(f"a note is at most {USER_NOTE_CHARS} characters")
-    theirs = {str(r.id): r for r in user_notes(db, user_id, place, surface=surface)}
+    if len(text) > chars:
+        raise ValueError(f"a note is at most {chars} characters")
+    theirs = {str(r.id): r for r in user_notes(db, user_id, place, surface=surface, kind=kind)}
     gone = []
     for note_id in replaces or []:
         row = theirs.get(str(note_id).strip())
         if row is None:
             raise ValueError(f"{note_id} isn't one of the user's notes for {place}")
         gone.append(row)
-    if len(theirs) - len(gone) >= P.USER_NOTES_PER_PLACE:
-        raise ValueError(f"{place} already has {P.USER_NOTES_PER_PLACE} of the user's notes: replace one")
+    if len(theirs) - len(gone) >= per_place:
+        raise ValueError(f"{place} already has {per_place} of the user's notes: replace one")
     for row in gone:
         db.delete(row)
-    row = PracticeNote(user_id=user_id, surface=surface, place=place, tool=tool, status="known", source="user",
-                       text=text)
+    row = PracticeNote(user_id=user_id, surface=surface, place=place, tool=tool if kind == "tool" else None,
+                       kind=kind, status="known", source="user", text=text)
     db.add(row)
     db.flush()
     return row
@@ -348,10 +448,11 @@ def edit_note(db: Session, user_id: uuid.UUID, note_id: uuid.UUID, *, text: str 
         return row
     if text is not None:
         text = " ".join(text.split())
+        chars = _limits(row.kind or "tool")[0]
         if not text:
             raise ValueError("a note needs text")
-        if len(text) > USER_NOTE_CHARS:
-            raise ValueError(f"a note is at most {USER_NOTE_CHARS} characters")
+        if len(text) > chars:
+            raise ValueError(f"a note is at most {chars} characters")
         if text != row.text:
             _remember(row)
         row.text = text
@@ -360,6 +461,7 @@ def edit_note(db: Session, user_id: uuid.UUID, note_id: uuid.UUID, *, text: str 
             raise ValueError("status is known or to_try")
         row.status = status
     row.source = "user"
+    row.basis = "seen"  # their word now
     row.revision += 1
     return row
 
@@ -441,22 +543,24 @@ def _spread(items: list[int], n: int) -> list[int]:
     return sorted({items[round(i * step)] for i in range(n)})
 
 
-def _pictures(steps: list[P.Step], pics: dict[int, dict], last_look: int | None) -> tuple[dict[int, int], list[dict]]:
+def _pictures(steps: list[P.Step], pics: dict[int, dict], looks: list[int]) -> tuple[dict[int, int], list[dict]]:
     """Which pictures the review sees: pictures she aimed on, each with the next picture kept after it (the screen
     that shows what the tap did: a count that dropped, a troop that appeared, a warning), spread evenly over the
-    whole stretch when there are too many (the misses are as likely early as late), and the last look. Returns
+    whole stretch when there are too many (the misses are as likely early as late), and her looks (chosen_looks).
+    Returns
     (kept index -> shown index, shown pictures in order); a picture that comes right after an aimed one carries
     ``after``: the kept index of the one it follows."""
     keys = sorted(pics)
     following = {k: keys[i + 1] for i, k in enumerate(keys[:-1])}
     aimed = sorted({s.picture for s in steps if s.picture is not None and s.picture in pics})
-    room = P.PICTURES_REVIEWED - (1 if last_look in pics else 0)
+    seen = chosen_looks(looks, pics)
+    room = P.PICTURES_REVIEWED - len(seen)
 
     def pick(n: int) -> set[int]:
         out: set[int] = set()
         for k in _spread(aimed, n):
             out.add(k)
-            if k in following and following[k] != last_look:
+            if k in following and following[k] not in seen:
                 out.add(following[k])
         return out
 
@@ -465,8 +569,7 @@ def _pictures(steps: list[P.Step], pics: dict[int, dict], last_look: int | None)
         more = pick(n)
         if len(chosen) <= len(more) <= room:
             chosen = more
-    if last_look in pics:
-        chosen.add(last_look)
+    chosen |= set(seen)
     order = sorted(chosen)
     shown = []
     for k in order:
@@ -502,8 +605,7 @@ def review(user_id: uuid.UUID, surface: str, taken: dict, *, judge=_judge) -> di
     """Review one taken stretch and change her notes. Returns the trace record."""
     steps = [P.Step(**s) for s in taken["steps"]]
     meta = taken.get("meta") or {}
-    last_look = int(meta["last_look"]) if meta.get("last_look") not in (None, "") else None
-    shown, chosen = _pictures(steps, taken.get("pics") or {}, last_look)
+    shown, chosen = _pictures(steps, taken.get("pics") or {}, looks_of(meta))
     for s in steps:
         s.picture = shown.get(s.picture) if s.picture is not None else None
     images, captions = [], []
@@ -526,6 +628,8 @@ def review(user_id: uuid.UUID, surface: str, taken: dict, *, judge=_judge) -> di
     for s in steps:
         s.picture = remap.get(s.picture) if s.picture is not None else None
     places = sorted(P.acted_places(steps))
+    from app.ai import strategy as S
+    plans = sorted(taken.get("plans") or [], key=lambda p: p.get("at") or 0)
     trace: dict = {"at": datetime.now(timezone.utc).isoformat(), "user_id": str(user_id), "surface": surface,
                    "steps": len(steps), "pictures": len(images), "places": places,
                    "had": sorted(taken.get("shown") or [])}
@@ -536,7 +640,8 @@ def review(user_id: uuid.UUID, surface: str, taken: dict, *, judge=_judge) -> di
         stretch = P.Stretch(surface=surface, asked=asked, replies=replies, steps=steps, pictures=captions,
                             notes=[replace(_view(r), had=str(r.id) in had) for r in rows],
                             past=_past(db, user_id, surface, places),
-                            watch=_watching(db, user_id, surface, places))
+                            watch=_watching(db, user_id, surface, places),
+                            plans=[S.plan_for_review(S.LivePlan.from_dict(p)) for p in plans])
         if not any(s.tool != "read_phone_screen" for s in steps):
             trace["outcome"] = "only looked: nothing to learn about using the tools"
             return trace
@@ -567,10 +672,29 @@ def review(user_id: uuid.UUID, surface: str, taken: dict, *, judge=_judge) -> di
                               tallies=tallies, changes=changed,
                               watch=[{"place": p, "text": t} for p, lines in sorted(watch.items()) for t in lines]))
         db.commit()
-    trace.update(outcome="reviewed", summary=result.summary, result=result.result, user_notes=result.user_notes,
+    if plans or result.play:  # her strategy review looks at the same play next, with this verdict on her hands
+        from app.services import strategy
+        trace["strategy"] = strategy.queue(
+            user_id, surface, taken=taken, steps=steps, places=places, plans=plans, hands=_hands_verdict(result),
+            images=images, captions=captions,
+            index={k: remap[v] for k, v in shown.items() if v in remap})  # trail picture -> shown picture
+    trace.update(outcome="reviewed", play=result.play, plans=len(plans), summary=result.summary, result=result.result,
+                 user_notes=result.user_notes,
                  looking_back=result.looking_back, past=len(stretch.past), tallies=tallies, watch=watch, changes=changed,
                  dropped=dropped)
     return trace
+
+
+def _hands_verdict(result: P.Review) -> str:
+    """The place reviewer's verdict on her hands, as the strategy reviewer reads it (never the result: strategy is
+    judged by play)."""
+    out = [result.summary]
+    if result.looking_back:
+        out.append(f"Looking back: {result.looking_back}")
+    if result.tallies:
+        out.append("Counts: " + "; ".join(f"{t.what}: {t.worked} of {t.tried} did what you meant"
+                                          for t in result.tallies) + ".")
+    return " ".join(out)
 
 
 def _trace(record: dict) -> None:

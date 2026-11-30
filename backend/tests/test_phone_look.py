@@ -110,7 +110,7 @@ def test_the_wake_reads_what_they_asked_and_leaves_the_choice_to_her():
             "input": {"origin": "phone_look:t", "look": {"text": "Okay, so, try to attack.", "ended_at": ended_at}}}
     text = coordinator.render_wake(info)
     assert "Okay, so, try to attack." in text and "read_phone_screen" in text and "stay_silent" in text
-    assert "ended 12 s ago" in text or "ended 13 s ago" in text
+    assert "until 12 s ago" in text or "until 13 s ago" in text
     assert phone_look.asked_of({"origin": "phone_look:t", "look": {"asked": "nope"}}) is None
     assert phone_look.asked_of({"origin": "elsewhere", "look": {"asked": str(uuid.uuid4())}}) is None
 
@@ -185,3 +185,53 @@ def test_a_look_never_follows_someone_elses_words(talk):
         work.input = {**work.input, "third_party": True}
         db.commit()
         assert not phone_look.valid(db, db.get(CoordinatorWork, work_id))
+
+
+# --------------------------------------------------------------------------- #
+# Her own looks: come_back_to(on="phone") on a turn that has their screen
+# --------------------------------------------------------------------------- #
+
+
+def _her_wake(talk, db, seconds, moves=None):
+    return coordinator.schedule_wake(
+        db, user_id=talk.user, conversation_id=talk.conversation, about="Check the battle near its end.",
+        due_at=datetime.now(timezone.utc) + timedelta(seconds=seconds), origin="turn:x", asked_by="mind",
+        on="phone", moves=moves, reason="the battle runs longer" if moves is not None else None)
+
+
+def test_her_own_come_back_to_the_phone_is_a_look_in_the_window(talk):
+    with talk.db() as db:
+        row = _her_wake(talk, db, 100)
+        db.flush()
+        assert phone_look.own_look(db, row, asked=talk.message, turn="t")
+        db.commit()
+        work_id = row.id
+    # Code's next look doesn't replace hers.
+    phone_look.schedule(user_id=talk.user, conversation_id=talk.conversation, turn="t2", asked=talk.message)
+    with talk.db() as db:
+        work = db.get(CoordinatorWork, work_id)
+        assert work.status == "queued" and phone_look.is_own(work.input) and phone_look.valid(db, work)
+        info = {"work_id": str(work_id), "input": work.input, "reason": "due"}
+        assert phone_look.screen_for(info) == talk.message
+        text = phone_look.render(info)
+        assert "you chose to come back to their phone" in text and "Check the battle near its end." in text
+        # Moving it keeps it a look.
+        moved = _her_wake(talk, db, 60, moves=work)
+        db.commit()
+        assert phone_look.is_own(moved.input)
+
+
+def test_her_own_look_past_the_window_or_after_their_words_comes_back_without_the_screen(talk):
+    with talk.db() as db:
+        late = _her_wake(talk, db, phone_look.WINDOW_SECONDS + 60)
+        db.flush()
+        assert not phone_look.own_look(db, late, asked=talk.message, turn="t")
+        assert not phone_look.is_look(late.input)
+        row = _her_wake(talk, db, 100)
+        db.flush()
+        assert phone_look.own_look(db, row, asked=talk.message, turn="t")
+        db.add(ChatMessage(conversation_id=talk.conversation, role="user", content="Never mind."))
+        db.commit()
+        info = {"work_id": str(row.id), "input": row.input, "reason": "due"}
+    assert phone_look.screen_for(info) is None
+    assert "Their screen isn't yours in this turn" in phone_look.render(info)

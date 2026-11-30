@@ -1,7 +1,7 @@
 """Her practice notes (services/practice.py), the owner's view: read them, write your own, fix or remove hers.
 
     GET    /api/practice/notes          every note (?surface=)
-    POST   /api/practice/notes          a note of yours for a place
+    POST   /api/practice/notes          a note of yours for a place (kind: tool, strategy or thing)
     PATCH  /api/practice/notes/{id}     edit one (an edit makes it yours: a review won't change it), or pin it
     DELETE /api/practice/notes/{id}
     GET    /api/practice/places         what stays the same in each place she uses (?surface=)
@@ -39,7 +39,7 @@ def list_notes(surface: str | None = Query(None), user: User = Depends(get_curre
 def create_note(data: PracticeNoteCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     try:
         row = practice.keep_user_note(db, user.id, place=data.place, text=data.text, tool=data.tool,
-                                      surface=data.surface)
+                                      surface=data.surface, kind=data.kind)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"code": "invalid", "message": str(exc)}) from exc
     db.commit()

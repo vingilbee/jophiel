@@ -574,6 +574,17 @@ class Settings(BaseSettings):
     place_memory_model: str = "gpt-6-luna"
     place_memory_reasoning_effort: str | None = None
     practice_trail_seconds: int = Field(default=6 * 3600, ge=600)
+    # Her planner (services/strategy.py, plan_ahead): one call with no tools before her hands act, always at medium
+    # (the user's decision, 2026-11-28).
+    # A time she gives is a hard timeout; without one it has PLANNER_MAX_SECONDS.
+    planner_model: str = "gpt-6-luna"
+    planner_reasoning_effort: str | None = "medium"
+    planner_max_tokens: int = Field(default=12000, ge=1024)
+    planner_max_seconds: float = Field(default=180.0, ge=10)
+    # Her strategy reviewer (services/strategy.py): after the place review of a stretch of play.
+    strategy_review_model: str = "gpt-6-luna"
+    strategy_review_reasoning_effort: str | None = "medium"
+    strategy_review_max_tokens: int = Field(default=16000, ge=1024)
     strands_decider_url: str = "http://127.0.0.1:8765"
 
     def is_owner(self, email: str | None) -> bool:

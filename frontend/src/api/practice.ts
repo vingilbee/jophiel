@@ -1,10 +1,11 @@
 import { api } from './client'
-import type { PlaceEntry, PlaceLayout, PracticeNote, PracticeNoteStatus } from '../types/practice'
+import type { PlaceEntry, PlaceLayout, PracticeNote, PracticeNoteKind, PracticeNoteStatus } from '../types/practice'
 
 /** Her practice notes (owner only): read them, write your own, fix or remove hers. */
 export const practiceApi = {
   notes: () => api.get<PracticeNote[]>('/practice/notes'),
-  create: (place: string, text: string) => api.post<PracticeNote>('/practice/notes', { place, text }),
+  create: (place: string, text: string, kind: PracticeNoteKind = 'tool') =>
+    api.post<PracticeNote>('/practice/notes', { place, text, kind }),
   update: (id: string, change: { text?: string; status?: PracticeNoteStatus; pinned?: boolean }) =>
     api.patch<PracticeNote>(`/practice/notes/${id}`, change),
   remove: (id: string) => api.delete<void>(`/practice/notes/${id}`),

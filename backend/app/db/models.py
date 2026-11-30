@@ -3247,6 +3247,8 @@ class PracticeNote(Base):
     __table_args__ = (
         CheckConstraint("status IN ('known', 'to_try')", name="ck_practice_notes_status"),
         CheckConstraint("source IN ('practice', 'user')", name="ck_practice_notes_source"),
+        CheckConstraint("kind IN ('tool', 'strategy', 'thing')", name="ck_practice_notes_kind"),
+        CheckConstraint("basis IN ('seen', 'general')", name="ck_practice_notes_basis"),
         Index("ix_practice_notes_place", "user_id", "surface", "place"),
     )
 
@@ -3255,12 +3257,19 @@ class PracticeNote(Base):
     surface: Mapped[str] = mapped_column(String(16), nullable=False)
     place: Mapped[str] = mapped_column(String(80), nullable=False)
     tool: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # tool: how to use her tools well there (her hands read it with the screen); strategy: free text on how to play
+    # there (her planner reads it; migration d1f4b7a2c9e5, services/strategy.py), or ``thing``: what one kind of
+    # thing in the place is and does (her planner and her mind read it; migration e6c3a9f1d4b8).
+    kind: Mapped[str] = mapped_column(String(10), nullable=False, default="tool", server_default="tool")
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="known")
     source: Mapped[str] = mapped_column(String(8), nullable=False, default="practice")
     text: Mapped[str] = mapped_column(Text, nullable=False)
     evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    # What a note rests on (migration f8a2c5e9b1d3): ``seen`` (play, the game's own screens, the user's word) or
+    # ``general`` (a thing note from what the model knows of the game, not yet seen in play: always to_try).
+    basis: Mapped[str] = mapped_column(String(8), nullable=False, default="seen", server_default="seen")
     # Its earlier versions, newest first (migration d3a8f6b1c5e2): [{"text", "status", "tool", "at"}], at most
     # services/practice.HISTORY_KEPT. Only the reviewer reads them, to see advice going in circles.
     history: Mapped[list] = mapped_column(JSONB, nullable=False, default=list,
@@ -3337,6 +3346,28 @@ class PracticeReview(Base):
     # What she watches for from now on, per place it reviewed ({"place", "text"}; migration b2f7c4e9a1d8): the newest
     # review of a place holds what she sees with every screen there (none listed for it: nothing).
     watch: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class StrategyReview(Base):
+    """One look back of her strategy reviewer at a stretch of play (services/strategy.py; migration d1f4b7a2c9e5):
+    how her plans held up against what the screens showed (never the score), the user's strategies she used, and
+    what it changed in her strategy notes. The next review of the same place reads the newest few."""
+
+    __tablename__ = "strategy_reviews"
+    __table_args__ = (Index("ix_strategy_reviews_user", "user_id", "surface", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    surface: Mapped[str] = mapped_column(String(16), nullable=False)
+    places: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    planned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    plan_judgment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    user_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    looking_back: Mapped[str | None] = mapped_column(Text, nullable=True)
+    plans: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    changes: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

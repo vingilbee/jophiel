@@ -39,8 +39,9 @@ class FakeRedis:
         if self._b(f) not in h:
             h[self._b(f)] = self._b(v)
 
-    def hset(self, k, f, v):
-        self.data.setdefault(k, {})[self._b(f)] = self._b(v)
+    def hset(self, k, f=None, v=None, mapping=None):
+        for key, value in ({**(mapping or {}), **({f: v} if f is not None else {})}).items():
+            self.data.setdefault(k, {})[self._b(key)] = self._b(value)
 
     def hincrby(self, k, f, n):
         h = self.data.setdefault(k, {})
@@ -52,6 +53,9 @@ class FakeRedis:
 
     def hgetall(self, k):
         return dict(self.data.get(k, {}))
+
+    def hget(self, k, f):
+        return self.data.get(k, {}).get(self._b(f))
 
     def sadd(self, k, v):
         self.data.setdefault(k, set()).add(self._b(v))
@@ -425,7 +429,7 @@ def test_the_review_reads_earlier_stretches_and_earlier_versions_of_her_notes():
 def test_pictures_come_with_the_screen_after_and_are_spread_over_the_whole_stretch():
     steps = [P.Step(at=float(i), turn="t", tool="phone_tap_point", did="t", picture=i) for i in range(0, 80, 2)]
     pics = {i: {"jpeg": "", "caption": str(i)} for i in range(80)}  # odd ones: what came after each tap
-    shown, chosen = practice._pictures(steps, pics, last_look=79)
+    shown, chosen = practice._pictures(steps, pics, [79])
     assert len(chosen) <= P.PICTURES_REVIEWED and 79 in shown  # the last look too
     aimed = [k for k in shown if k % 2 == 0]
     assert aimed[0] == 0 and aimed[-1] >= 70  # early and late
@@ -433,7 +437,7 @@ def test_pictures_come_with_the_screen_after_and_are_spread_over_the_whole_stret
     assert chosen[shown[1]]["after"] == 0 and chosen[shown[0]]["after"] is None
     # Taps one after another: the screen after one is the next one's aim, so more of them fit.
     steps = [P.Step(at=float(i), turn="t", tool="phone_tap_point", did="t", picture=i) for i in range(40)]
-    shown, chosen = practice._pictures(steps, {i: {"jpeg": "", "caption": str(i)} for i in range(40)}, None)
+    shown, chosen = practice._pictures(steps, {i: {"jpeg": "", "caption": str(i)} for i in range(40)}, [])
     assert P.PICTURES_REVIEWED - 1 <= len(chosen) <= P.PICTURES_REVIEWED and 0 in shown and 39 in shown
 
 
@@ -609,3 +613,34 @@ def test_the_review_counts_only_her_own_notes_against_the_cap():
     assert f"[Clash of Clans] 1 of yours (at most {P.NOTES_PER_PLACE}), 5 of the user's (not counted)" in text
     assert "never remove a" in P.system_prompt() and "the user's notes don't count" in P.system_prompt()
 
+
+
+def test_her_looks_between_taps_reach_the_review_spread_with_the_last():
+    pics = {i: {"jpeg": "", "caption": str(i)} for i in range(60)}
+    steps = [P.Step(at=float(i), turn="t", tool="phone_tap_point", did="t", picture=i) for i in range(0, 30)]
+    looks = list(range(30, 60, 2))  # 15 looks while the battle went on
+    shown, chosen = practice._pictures(steps, pics, looks)
+    kept = [k for k in shown]
+    seen = [k for k in kept if k in looks]
+    assert len(seen) == practice.LOOKS_REVIEWED and 58 in seen and len(chosen) <= P.PICTURES_REVIEWED
+    assert practice.looks_of({"looks": "3,7,9"}) == [3, 7, 9] and practice.looks_of({"last_look": "4"}) == [4]
+
+
+def test_every_turns_last_screen_is_kept_as_a_look(monkeypatch):
+    client = FakeRedis()
+    for _ in range(3):
+        practice.last_look("u", "jpeg", caption="c", client=client)
+    meta = {k.decode(): v.decode() for k, v in client.hgetall(practice._key("meta", "u", "phone")).items()}
+    assert practice.looks_of(meta) == [0, 1, 2] and meta["last_look"] == "2"
+
+
+def test_a_screen_she_reads_while_her_hands_are_on_the_trail_is_kept_as_a_look_once(phone, monkeypatch):
+    looks = []
+    monkeypatch.setattr(practice, "last_look", lambda user_id, jpeg, **k: looks.append(k["caption"]))
+    monkeypatch.setattr(practice, "steps_so_far", lambda user_id, **k: 0)
+    asyncio.run(phone.tools["read_phone_screen"].ainvoke({}))
+    assert looks == []  # no stretch on the trail: nothing to review it with
+    monkeypatch.setattr(practice, "steps_so_far", lambda user_id, **k: 3)
+    asyncio.run(phone.tools["read_phone_screen"].ainvoke({}))
+    asyncio.run(phone.tools["read_phone_screen"].ainvoke({}))  # the same picture again: kept once
+    assert len(looks) == 1 and "a look: you only read the screen" in looks[0]

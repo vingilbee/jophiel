@@ -6,7 +6,9 @@
   trajectory's new chunks pulled from the game pack and handed to the capture writer
   (services/trajectory_capture.run_once). No memory, no model call.
 - ``practice_once`` (tool learning, 2026-11-26): her practice notes from a settled stretch of her hands
-  (services/practice.run_once)."""
+  (services/practice.run_once).
+- ``strategy_once`` (2026-11-28): her strategy review of a stretch of play the place review handed on
+  (services/strategy.run_once)."""
 from __future__ import annotations
 
 import logging
@@ -43,10 +45,16 @@ def practice_once() -> bool:
     return practice.run_once()
 
 
+def strategy_once() -> bool:
+    from app.services import strategy
+
+    return strategy.run_once()
+
+
 def place_memory_once() -> bool:
     from app.services import place_memory
 
     return place_memory.run_once()
 
 
-__all__ = ["run_once", "trajectory_once", "practice_once", "place_memory_once"]
+__all__ = ["run_once", "trajectory_once", "practice_once", "strategy_once", "place_memory_once"]

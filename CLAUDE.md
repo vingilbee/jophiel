@@ -96,6 +96,38 @@ Worlds of a place (2026-11-28): migration `c9d2e6a4f8b1` (`place_layouts.worlds`
 (world `''`), only landmarks, areas and things per world; a control says where it is and what it's for, never the
 value it shows. Each time she comes into a world it's counted and the updater reads the counts, so it tells names
 that come back (her village) from one visit (an opponent's base, a match): no app-specific rule.
+Strategy and planning (2026-11-28): migration `d1f4b7a2c9e5` (`practice_notes.kind` `tool` / `strategy`,
+`strategy_reviews`). Strategy notes are free text per place on how to play there (10 of hers, 10 of the user's); her
+hands read only tool notes, her planner only strategies. `plan_ahead(goal)` (her choice, phone tools): one
+call with no tools at `planner_reasoning_effort` (medium; steps say how each card looks, and the reviewer never takes her "no X here" as fact) over the newest picture and the place's strategies;
+no deadline of hers (the user's decision, 2026-11-29: a timed-out plan was lost whole), only `planner_max_seconds`; trace `var/plans.jsonl`. The plan
+lives for the sitting in Redis (`plan:<user>:<surface>`, an hour, wiped with her screens), whole with its place's
+first screen in a turn and then as the next step; `plan_step` / `end_plan`; it goes on the practice trail with its
+marks. A second reviewer (`services/strategy.py`, `strategy` worker) runs after the place review on a stretch with a
+plan or one the place reviewer calls play (`Review.play`), reading its verdict on her hands: strategy judged by play,
+never the score; `app/ai/strategy.check` holds it like the place reviewer (evidence for every change, a new one is
+to_try, no earlier version back, pinned never touched, the user's never removed and rewritten only when a plan of
+that stretch played it; their words stay in its history). Trace `var/strategy_reviews.jsonl`.
+Things in a place (2026-11-28): migration `e6c3a9f1d4b8` (`practice_notes.kind` `thing`). One note per building, trap,
+hero, troop or spell she met (what it looks like, where it turns up, what it did, what worked against it); the strategy
+reviewer keeps hers in the same call (`things`, `app/ai/strategy.check_things`: 30 of hers per place, seen once is
+to_try, from what the stretch showed incl. screens' text; the user's and pinned never changed). General game
+knowledge (migration `f8a2c5e9b1d3`, `practice_notes.basis` `seen` / `general`): for a thing the stretch showed, the
+reviewer may write what the model knows of it, always to_try and marked not seen in play; play rewrites it as seen,
+and general knowledge never overwrites a note from play. Her planner reads them beside strategies; her mind reads both in conversation with
+`read_play_notes(place?, hands?)` (a memory read tool, off on phone-scoped wakes like the rest).
+Under her finger (2026-11-29, `app/ai/tools/phone_under.py`): phone_tap_on / phone_tap_point / phone_tap_points cut a
+square around each point of the picture she tapped on and the caption model says what was there, while the phone taps;
+one line after the answer's first line (records keep only the first). A fact beside her words, no judgement in code.
+Her plan's reminders say what's done, what she skipped and why, and what's next (no "follow or leave").
+Her own looks (2026-11-29, `services/phone_look.py` `own_look` / `screen_for`): `come_back_to(on="phone")` on a turn
+that has their screen is a look too (same message, window and checks, at setting and when due; code's next look never
+replaces it); past the window or after their newer words it wakes her without the screen. A moved look stays a look.
+Thing notes say what a thing did (to which troops, what stopped it), by the game's name; seen only standing or moving
+is no note; known needs its effect seen again or an info screen.
+The planner may answer `nothing_yet` (a loading screen, another app): no plan kept, she's told what it saw. Every turn
+of hers keeps its last screen on the practice trail, and every read_phone_screen while a stretch is on it (`practice.last_look` / `looks`); both
+reviewers see up to `LOOKS_REVIEWED` (6) of them, spread, always the last.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -163,7 +195,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
         integrations.py # Google OAuth connect/callback/status/disconnect
         desktop.py      # desktop agent environments/sessions/plan under /api/desktop (404 unless DESKTOP_AGENT_ENABLED);
                         #   PUT/GET .../environments/{id}/security: the owner's security-monitoring switch + channel health
-        practice.py     # her practice notes (tool learning): GET/POST/PATCH/DELETE /api/practice/notes (owner only);
+        practice.py     # her practice notes (tool learning) and strategies (kind): GET/POST/PATCH/DELETE /api/practice/notes (owner only);
                         #   her pictures of places: GET/PATCH/DELETE /api/practice/places
         learning.py     # moves she taught herself and her challenges under /api/learning; learning capture
                         #   (chains, gaps, trajectory) under /api/learning/capture
@@ -197,6 +229,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
       vision.py         # captions a screen frame to one line (small model)
       /observe          # registry.py: what each kind of observation looks like and its memory rule (pure)
       practice.py       # her practice notes (pure): the trail's steps, the reviewer's prompt and contract, checks, how notes read
+      strategy.py       # her strategy (pure): the planner's contract and prompt, her live plan, the strategy reviewer's contract and check
       place_memory.py   # her picture of a place (pure): the updater's prompt and contract, how a picture reads to her
       /security         # coverage.py: what she could see of a log channel over a window, and why not the rest (pure)
       /recall           # contracts.py: recall requests, typed results, memory references, limits (pure);
@@ -333,6 +366,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   heartbeat), push.py (push
                        #   outbox: her messages the user hasn't seen anywhere, re-checked when due), fcm.py (FCM HTTP v1);
                        #   follow_through.py: promises a change made due: her wake to act, attempts, checks;
+                       #   strategy.py: her plans (plan_ahead's model call, the sitting's plan) and her strategy review;
                        #   coordinator.py: background thinking she started and the durable wake events that bring her
                        #   back (finished thinking, her thoughts and proposals, reconsiderations she scheduled), outputs
                        #   per wake; autonomous_speech.py: those events' delivery fences)

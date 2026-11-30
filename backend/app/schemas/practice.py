@@ -15,12 +15,14 @@ class PracticeNoteOut(BaseModel):
     surface: str
     place: str
     tool: str | None
+    kind: Literal["tool", "strategy", "thing"]
     status: Literal["known", "to_try"]
     source: Literal["practice", "user"]
     text: str
     evidence: str | None
     revision: int
     pinned: bool
+    basis: Literal["seen", "general"] = "seen"
     created_at: datetime
     updated_at: datetime
 
@@ -29,6 +31,8 @@ class PracticeNoteCreate(BaseModel):
     place: str = Field(min_length=1, max_length=80)
     text: str = Field(min_length=1, max_length=800)
     tool: str | None = Field(None, max_length=40)
+    # strategy: free text on how to play there, read by her planner; thing: what one thing there is and does
+    kind: Literal["tool", "strategy", "thing"] = "tool"
     surface: Literal["phone"] = "phone"
 
 
