@@ -36,12 +36,34 @@ const COPY: Record<PracticeNoteKind, { title: string; intro: string; placeholder
     placeholder: 'A note of yours, e.g. Monolith: dark obelisk on Town Hall 15+, melts strong single troops',
     empty: 'Nothing yet. These come after she plays a game, or add one.',
   },
+  talk: {
+    title: 'How she is with you',
+    intro:
+      'After a conversation has been quiet for a while, she looks back over it and keeps notes on her own habits with ' +
+      'you: something she did and what came of it, each from the messages it happened in. She reads them whenever ' +
+      'she talks with you. Yours are never changed by her reviews; pin one of hers to keep it as it is.',
+    placeholder: 'A note of yours, e.g. after a game, tell me one thing that happened, not all of it',
+    empty: 'Nothing yet. These come after she looks back over a conversation, or add one.',
+  },
+  person: {
+    title: 'What she knows of you',
+    intro:
+      'From the same looking back: how you talk, what lands with you, what you have said about how you like things. ' +
+      'Only from your conversations, never from what people in general are like. Facts about your life live in her ' +
+      'memory instead.',
+    placeholder: 'A note of yours, e.g. I like short replies when I am busy',
+    empty: 'Nothing yet. These come after she looks back over a conversation, or add one.',
+  },
 }
+
+/** Notes that belong to her conversations with you, not to a place on your phone. */
+const CONVERSATION_KINDS: PracticeNoteKind[] = ['talk', 'person']
 
 /** What she learned in a place, per app: hers from practice, yours by your word, of one kind (tool notes,
  *  strategies or things). Edit or remove any; an edit makes a note yours. Pin one to keep it as it is without making it yours. */
 export function PracticeNotes({ kind = 'tool' }: { kind?: PracticeNoteKind }) {
   const copy = COPY[kind]
+  const conversation = CONVERSATION_KINDS.includes(kind)
   const [notes, setNotes] = useState<PracticeNote[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [place, setPlace] = useState('')
@@ -71,7 +93,11 @@ export function PracticeNotes({ kind = 'tool' }: { kind?: PracticeNoteKind }) {
 
   const byPlace = useMemo(() => {
     const groups = new Map<string, PracticeNote[]>()
-    for (const note of (notes ?? []).filter((n) => (n.kind ?? 'tool') === kind)) {
+    // Notes on people on their phone (surface phone_person) share these kinds but show under the Phone part's People.
+    const mine = (notes ?? []).filter(
+      (n) => (n.kind ?? 'tool') === kind && (!conversation || n.surface === 'conversation'),
+    )
+    for (const note of mine) {
       const list = groups.get(note.place) ?? []
       list.push(note)
       groups.set(note.place, list)
@@ -88,28 +114,31 @@ export function PracticeNotes({ kind = 'tool' }: { kind?: PracticeNoteKind }) {
         className="mb-6 flex flex-col gap-2 sm:flex-row"
         onSubmit={(event) => {
           event.preventDefault()
-          if (!place.trim() || !text.trim()) return
+          const where = conversation ? 'conversation' : place.trim()
+          if (!where || !text.trim()) return
           void act(async () => {
-            await practiceApi.create(place.trim(), text.trim(), kind)
+            await practiceApi.create(where, text.trim(), kind)
             setText('')
           })
         }}
       >
-        <input
-          value={place}
-          onChange={(event) => setPlace(event.target.value)}
-          placeholder="App (as the screen names it)"
-          aria-label="App"
-          className="rounded-md border border-[#1C2228] bg-[#0F1317] px-3 py-2 text-[13px] sm:w-56"
-        />
+        {!conversation && (
+          <input
+            value={place}
+            onChange={(event) => setPlace(event.target.value)}
+            placeholder="App (as the screen names it)"
+            aria-label="App"
+            className="rounded-md border border-[#1C2228] bg-[#0F1317] px-3 py-2 text-[13px] sm:w-56"
+          />
+        )}
         {kind !== 'tool' ? (
           <textarea
             value={text}
             onChange={(event) => setText(event.target.value)}
             placeholder={copy.placeholder}
-            aria-label={kind === 'strategy' ? 'Strategy' : 'Thing'}
+            aria-label={kind === 'strategy' ? 'Strategy' : conversation ? 'Note' : 'Thing'}
             rows={2}
-            maxLength={kind === 'strategy' ? 800 : 500}
+            maxLength={kind === 'strategy' ? 800 : conversation ? 400 : 500}
             className="min-w-0 flex-1 rounded-md border border-[#1C2228] bg-[#0F1317] px-3 py-2 text-[13px]"
           />
         ) : (
@@ -129,7 +158,7 @@ export function PracticeNotes({ kind = 'tool' }: { kind?: PracticeNoteKind }) {
       {notes !== null && byPlace.length === 0 && <p className="text-[13px] text-[#8C97A3]">{copy.empty}</p>}
       {byPlace.map(([where, list]) => (
         <div key={where} className="mb-6">
-          <h3 className="mb-2 text-[13px] font-semibold text-[#C9D1D9]">{where}</h3>
+          {!conversation && <h3 className="mb-2 text-[13px] font-semibold text-[#C9D1D9]">{where}</h3>}
           <ul className="flex flex-col gap-2">
             {list.map((note) => (
               <Note key={note.id} note={note} act={act} />

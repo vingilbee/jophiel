@@ -1,4 +1,4 @@
-"""Her relationships with people on the phone, in shadow (affinity B2: docs/PHONE_PHASE_8_AFFINITY_B2.md).
+"""Her relationships with people on the phone (affinity B2: docs/PHONE_PHASE_8_AFFINITY_B2.md).
 
 Builds on B1 (services/phone_people.py: people, conversations, her outbound replies). Code supplies facts and
 enforces audience boundaries; her mind judges who was addressed, what an exchange meant and whether anything changed.
@@ -9,17 +9,9 @@ enforces audience boundaries; her mind judges who was addressed, what an exchang
   (the user's, or hers unconfirmed), what it replies to when the phone says, and what she has sent there through
   a reply button. Unknowns are said: a message in a direct chat on the user's account can be for them or for her,
   and nothing here decides which.
-- **Her reading of an exchange** (``note_exchange``): the messages it rests on (their ``msg:`` handles), who she
-  judged they were addressed to, a short observation scoped to that conversation, the person's exact words when it
-  rests on a statement, and the conversations those words explicitly name. One record per set of events
-  (``PhoneExchange.event_key``): a replayed notification has one effect. In the same transaction, under the
-  affinity row's lock:
-  - **relationship proposals** (shadow): the fields she judged changed, each a ``PhoneRelationshipEvidence`` row
-    with its value, observation, exchange and audience; the shadow view (``PhoneAffinityShadow``) is recomputed
-    from the rows not retracted, so concurrent changes to different fields both stand. Familiarity moves past
-    "new" only once they have spoken: she has written where they are and they have addressed her (her own words
-    alone never make it mutual). A message to the user can shape her impression; it never makes them familiar.
-  Nothing here is read by her active relationship record, ``read_person``, her prompts or scheduling.
+- **What she learns about people there** isn't here any more (2026-11-30, the user's decision): her readings of
+  exchanges and the shadow labels (familiarity, warmth, initiative) were replaced by her looking back over each chat
+  (services/phone_review.py: notes per person, from a short-lived trail). ``relationship_lines`` shows those notes.
 - **Requests for space** (``note_request_for_space``): the person's exact words, active at once, kept apart from
   proposals and the note (a later note rewrite never touches it). ``everywhere`` or the conversation it was said in,
   and a topic when they named one (other topics stay open). She reads them (``read_person``) and so does the check
@@ -27,7 +19,7 @@ enforces audience boundaries; her mind judges who was addressed, what an exchang
 - **What the user authorized** (``authorize_detail``): a detail for one person in one conversation; a direct chat's
   authorization never covers a group. Recorded only when the user's own message explicitly grants it
   (services/phone_authority.py); every reader checks the source again (``phone_authority.grant_stands``).
-- **Inspection and correction** (``review`` / ``retract``): ``GET /api/memory/people/{id}/review``. Deleting a person
+- **Inspection** (``review``): ``GET /api/memory/people/{id}/review``. Deleting a person
   (B1 ``delete_person``) removes every record here (cascade).
 
 Review records keep a short scoped observation and references, never the notification's other text; long digit runs
@@ -44,15 +36,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Iterable
 
-from sqlalchemy import exists, select
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    PhoneAffinity, PhoneAffinityShadow, PhoneContactBoundary, PhoneConversation,
-    PhoneConversationMember, PhoneDisclosure, PhoneExchange, PhoneOutbound, PhonePerson, PhonePersonKey,
-    PhoneRelationshipEvidence,
+    PhoneContactBoundary, PhoneConversation, PhoneConversationMember, PhoneDisclosure, PhoneOutbound, PhonePerson, PhonePersonKey,
 )
 from app.db.session import SessionLocal
 from app.services import phone_notifications, phone_people, phone_state
@@ -60,17 +50,11 @@ from app.services import phone_notifications, phone_people, phone_state
 log = logging.getLogger(__name__)
 
 EVENT_PREFIX = "msg:"
-OBSERVATION_CHARS = 300
 WORDS_CHARS = 300
 TOPIC_CHARS = 120
 DETAIL_CHARS = 500
 TEXT_CHARS = 400
-EXCHANGES_READ = 6  # earlier readings of a conversation shown to her
 SENT_READ = 6
-DIMENSIONS = ("familiarity", "warmth", "initiative", "note")
-ADDRESSED = {"you": "her", "the_user": "owner", "everyone": "group", "unclear": "unclear"}
-ADDRESSED_WORDS = {"her": "to you", "owner": "to the user", "group": "to everyone there",
-                   "unclear": "unclear who it was for"}
 DIGITS = re.compile(r"\d(?:[\s\-.]?\d){3,}")  # four digits or more: a code, an account or card number
 
 
@@ -85,10 +69,6 @@ def _clean(value: str | None, limit: int) -> str:
 
 def _norm(value: str | None) -> str:
     return " ".join((value or "").split()).casefold()
-
-
-def _masked(value: str) -> str:
-    return DIGITS.sub("[number]", value)
 
 
 def _words(text: str) -> set[str]:
@@ -172,7 +152,7 @@ def _conversation_notifications(user_id: uuid.UUID, handle: str) -> tuple[object
 
 def read_conversation(user_id: uuid.UUID, handle: str, *, now: float | None = None) -> str:
     """What she can read of the conversation behind a notification: its messages with who wrote them, her own
-    replies (confirmed or not), what each replies to when known, what she sent there, and her earlier readings."""
+    replies (confirmed or not), what each replies to when known, and what she sent there."""
     now = time.time() if now is None else now
     n, same = _conversation_notifications(user_id, handle)
     if n is None:
@@ -207,15 +187,9 @@ def read_conversation(user_id: uuid.UUID, handle: str, *, now: float | None = No
                 PhoneOutbound.user_id == user_id, PhoneOutbound.conversation_id == n.conversation_id,
                 PhoneOutbound.status.in_(("sent", "unknown"))).order_by(PhoneOutbound.created_at.desc())
                 .limit(SENT_READ)).all() if n.conversation_id else []
-            conversation = db.scalar(select(PhoneConversation).where(
-                PhoneConversation.user_id == user_id, PhoneConversation.conversation_id == n.conversation_id)) \
-                if n.conversation_id else None
-            readings = db.scalars(select(PhoneExchange).where(
-                PhoneExchange.user_id == user_id, PhoneExchange.conversation_id == conversation.id)
-                .order_by(PhoneExchange.at.desc()).limit(EXCHANGES_READ)).all() if conversation else []
     except SQLAlchemyError:
         log.warning("phone_relationships: a conversation's records could not be read", exc_info=True)
-        out.append("What you sent here and your earlier readings couldn't be read just now (don't assume none).")
+        out.append("What you sent here couldn't be read just now (don't assume nothing).")
         return "\n".join(out)
     if sent:
         out.append("What you've sent here through a reply button (newest first):")
@@ -223,15 +197,11 @@ def read_conversation(user_id: uuid.UUID, handle: str, *, now: float | None = No
                 + (" (it may not have arrived)" if row.status == "unknown" else "") for row in sent]
     else:
         out.append("You haven't sent anything here.")
-    if readings:
-        out.append("Your earlier readings of this conversation (newest first):")
-        out += [f"- {phone_state.span(now - r.at.timestamp())} ago, {ADDRESSED_WORDS[r.addressed]}: {r.observation}"
-                for r in readings]
     return "\n".join(out)
 
 
 # --------------------------------------------------------------------------- #
-# Her reading of an exchange: shadow proposals, and a personal lesson
+# What a request for space rests on
 # --------------------------------------------------------------------------- #
 
 class Refused(ValueError):
@@ -282,181 +252,18 @@ def _their_words(cited: Cited, words: str | None) -> str | None:
     return words
 
 
-def _resolve_records(db: Session, user_id: uuid.UUID, cited: Cited) -> tuple[PhonePerson, PhoneConversation,
-                                                                            PhoneAffinity]:
-    """The person, the conversation and the affinity row (locked), as B1 recorded them. A missing one is a
-    lookup failure: nothing is created and nothing changes."""
+def _resolve_records(db: Session, user_id: uuid.UUID, cited: Cited) -> tuple[PhonePerson, PhoneConversation]:
+    """The person (locked) and the conversation, as B1 recorded them. A missing one is a lookup failure: nothing is
+    created and nothing changes."""
     key = db.scalar(select(PhonePersonKey).where(PhonePersonKey.user_id == user_id,
                                                  PhonePersonKey.sender_id == cited.sender_id))
-    person = db.get(PhonePerson, key.person_id) if key is not None else None
+    person = db.get(PhonePerson, key.person_id, with_for_update=True) if key is not None else None
     conversation = db.scalar(select(PhoneConversation).where(
         PhoneConversation.user_id == user_id,
         PhoneConversation.conversation_id == cited.notification.conversation_id))
     if person is None or person.status != "active" or conversation is None:
         raise Refused("who wrote isn't recorded yet (couldn't look them up): nothing was changed")
-    affinity = db.scalar(select(PhoneAffinity).where(PhoneAffinity.user_id == user_id,
-                                                     PhoneAffinity.person_id == person.id).with_for_update())
-    if affinity is None:
-        raise Refused("their relationship record couldn't be read: nothing was changed")
-    return person, conversation, affinity
-
-
-def _sent_before(user_id: uuid.UUID, conversation_id: str, at: datetime):
-    """Her replies that count as taking part in an exchange at ``at``: sent in that conversation before it (the
-    phone's clock against ours allowed for). The one cutoff for eligibility and for what the learner is shown."""
-    return (PhoneOutbound.user_id == user_id, PhoneOutbound.conversation_id == conversation_id,
-            PhoneOutbound.status == "sent", PhoneOutbound.created_at <= at + phone_people.CLOCK_SKEW)
-
-
-def _participated(db: Session, user_id: uuid.UUID, conversation: PhoneConversation, before: datetime) -> bool:
-    """She had written in this conversation (a reply that was sent) before these messages: a message from before
-    her first reply there is not an exchange she took part in."""
-    return bool(db.scalar(select(exists().where(*_sent_before(user_id, conversation.conversation_id, before)))))
-
-
-def _spoken(db: Session, user_id: uuid.UUID, person: PhonePerson, *, addressed_now: bool) -> bool:
-    """They have spoken: she has written where they are, and they have addressed her (now or before). Her own
-    outgoing words alone never count."""
-    shared = select(PhoneConversation.conversation_id).join(
-        PhoneConversationMember, PhoneConversationMember.conversation_id == PhoneConversation.id).where(
-        PhoneConversationMember.person_id == person.id)
-    wrote = db.scalar(select(exists().where(PhoneOutbound.user_id == user_id, PhoneOutbound.status == "sent",
-                                            PhoneOutbound.conversation_id.in_(shared))))
-    addressed = addressed_now or db.scalar(select(exists().where(PhoneExchange.person_id == person.id,
-                                                                 PhoneExchange.addressed == "her")))
-    return bool(wrote and addressed)
-
-
-def _audiences(db: Session, person: PhonePerson, here: PhoneConversation, words: str | None,
-               names: list[str]) -> tuple[list[str], list[str]]:
-    """The other conversations the person's own words explicitly cover: each must be one they share with the user,
-    named in their words. Returns (conversation pks, refusals)."""
-    out, refused = [], []
-    names = [_clean(n, 80) for n in names or [] if n and n.strip()]
-    if not names:
-        return out, refused
-    if not words:
-        return out, ["another conversation is covered only when their own words (their_words) name it"]
-    rooms = db.scalars(select(PhoneConversation).join(
-        PhoneConversationMember, PhoneConversationMember.conversation_id == PhoneConversation.id).where(
-        PhoneConversationMember.person_id == person.id, PhoneConversation.id != here.id)).all()
-    said = _norm(words)
-    for name in names:
-        matches = [c for c in rooms if c.title and (_norm(name) in _norm(c.title) or _norm(c.title) in _norm(name))]
-        if len(matches) != 1:
-            refused.append(f'"{name}": not one conversation they share with the user')
-            continue
-        title_words = _words(matches[0].title) or {_norm(matches[0].title)}
-        if not any(w in said for w in title_words):
-            refused.append(f'"{name}": their words don\'t name it')
-            continue
-        out.append(str(matches[0].id))
-    return list(dict.fromkeys(out)), refused
-
-
-def _recompute(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> PhoneAffinityShadow:
-    """The shadow view from the evidence not retracted: per field, the latest proposal. Under the affinity lock."""
-    rows = db.scalars(select(PhoneRelationshipEvidence).where(
-        PhoneRelationshipEvidence.person_id == person_id, PhoneRelationshipEvidence.retracted_at.is_(None),
-        PhoneRelationshipEvidence.value.is_not(None))
-        .order_by(PhoneRelationshipEvidence.created_at, PhoneRelationshipEvidence.id)).all()
-    latest = {row.dimension: row for row in rows}
-    shadow = db.get(PhoneAffinityShadow, person_id, with_for_update=True)
-    if shadow is None:
-        shadow = PhoneAffinityShadow(person_id=person_id, user_id=user_id, version=0)
-        db.add(shadow)
-    for name in ("familiarity", "warmth", "initiative"):
-        setattr(shadow, name, latest[name].value if name in latest else None)
-    shadow.note = latest["note"].value if "note" in latest else None
-    shadow.note_conversation_id = latest["note"].conversation_id if "note" in latest else None
-    shadow.version = (shadow.version or 0) + 1
-    shadow.updated_at = _now()
-    db.flush()
-    return shadow
-
-
-def note_exchange(user_id: uuid.UUID, handle: str, *, about: list[str], addressed: str, meaning: str,
-                  their_words: str | None = None, changed: dict[str, str] | None = None,
-                  also_for: list[str] | None = None) -> str:
-    """Record her reading of an exchange (see the module docstring). Returns what was recorded, in plain words.
-    Every refusal leaves everything as it was."""
-    who = ADDRESSED.get(addressed, addressed if addressed in ADDRESSED_WORDS else None)
-    if who is None:
-        return "Not recorded: addressed must be one of you, the_user, everyone, unclear."
-    meaning = _masked(_clean(meaning, OBSERVATION_CHARS))
-    if not meaning:
-        return "Not recorded: say what the exchange meant, in a few words (meaning)."
-    changed = {k: v for k, v in (changed or {}).items() if v not in (None, "")}
-    bad = [k for k in changed if k not in DIMENSIONS]
-    labels = {k: v for k, v in changed.items() if k != "note"}
-    if bad or not phone_people.valid_labels(**labels):
-        return (f"Not recorded: {', '.join(bad) or 'a label'} isn't one of the fields or values (familiarity: "
-                f"{', '.join(phone_people.FAMILIARITY)}; warmth: {', '.join(phone_people.WARMTH)}; initiative: "
-                f"{', '.join(phone_people.INITIATIVE)}; note: a few words).")
-    if "note" in changed:
-        changed["note"] = _masked(_clean(changed["note"], OBSERVATION_CHARS))
-    try:
-        cited = _cited(user_id, handle, about)
-        words = _their_words(cited, their_words)
-    except Refused as exc:
-        return f"Not recorded: {exc}."
-    events = [line.event_id for line in cited.lines]
-    key = event_key(events)
-    at = max((line.at for line in cited.lines if line.at), default=_now())
-    notes: list[str] = []
-    try:
-        with SessionLocal.begin() as db:
-            person, conversation, affinity = _resolve_records(db, user_id, cited)
-            participated = _participated(db, user_id, conversation, at)
-            applies, refused = _audiences(db, person, conversation, words, also_for or [])
-            notes += [f"not covered: {r}" for r in refused]
-            made = db.scalar(insert(PhoneExchange).values(
-                id=uuid.uuid4(), user_id=user_id, person_id=person.id, conversation_id=conversation.id,
-                event_key=key, events=events, addressed=who, participated=participated, observation=meaning,
-                their_words=words, applies_to=applies, at=at,
-            ).on_conflict_do_nothing(constraint="uq_phone_exchanges_event").returning(PhoneExchange.id))
-            if made is None:
-                return ("Already noted: you recorded your reading of these messages before (a notification seen "
-                        "again has one effect). Nothing changed.")
-            exchange = db.get(PhoneExchange, made)
-            if "familiarity" in changed and changed["familiarity"] != "new" \
-                    and not _spoken(db, user_id, person, addressed_now=who == "her"):
-                notes.append("familiarity not proposed: you two haven't spoken yet (they haven't addressed you "
-                             "where you've written; your own messages alone don't make it mutual)")
-                changed.pop("familiarity")
-            for dimension, value in changed.items():
-                db.execute(insert(PhoneRelationshipEvidence).values(
-                    id=uuid.uuid4(), user_id=user_id, person_id=person.id, conversation_id=conversation.id,
-                    event_id=key, dimension=dimension, observation=meaning, value=value, exchange_id=exchange.id,
-                ).on_conflict_do_nothing(constraint="uq_phone_relationship_evidence_event"))
-            if changed:
-                _recompute(db, user_id, person.id)
-    except Refused as exc:
-        return f"Not recorded: {exc}."
-    except SQLAlchemyError:
-        log.warning("phone_relationships: an exchange could not be recorded", exc_info=True)
-        return "Not recorded: their records couldn't be written just now. Nothing changed."
-    said = [f"Noted your reading of {len(events)} message{'s' if len(events) != 1 else ''} with "
-            f"{phone_people.handle(person.id)} ({ADDRESSED_WORDS[who]})."]
-    if changed:
-        said.append("Proposed (shadow: for review, not part of your record yet): "
-                    + ", ".join(f"{k} {v}" for k, v in changed.items()) + ".")
-    if applies:
-        said.append(f"Their words cover {len(applies)} other conversation{'s' if len(applies) != 1 else ''} too.")
-    return " ".join(said + [n[0].upper() + n[1:] + "." for n in notes])
-
-
-def retract(db: Session, user_id: uuid.UUID, evidence_id: uuid.UUID) -> bool:
-    """A correction: one proposal stops counting and the shadow view is recomputed (in the caller's transaction)."""
-    row = db.get(PhoneRelationshipEvidence, evidence_id)
-    if row is None or row.user_id != user_id:
-        return False
-    db.scalar(select(PhoneAffinity).where(PhoneAffinity.person_id == row.person_id).with_for_update())
-    if row.retracted_at is None:
-        row.retracted_at = _now()
-        db.flush()
-        _recompute(db, user_id, row.person_id)
-    return True
+    return person, conversation
 
 
 # --------------------------------------------------------------------------- #
@@ -480,7 +287,7 @@ def note_request_for_space(user_id: uuid.UUID, handle: str, *, about: list[str],
     key = event_key(line.event_id for line in cited.lines)
     try:
         with SessionLocal.begin() as db:
-            person, conversation, _ = _resolve_records(db, user_id, cited)
+            person, conversation = _resolve_records(db, user_id, cited)
             made = db.scalar(insert(PhoneContactBoundary).values(
                 id=uuid.uuid4(), user_id=user_id, person_id=person.id, conversation_id=conversation.id,
                 scope="everywhere" if everywhere else "here", topic=topic, words=words, event_key=key,
@@ -508,36 +315,26 @@ def active_boundaries(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
     return [r for r in rows if r.scope == "everywhere" or r.conversation_id == conversation_pk]
 
 
-FAMILIARITY_WORDS = {"new": "you don't know them yet", "acquainted": "you've begun to know them",
-                     "familiar": "you know them", "close": "you're close"}
-WARMTH_WORDS = {"wary": "wary of them", "cool": "a little cool towards them", "neutral": "neither warm nor cool",
-                "warm": "warm towards them", "fond": "fond of them"}
-INITIATIVE_WORDS = {"none": "you don't reach out to them on your own", "would_enjoy": "you'd enjoy reaching out now "
-                    "and then", "wants_to": "you want to keep in touch", "holding_back": "you're holding back from "
-                    "reaching out"}
-
-
 def relationship_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
                        conversation_pk: uuid.UUID) -> list[str]:
-    """Her active relationship with the person she'd answer, for a reply in one conversation
-    (docs/PHONE_AFFINITY_PRIVACY_PLAN.md step 4): how well she knows them, how warm she is, whether she reaches out
-    (three separate things), her note only when it belongs to this conversation, and their requests for space that
-    cover it with who asked and who may reopen it. How well she knows them never changes what she may tell them."""
+    """What she knows of the person she'd answer, for a reply in one conversation
+    (docs/PHONE_AFFINITY_PRIVACY_PLAN.md step 4): her notes on them from looking back over their chats
+    (services/phone_review.py: about them only), and their requests for space that cover it. Knowing them never
+    changes what she may tell them."""
+    from app.services import phone_review
+
     person = db.get(PhonePerson, person_id)
     if person is None or person.user_id != user_id:
         return []
-    affinity = db.scalar(select(PhoneAffinity).where(PhoneAffinity.user_id == user_id,
-                                                     PhoneAffinity.person_id == person_id))
     name = _clean(person.display_name, 40) or phone_people.handle(person_id)
     out = [f"- {name} [{phone_people.handle(person_id)}]"]
-    if affinity is None:
-        out.append("- Your record with them couldn't be read: treat them as someone you don't know yet.")
+    notes = phone_review.note_lines(db, user_id, person_id)
+    if notes:
+        out.append("- What you've come to know of them, from looking back over chats they were in (your own "
+                   "reading, to weigh; what they say now comes first):")
+        out += [f"  - {line}" for line in notes]
     else:
-        out.append(f"- Familiarity: {FAMILIARITY_WORDS.get(affinity.familiarity, affinity.familiarity)}. Warmth: "
-                   f"{WARMTH_WORDS.get(affinity.warmth, affinity.warmth)}. Reaching out: "
-                   f"{INITIATIVE_WORDS.get(affinity.initiative, affinity.initiative)}.")
-        if affinity.note and affinity.note_conversation_id in (None, conversation_pk):
-            out.append(f"- Your note on them: {_clean(affinity.note, OBSERVATION_CHARS)}")
+        out.append("- You have no notes on them yet: you don't know them beyond this conversation.")
     for b in active_boundaries(db, user_id, person_id, conversation_pk):
         here = b.conversation_id == conversation_pk
         if b.topic:
@@ -548,7 +345,7 @@ def relationship_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
         else:
             out.append("- They asked for space" + (f': "{b.words}"' if here else " (meant everywhere)")
                        + ". Don't reach out to them; answer only if they write to you, and briefly.")
-    out.append("- How well you know them, or how warm you are, never lets you tell them anything about the user: "
+    out.append("- Knowing them, however well, never lets you tell them anything about the user: "
                "only what the user authorized for them here (below, when there is anything).")
     return out
 
@@ -622,13 +419,12 @@ def authorize_detail(user_id: uuid.UUID, name: str, detail: str, *, conversation
 # --------------------------------------------------------------------------- #
 
 def review(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> dict | None:
-    """Everything B2 holds about one person, for backend review: the active record next to the shadow view, every
-    proposal with its provenance, her readings, requests for space and authorizations."""
+    """Everything held about one person, for backend review: her notes on them, requests for space and
+    authorizations."""
+    from app.services import phone_review
     person = db.scalar(select(PhonePerson).where(PhonePerson.id == person_id, PhonePerson.user_id == user_id))
     if person is None:
         return None
-    affinity = db.scalar(select(PhoneAffinity).where(PhoneAffinity.person_id == person_id))
-    shadow = db.get(PhoneAffinityShadow, person_id)
     titles = {c.id: c.title for c in db.scalars(select(PhoneConversation).where(
         PhoneConversation.user_id == user_id))}
 
@@ -637,25 +433,9 @@ def review(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> dict | None
 
     return {
         "person": {"id": person.id, "handle": phone_people.handle(person.id), "display_name": person.display_name},
-        "active": None if affinity is None else {
-            "familiarity": affinity.familiarity, "warmth": affinity.warmth, "initiative": affinity.initiative,
-            "note": affinity.note, "note_conversation": room(affinity.note_conversation_id),
-            "version": affinity.version},
-        "shadow": None if shadow is None else {
-            "familiarity": shadow.familiarity, "warmth": shadow.warmth, "initiative": shadow.initiative,
-            "note": shadow.note, "note_conversation": room(shadow.note_conversation_id), "version": shadow.version,
-            "updated_at": shadow.updated_at},
-        "evidence": [{"id": e.id, "dimension": e.dimension, "value": e.value, "observation": e.observation,
-                      "event_key": e.event_id, "exchange_id": e.exchange_id, "audience": room(e.conversation_id),
-                      "created_at": e.created_at, "retracted_at": e.retracted_at}
-                     for e in db.scalars(select(PhoneRelationshipEvidence).where(
-                         PhoneRelationshipEvidence.person_id == person_id)
-                         .order_by(PhoneRelationshipEvidence.created_at))],
-        "exchanges": [{"id": x.id, "audience": room(x.conversation_id), "events": x.events, "addressed": x.addressed,
-                       "participated": x.participated, "observation": x.observation, "their_words": x.their_words,
-                       "applies_to": [room(uuid.UUID(c)) for c in x.applies_to or []], "at": x.at}
-                      for x in db.scalars(select(PhoneExchange).where(PhoneExchange.person_id == person_id)
-                                          .order_by(PhoneExchange.at))],
+        "notes": [{"id": n.id, "kind": n.kind, "status": n.status, "source": n.source, "text": n.text,
+                   "evidence": n.evidence, "updated_at": n.updated_at}
+                  for n in phone_review._note_rows(db, user_id, [str(person_id)])],
         "boundaries": [{"id": b.id, "scope": b.scope, "topic": b.topic, "words": b.words,
                         "said_in": room(b.conversation_id), "created_at": b.created_at, "lifted_at": b.lifted_at}
                        for b in db.scalars(select(PhoneContactBoundary).where(

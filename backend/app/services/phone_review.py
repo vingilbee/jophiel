@@ -1,0 +1,329 @@
+"""Looking back over chats on the user's phone (2026-11-30, the user's decision): her conversation reviewer
+(app/ai/conversation_review.py) on the people she meets there. It replaces affinity B2's readings of exchanges and
+shadow labels (familiarity, warmth, initiative); requests for space, what the user authorized and the check on every
+outgoing message stay as they were (services/phone_relationships.py, phone_reply_check.py).
+
+- **The trail.** Every message a chat notification shows, once (by its event id), goes on a short-lived trail per
+  conversation in Redis (``phone_review:trail:<user>:<conversation>``): never in Postgres; deleted when a review
+  takes it, after ``phone_review_trail_seconds`` at most, and with everything else the phone reported when the user
+  switches the notification sense off. Every chat she sees (the user's decision), whether or not she wrote there.
+- **When.** A conversation's trail is reviewed once it has been quiet ``conversation_review_quiet_seconds``.
+- **The stretch.** The trail's messages with her own replies there (``phone_outbound``) by time. People are
+  labelled p1, p2… by first appearance; a message written on the phone is the user's, or hers when it matched one of
+  her sends. Nothing else of the user's is shown.
+- **The review.** The conversation reviewer in its phone form: notes about one person each (``about``), no watch
+  lines or questions; a check model reads each against the phone policy (nothing about the user, nothing about
+  anyone else; fails closed).
+- **Notes.** ``practice_notes`` on surface ``phone_person``, place = the person's id; forgotten with the person
+  (``phone_people.delete_person``). She reads a person's notes only where that person is concerned: a wake that can
+  write to them (``phone_relationships.relationship_lines``) and ``read_person``.
+- Trace: ``var/phone_reviews.jsonl`` (counts and changes, never the messages).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import redis
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.ai import conversation_review as C
+from app.core.config import get_settings
+from app.db.models import PhoneConversation, PhoneOutbound, PhonePerson, PhonePersonKey, PracticeNote
+from app.db.session import SessionLocal
+
+log = logging.getLogger(__name__)
+
+SURFACE = "phone_person"
+TRACE_PATH = "var/phone_reviews.jsonl"
+USERS_KEY = "phone_review:users"
+TEXT_CHARS = 1500
+TRAIL_MESSAGES = 300  # per conversation: past it the review is due at once
+WAKEUPS = "macrovision:phone-review:wakeups"
+
+
+def _trail_key(user_id, conversation: str) -> str:
+    return f"phone_review:trail:{user_id}:{conversation}"
+
+
+def _due_key(user_id) -> str:
+    return f"phone_review:due:{user_id}"
+
+
+def _client() -> redis.Redis | None:
+    url = get_settings().redis_url
+    return redis.Redis.from_url(url) if url else None
+
+
+def _keep() -> int:
+    return int(get_settings().phone_review_trail_seconds)
+
+
+def _text(value) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+# --------------------------------------------------------------------------- #
+# The trail
+# --------------------------------------------------------------------------- #
+
+
+def add(user_id, notifications, *, now: float | None = None) -> None:
+    """Put the messages of these posted chat notifications on their conversations' trails (each message once).
+    Never raises: the phone's report never fails because of this."""
+    from app.services import phone_people
+
+    client = _client()
+    chats = [n for n in notifications if getattr(n, "conversation_id", None) and getattr(n, "messages", None)]
+    if client is None or not chats:
+        return
+    now = time.time() if now is None else now
+    try:
+        with client.pipeline() as pipe:
+            for n in chats:
+                key = _trail_key(user_id, n.conversation_id)
+                for i, m in enumerate(n.messages):
+                    entry = {"seq": now + i / 1000,  # the phone's order, for messages in the same second
+                             "sender_id": m.get("sender_id"), "sender": m.get("sender"),
+                             "text": " ".join(str(m.get("text") or "").split())[:TEXT_CHARS],
+                             "at": m.get("at") or datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                             "owner": m.get("sender_id") == phone_people.OWNER_SENDER,
+                             "in_contacts": m.get("in_contacts")}
+                    pipe.hsetnx(key, phone_people.echo_id(m), json.dumps(entry, ensure_ascii=False))
+                pipe.expire(key, _keep())
+                pipe.zadd(_due_key(user_id), {n.conversation_id: now})
+            pipe.expire(_due_key(user_id), _keep())
+            pipe.sadd(USERS_KEY, str(user_id))
+            pipe.execute()
+    except redis.RedisError:
+        log.warning("phone_review: a trail could not be written for user %s", user_id)
+
+
+def wipe(user_id) -> None:
+    """Everything on the user's trails (the notification sense was switched off)."""
+    client = _client()
+    if client is None:
+        return
+    try:
+        conversations = [_text(c) for c in client.zrange(_due_key(user_id), 0, -1)]
+        client.delete(_due_key(user_id), *[_trail_key(user_id, c) for c in conversations])
+    except redis.RedisError:
+        log.warning("phone_review: trails could not be wiped for user %s", user_id)
+
+
+def _take(client: redis.Redis, user_id, conversation: str) -> list[dict]:
+    """The whole trail of one conversation, taken and deleted in one step."""
+    with client.pipeline() as pipe:  # MULTI: read and delete together
+        pipe.hgetall(_trail_key(user_id, conversation))
+        pipe.delete(_trail_key(user_id, conversation))
+        pipe.zrem(_due_key(user_id), conversation)
+        raw, _, _ = pipe.execute()
+    out = []
+    for event, value in (raw or {}).items():
+        try:
+            out.append({**json.loads(value), "event": _text(event)})
+        except ValueError:
+            continue
+    return out
+
+
+def _due(client: redis.Redis, user_id, now: float) -> str | None:
+    quiet = get_settings().conversation_review_quiet_seconds
+    ready = client.zrangebyscore(_due_key(user_id), 0, now - quiet, start=0, num=1)
+    if ready:
+        return _text(ready[0])
+    for conversation in client.zrange(_due_key(user_id), 0, -1):  # a long one is due at once
+        if client.hlen(_trail_key(user_id, _text(conversation))) >= TRAIL_MESSAGES:
+            return _text(conversation)
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# The stretch
+# --------------------------------------------------------------------------- #
+
+
+def _when(raw) -> datetime:
+    try:
+        at = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.now(timezone.utc)
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def _label_at(at: datetime) -> str:
+    return at.astimezone(timezone.utc).strftime("%b %d %H:%M UTC")
+
+
+def stretch_for(db: Session, user_id: uuid.UUID, conversation_id: str,
+                entries: list[dict]) -> tuple[C.Stretch, PhoneConversation | None]:
+    from app.services import phone_people
+
+    room = db.scalar(select(PhoneConversation).where(PhoneConversation.user_id == user_id,
+                                                     PhoneConversation.conversation_id == conversation_id))
+    entries = sorted(entries, key=lambda e: (_when(e.get("at")), e.get("seq") or 0))
+    start = _when(entries[0].get("at")) if entries else datetime.now(timezone.utc)
+    hers = phone_people.echoed(user_id, [e["event"] for e in entries if e.get("owner")])
+    sent = db.scalars(select(PhoneOutbound).where(
+        PhoneOutbound.user_id == user_id, PhoneOutbound.conversation_id == conversation_id,
+        PhoneOutbound.status.in_(("sent", "unknown")),
+        PhoneOutbound.created_at >= start - timedelta(minutes=2))).all()
+    senders = {e.get("sender_id") for e in entries if e.get("sender_id") and not e.get("owner")}
+    keys = {k.sender_id: k.person_id for k in db.scalars(select(PhonePersonKey).where(
+        PhonePersonKey.user_id == user_id, PhonePersonKey.sender_id.in_(senders or {""})))}
+    persons = {p.id: p for p in db.scalars(select(PhonePerson).where(
+        PhonePerson.id.in_(set(keys.values()) or {uuid.uuid4()}), PhonePerson.status == "active"))}
+
+    rows: list[tuple[datetime, str, str, uuid.UUID | None]] = []  # (at, who, text, person)
+    for e in entries:
+        if e.get("owner"):
+            if e["event"] not in hers:  # hers comes from her own sends, below
+                rows.append((_when(e.get("at")), "user", e.get("text") or "", None))
+            continue
+        person = keys.get(e.get("sender_id"))
+        if person in persons:
+            rows.append((_when(e.get("at")), "person", e.get("text") or "", person))
+    rows += [(o.created_at, "her", o.text, None) for o in sent]
+    rows.sort(key=lambda r: r[0])
+
+    labels: dict[uuid.UUID, str] = {}
+    lines: list[C.Line] = []
+    for i, (at, who, text, person) in enumerate(rows, 1):
+        if who == "person":
+            label = labels.setdefault(person, f"p{len(labels) + 1}")
+            name = f"{phone_people._clean(persons[person].display_name, 40) or 'someone'} ({label})"
+            lines.append(C.Line(f"m{i}", _label_at(at), "they", text, name=name))
+        elif who == "user":
+            lines.append(C.Line(f"m{i}", _label_at(at), "they", text, name="The user"))
+        else:
+            lines.append(C.Line(f"m{i}", _label_at(at), "you", text))
+    people = {label: str(pid) for pid, label in labels.items()}
+    notes = [_view(r, {v: k for k, v in people.items()}) for r in _note_rows(db, user_id, list(people.values()))]
+    present = ", ".join(f"{label} = {phone_people._clean(persons[uuid.UUID(pid)].display_name, 40) or 'someone'}"
+                        + {True: ", in their contacts", False: ", not in their contacts"}.get(
+                            persons[uuid.UUID(pid)].in_contacts, "")
+                        for label, pid in people.items())
+    kind = "a group chat" if room is not None and room.is_group else "a direct chat"
+    title = f" \"{phone_people._clean(room.title, 60)}\"" if room is not None and room.title else ""
+    app = f" on {room.app}" if room is not None and room.app else ""
+    where = f"{kind}{title}{app}, on the user's phone. People: {present or 'none recorded'}."
+    return C.Stretch(before=[], lines=lines, notes=notes, people=people, where=where), room
+
+
+def _note_rows(db: Session, user_id: uuid.UUID, person_ids: list[str]) -> list[PracticeNote]:
+    if not person_ids:
+        return []
+    return list(db.scalars(select(PracticeNote).where(
+        PracticeNote.user_id == user_id, PracticeNote.surface == SURFACE, PracticeNote.place.in_(person_ids),
+        PracticeNote.kind.in_(C.KINDS)).order_by(PracticeNote.source.desc(), PracticeNote.pinned.desc(),
+                                                 PracticeNote.created_at)))
+
+
+def _view(row: PracticeNote, label_of: dict[str, str]) -> C.Note:
+    from app.services import conversation_review as review
+    note = review._view(row)
+    return C.Note(**{**note.__dict__, "about": label_of.get(row.place)})
+
+
+# --------------------------------------------------------------------------- #
+# The review
+# --------------------------------------------------------------------------- #
+
+
+def _judge(text: str) -> C.Review:
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    from app.ai.agent import get_chat_model, invoke_private
+    settings = get_settings()
+    model = get_chat_model(settings.conversation_review_model, settings.conversation_review_reasoning_effort,
+                           settings.conversation_review_max_tokens)
+    return invoke_private(model.with_structured_output(C.Review),
+                          [SystemMessage(C.system_prompt(phone=True)), HumanMessage(content=text)])
+
+
+def _policy(notes: list[dict]) -> C.Verdicts:
+    from app.services import conversation_review as review
+    return review._policy(notes, policy=C.PHONE_POLICY)
+
+
+def review(user_id: uuid.UUID, conversation_id: str, entries: list[dict], *, judge=_judge, policy=_policy,
+           apply: bool = True) -> dict:
+    """Review one taken trail and keep what passes. Returns the trace record (no message text in it)."""
+    from app.services import conversation_review as service
+
+    with SessionLocal() as db:
+        stretch, room = stretch_for(db, user_id, conversation_id, entries)
+    trace = {"at": datetime.now(timezone.utc).isoformat(), "user_id": str(user_id),
+             "conversation": str(room.id) if room is not None else None, "messages": len(stretch.lines),
+             "people": len(stretch.people), "notes": len(stretch.notes), "applied": apply}
+    if not stretch.people:
+        return {**trace, "outcome": "nothing"}  # only the user and her: nobody to learn about here
+    result = judge(C.render_stretch(stretch))
+    kept, dropped = C.check(result, stretch)
+    kept, refused = service._passing(kept, policy)
+    trace.update(outcome="reviewed", summary=result.summary, dropped=dropped + refused)
+    if not apply:
+        return {**trace, "changes": [c.__dict__ for c in kept]}
+    with SessionLocal.begin() as db:
+        rows = {str(r.id): r for r in _note_rows(db, user_id, list(stretch.people.values()))}
+        changed = service._apply_notes(db, user_id, kept, rows=rows, surface=SURFACE,
+                                       place=lambda c: stretch.people[c.about])
+    return {**trace, "changes": changed}
+
+
+def _trace(record: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(TRACE_PATH), exist_ok=True)
+        with open(TRACE_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    except OSError:
+        log.warning("phone_review: the trace couldn't be written")
+
+
+def run_once(*, now: float | None = None, judge=_judge, policy=_policy) -> bool:
+    """Review one quiet conversation's trail. True when one was taken."""
+    client = _client()
+    if client is None:
+        return False
+    now = time.time() if now is None else now
+    for raw in client.smembers(USERS_KEY):
+        user = _text(raw)
+        conversation = _due(client, user, now)
+        if conversation is None:
+            if not client.exists(_due_key(user)):
+                client.srem(USERS_KEY, user)
+            continue
+        entries = _take(client, user, conversation)
+        if not entries:
+            continue
+        try:
+            record = review(uuid.UUID(user), conversation, entries, judge=judge, policy=policy)
+        except Exception as exc:  # noqa: BLE001 - the trail is gone; what she does is unaffected
+            log.exception("phone_review: reviewing a chat failed")
+            record = {"at": datetime.now(timezone.utc).isoformat(), "user_id": user,
+                      "outcome": f"failed: {type(exc).__name__}: {str(exc)[:200]}"}
+        _trace(record)
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# What she reads
+# --------------------------------------------------------------------------- #
+
+
+def note_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> list[str]:
+    """Her notes on one person, as she reads them where that person is concerned."""
+    rows = _note_rows(db, user_id, [str(person_id)])
+    return [C.note_line(C.Note(str(r.id), r.kind, r.status, r.text, source=r.source))[2:] for r in rows]
+
+
+def forget(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> None:
+    """Her notes on a person she's forgetting (in the caller's transaction)."""
+    for row in _note_rows(db, user_id, [str(person_id)]):
+        db.delete(row)

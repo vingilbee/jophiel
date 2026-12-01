@@ -1,7 +1,8 @@
 """Her practice notes (services/practice.py), the owner's view: read them, write your own, fix or remove hers.
 
     GET    /api/practice/notes          every note (?surface=)
-    POST   /api/practice/notes          a note of yours for a place (kind: tool, strategy or thing)
+    POST   /api/practice/notes          a note of yours for a place (kind: tool, strategy, thing; talk or person: how
+                                        she is with you and what she knows of you, surface "conversation")
     PATCH  /api/practice/notes/{id}     edit one (an edit makes it yours: a review won't change it), or pin it
     DELETE /api/practice/notes/{id}
     GET    /api/practice/places         what stays the same in each place she uses (?surface=)

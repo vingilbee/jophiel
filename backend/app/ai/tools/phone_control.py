@@ -55,8 +55,8 @@ MAX_ACTIONS_PER_TURN = 80
 TEXT_CHARS = 4000  # the phone's own cap on typed text
 TOOL_NAMES = ("read_phone_screen", "phone_tap", "phone_long_press", "phone_type", "phone_scroll", "phone_tap_point",
               "phone_tap_points", "phone_swipe", "phone_pinch", "phone_gesture", "phone_press", "end_phone_control",
-              "recent_phone_screens", "keep_phone_note", "phone_zoom", "keep_in_mind", "plan_ahead", "plan_step",
-              "end_plan")
+              "recent_phone_screens", "keep_phone_note", "phone_zoom", "keep_in_mind", "note_moment", "plan_ahead",
+              "plan_step", "end_plan")
 OPTIONAL_TOOL_NAMES = ("phone_tap_on",)  # offered only with their outside setup (the pointing model's key)
 MAX_FINGERS = 5  # the phone's own cap on fingers in one gesture
 MAX_POINTS = 20  # the phone's own cap on taps in one phone_tap_points
@@ -66,7 +66,7 @@ _POINT_TARGET = re.compile(r"\(?\s*(\d{1,5})\s*[, ]\s*(\d{1,5})\s*\)?")
 # The tools whose answers carry a screen: any record of her turn keeps only their first line
 # (services/phone_control.record_line).
 SCREEN_TOOLS = frozenset(TOOL_NAMES + OPTIONAL_TOOL_NAMES) - {"end_phone_control", "keep_phone_note", "keep_in_mind",
-                                                              "plan_ahead", "plan_step", "end_plan"}
+                                                              "note_moment", "plan_ahead", "plan_step", "end_plan"}
 
 # Her tool for each phone action (the practice trail names the tool she used; phone_tap_on passes its own).
 ACTION_TOOLS = {"read_screen": "read_phone_screen", "tap": "phone_tap", "long_press": "phone_long_press",
@@ -688,6 +688,18 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         return kept
 
     @tool
+    async def note_moment(text: str) -> str:
+        """Keep a line in your own words about something that stood out to you just now on their phone: something
+        that surprised you, went wrong or worked, how it felt. Nothing happens on the phone, and sent beside an
+        action it adds no time. Your lines are what you remember of it afterwards: they're with you for the rest of
+        this turn, and in your next turns beside what your hands did (about 15 minutes), and they go when your
+        screens are wiped. Up to 200 characters."""
+        if not control.steps:
+            return "Not kept: nothing has happened on the phone in this turn yet."
+        kept = await asyncio.to_thread(phone_control.note_moment, user_id, turn, text, place=control.place)
+        return "Kept." if kept else "Not kept (empty, or the phone's screens were just wiped)."
+
+    @tool
     async def plan_ahead(goal: str) -> str:
         """Think a plan through before your hands act in the app or game in front: a planner with no tools looks
         at the newest picture of the screen and your strategy notes for that place (the user's and yours) and
@@ -734,8 +746,8 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         plan_ahead.description += f" Your planner's latest times, oldest first: {times}."
     tools: list[BaseTool] = [read_phone_screen, phone_tap, phone_long_press, phone_type, phone_scroll,
                              phone_tap_point, phone_tap_points, phone_swipe, phone_pinch, phone_gesture, phone_press, phone_zoom,
-                             end_phone_control, recent_phone_screens, keep_phone_note, keep_in_mind, plan_ahead,
-                             plan_step, end_plan]
+                             end_phone_control, recent_phone_screens, keep_phone_note, keep_in_mind, note_moment,
+                             plan_ahead, plan_step, end_plan]
     if phone_grounding.available():  # outside setup: the pointing model's key
         tools.insert(6, phone_tap_on)
     return tools, control

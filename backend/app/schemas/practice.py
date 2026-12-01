@@ -15,7 +15,7 @@ class PracticeNoteOut(BaseModel):
     surface: str
     place: str
     tool: str | None
-    kind: Literal["tool", "strategy", "thing"]
+    kind: Literal["tool", "strategy", "thing", "talk", "person"]
     status: Literal["known", "to_try"]
     source: Literal["practice", "user"]
     text: str
@@ -32,8 +32,10 @@ class PracticeNoteCreate(BaseModel):
     text: str = Field(min_length=1, max_length=800)
     tool: str | None = Field(None, max_length=40)
     # strategy: free text on how to play there, read by her planner; thing: what one thing there is and does
-    kind: Literal["tool", "strategy", "thing"] = "tool"
-    surface: Literal["phone"] = "phone"
+    # talk / person: how she is with you and what she knows of you, from her conversation reviews
+    # (services/conversation_review.py); always on surface "conversation", place "conversation"
+    kind: Literal["tool", "strategy", "thing", "talk", "person"] = "tool"
+    surface: Literal["phone", "conversation"] = "phone"
 
 
 class PracticeNoteUpdate(BaseModel):

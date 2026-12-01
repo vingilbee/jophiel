@@ -194,7 +194,8 @@ def test_a_band_wake_reads_band_its_boundary_and_rinas_record_and_nothing_else(e
     assert ev.phone_scope == "c_band"
     now = datetime.now(timezone.utc)
     text = mind_phone_scope.situation(ev, now)
-    assert "keyboard stand" in text and "Familiarity" in text  # the right person's record reached her
+    assert "keyboard stand" in text and "- Rina [person:" in text  # the right person's record reached her
+    assert "You have no notes on them yet" in text
     assert "leave the audition alone" in text and "raise it again themselves" in text
     for absent in (DM_CANARY, OWNER_CANARY, "judges"):
         assert absent not in text, absent
@@ -225,8 +226,9 @@ def test_a_scoped_wake_gets_only_that_conversations_tools(env, monkeypatch):
     context = AgentRuntimeContext(env.user, conversation_id=env.conversation, mind=ev, wake="w", third_party=True,
                                   memory_tools=False)
     found = asyncio.run(built(context))
-    assert {"read_phone_conversation", "note_exchange", "reply_notification", "stay_silent",
+    assert {"read_phone_conversation", "note_request_for_space", "reply_notification", "stay_silent",
             "come_back_to"} <= set(found)
+    assert "note_exchange" not in found  # what she learns of people comes from looking back (phone_review)
     assert not {"think_it_over", "phone_action", "search_memories", "read_person", "authorize_detail"} & set(found)
     elsewhere = asyncio.run(found["read_phone_conversation"].ainvoke({"notification": ref(DM_KEY)}))
     assert elsewhere.startswith("Not available") and DM_CANARY not in elsewhere
@@ -238,13 +240,10 @@ def test_a_scoped_wake_gets_only_that_conversations_tools(env, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# Step 4: a request for space stops her follow-ups, not her warmth or her answers
+# Step 4: a request for space stops her follow-ups, not her answers
 # --------------------------------------------------------------------------- #
 
-def test_a_request_for_space_stops_follow_ups_and_leaves_warmth_alone(env, monkeypatch):
-    from app.db.models import PhoneAffinity
-    from sqlalchemy import select
-
+def test_a_request_for_space_stops_follow_ups_and_not_her_answers(env, monkeypatch):
     report(env, rina_dm(message("e_r1", "Rina", "p_rina", "hey!")))
     follow_up = phone_replies.follow_up_for(env.user, ref(DM_KEY))
     assert isinstance(phone_replies.follow_up_target(env.user, follow_up, None), phone_replies.Target)
@@ -254,16 +253,9 @@ def test_a_request_for_space_stops_follow_ups_and_leaves_warmth_alone(env, monke
                                                their_words="please don't message me for a while", everywhere=False)
     held = phone_replies.follow_up_target(env.user, follow_up, None)
     assert isinstance(held, str) and "asked for space" in held
-    with env.db() as db:
-        assert db.scalar(select(PhoneAffinity.warmth)) == "neutral"
     # Her answer to their own message is still bound by the wake, not stopped by code.
     found = phone_replies.targets_from_news(phone_notifications.pending_news(env.user))
     assert any(t["event_id"] == "e_r2" for t in found)
-
-
-def test_the_note_tool_says_a_greeting_isnt_initiative():
-    [_, note, _] = tools.build_exchange_tools(uuid.uuid4())
-    assert "a friendly hello" in note.description and "note_request_for_space" in note.description
 
 
 # --------------------------------------------------------------------------- #

@@ -120,6 +120,12 @@ def run(stop: threading.Event | None = None) -> None:
         # Her practice (services/practice.py): a stretch of her hands on a device reviewed once they've been still,
         # into her notes for that place. One model call per stretch, so its own thread.
         worker_specs.append(("practice", learning.practice_once, "macrovision:practice:wakeups", 5.0))
+        # Her conversation reviewer (services/conversation_review.py): a stretch of a conversation looked back on once
+        # it's been quiet a while; nothing to do most minutes, so it polls slowly.
+        worker_specs.append(("conversation-review", learning.conversation_review_once,
+                             "macrovision:conversation-review:wakeups", 60.0))
+        # The same for chats on their phone (services/phone_review.py): the people she meets there.
+        worker_specs.append(("phone-review", learning.phone_review_once, "macrovision:phone-review:wakeups", 60.0))
         # Her strategy (services/strategy.py): the place review hands a stretch of play on; its own model call.
         worker_specs.append(("strategy", learning.strategy_once, "macrovision:strategy:wakeups", 5.0))
         # Her picture of a place (services/place_memory.py): updated from her screenshots a few seconds after they come

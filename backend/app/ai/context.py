@@ -179,6 +179,11 @@ class AgentRuntimeContext:
     phone_recent: str | None = None
     # What she knows of the places she used on their phone in the last hour (services/place_memory.for_turn).
     places: str | None = None
+    # What she's learned from looking back over her conversations with them (services/conversation_review.for_turn):
+    # her notes (standing prompt) and what she watches for (this turn's moment). None on a wake kept to someone
+    # else's phone conversation.
+    talk_notes: str | None = None
+    talk_watch: str | None = None
     zone: str | None = None
     # Phase 9: this reply turn's use of the phone screen (app/ai/tools/phone_control.PhoneControl), set when her
     # phone-control tools are built; finished when the turn ends.

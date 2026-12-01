@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     CaptureGap, ChatMessage, Conversation, CoordinatorWork, DecisionAttempt, DecisionExecution, DesktopSession,
     GameExperience, MemoryEvent, MemoryJob, MindThought, Observation,
-    ObservationSource, PhoneActivity, PhoneAffinity, PhoneContactBoundary, PhoneConversation, PhoneExchange,
+    ObservationSource, PhoneActivity, PhoneContactBoundary, PhoneConversation,
     PhoneOutbound, PhonePerson, PushDelivery, SemanticMemory, WorkingItem,
 )
 from app.services.heard import heard_text
@@ -394,19 +394,16 @@ def _phone(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
         PhoneConversation.conversation_id.in_([o.conversation_id for o in sent if o.conversation_id] or [""])))}
     people = db.scalars(select(PhonePerson).where(PhonePerson.user_id == user_id)
                         .order_by(PhonePerson.last_seen_at.desc()).limit(LIMIT)).all()
-    exchanges = db.scalars(select(PhoneExchange).where(PhoneExchange.user_id == user_id)
-                           .order_by(PhoneExchange.at.desc()).limit(LIMIT)).all()
     space = db.scalars(select(PhoneContactBoundary).where(PhoneContactBoundary.user_id == user_id,
                                                           PhoneContactBoundary.lifted_at.is_(None))
                        .order_by(PhoneContactBoundary.created_at.desc()).limit(LIMIT)).all()
-    person_ids = {o.person_id for o in sent} | {e.person_id for e in exchanges} | {b.person_id for b in space}
+    person_ids = {o.person_id for o in sent} | {b.person_id for b in space}
     known = {p.id: p for p in people}
     known.update({p.id: p for p in db.scalars(select(PhonePerson).where(
         PhonePerson.id.in_([i for i in person_ids if i is not None and i not in known] or [uuid.uuid4()])))})
-    affinity = {a.person_id: a for a in db.scalars(select(PhoneAffinity).where(
-        PhoneAffinity.user_id == user_id, PhoneAffinity.person_id.in_([p.id for p in people] or [uuid.uuid4()])))}
+    from app.services import phone_review
     conv_titles = {c.id: c.title for c in db.scalars(select(PhoneConversation).where(
-        PhoneConversation.id.in_([e.conversation_id for e in exchanges] + [b.conversation_id for b in space]
+        PhoneConversation.id.in_([b.conversation_id for b in space]
                                  or [uuid.uuid4()])))}
     actions = db.scalars(select(PhoneActivity).join(Conversation, Conversation.id == PhoneActivity.conversation_id)
                          .where(Conversation.user_id == user_id)
@@ -425,12 +422,8 @@ def _phone(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
         "checks": _phone_checks(user_id),
         "people": [{"id": str(p.id), "name": _person_name(p), "contact": p.in_contacts, "status": p.status,
                     "at": _iso(p.last_seen_at),
-                    "familiarity": (a := affinity.get(p.id)) and a.familiarity, "warmth": a and a.warmth,
-                    "initiative": a and a.initiative, "note": a and _clip(a.note, 300)} for p in people],
-        "exchanges": [{"id": str(e.id), "at": _iso(e.at), "person": _person_name(known.get(e.person_id)),
-                       "conversation": conv_titles.get(e.conversation_id), "addressed": e.addressed,
-                       "participated": e.participated, "observation": _clip(e.observation, 300),
-                       "their_words": _clip(e.their_words, 300)} for e in exchanges],
+                    "notes": [_clip(line, 400) for line in phone_review.note_lines(db, user_id, p.id)]}
+                   for p in people],
         "space": [{"id": str(b.id), "at": _iso(b.created_at), "person": _person_name(known.get(b.person_id)),
                    "conversation": conv_titles.get(b.conversation_id), "scope": b.scope, "topic": _clip(b.topic, 160),
                    "words": _clip(b.words, 300)} for b in space],

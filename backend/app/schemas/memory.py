@@ -193,17 +193,6 @@ class PhonePersonConversationOut(BaseModel):
     app: str | None
 
 
-class PhoneAffinityOut(BaseModel):
-    familiarity: str
-    warmth: str
-    initiative: str
-    note: str | None
-    preferences: dict = {}
-    last_direct_exchange_at: datetime | None
-    version: int
-    updated_at: datetime
-
-
 class PhonePersonOut(BaseModel):
     id: uuid.UUID
     handle: str
@@ -215,7 +204,7 @@ class PhonePersonOut(BaseModel):
     first_seen_at: datetime
     last_seen_at: datetime
     conversations: list[PhonePersonConversationOut] = []
-    affinity: PhoneAffinityOut | None
+    notes: list[str] = []  # her notes on them, from looking back over their chats (services/phone_review.py)
     sent: int = 0
     last_sent_at: datetime | None = None
 
@@ -227,15 +216,11 @@ class PhonePeopleOut(BaseModel):
 
 
 class PhonePersonReviewOut(BaseModel):
-    """Affinity B2's shadow results for one person (GET /api/memory/people/{id}/review;
-    services/phone_relationships.review): the active record beside the shadow view, every proposal with its
-    provenance, her readings of exchanges, requests for space, authorizations, phone assessments and lessons."""
+    """Everything held about one person (GET /api/memory/people/{id}/review; services/phone_relationships.review):
+    her notes on them, requests for space, authorizations."""
 
     person: dict
-    active: dict | None = None
-    shadow: dict | None = None
-    evidence: list[dict] = []
-    exchanges: list[dict] = []
+    notes: list[dict] = []
     boundaries: list[dict] = []
     authorized: list[dict] = []
     assessments: list[dict] = []

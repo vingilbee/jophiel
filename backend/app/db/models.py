@@ -591,112 +591,6 @@ class PhoneConversationMember(Base):
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class PhoneAffinity(Base):
-    """Her relationship with one person: plain-language labels (services/phone_people.py, the fixed sets), a short
-    note scoped to its audience, explicit preferences. Created with the defaults; B1 never changes the labels."""
-
-    __tablename__ = "phone_affinities"
-    __table_args__ = (
-        UniqueConstraint("user_id", "person_id", name="uq_phone_affinities_person"),
-        CheckConstraint("familiarity IN ('new', 'acquainted', 'familiar', 'close')",
-                        name="ck_phone_affinities_familiarity"),
-        CheckConstraint("warmth IN ('wary', 'cool', 'neutral', 'warm', 'fond')", name="ck_phone_affinities_warmth"),
-        CheckConstraint("initiative IN ('none', 'would_enjoy', 'wants_to', 'holding_back')",
-                        name="ck_phone_affinities_initiative"),
-        CheckConstraint("note IS NULL OR char_length(note) <= 300", name="ck_phone_affinities_note"),
-    )
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    person_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("phone_people.id", ondelete="CASCADE"), index=True, nullable=False)
-    familiarity: Mapped[str] = mapped_column(String(16), nullable=False, default="new", server_default="new")
-    warmth: Mapped[str] = mapped_column(String(16), nullable=False, default="neutral", server_default="neutral")
-    initiative: Mapped[str] = mapped_column(String(16), nullable=False, default="none", server_default="none")
-    note: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    note_conversation_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("phone_conversations.id", ondelete="SET NULL"), nullable=True)
-    preferences: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
-    last_direct_exchange_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-
-
-class PhoneRelationshipEvidence(Base):
-    """One field her mind judged an exchange changed (affinity B2, shadow): the proposed ``value``, the supporting
-    observation, the exchange (source events, audience) and when. Never read by her active relationship record;
-    the shadow view (``PhoneAffinityShadow``) is recomputed from the rows not retracted."""
-
-    __tablename__ = "phone_relationship_evidence"
-    __table_args__ = (
-        UniqueConstraint("person_id", "event_id", "dimension", name="uq_phone_relationship_evidence_event"),
-        CheckConstraint("dimension IN ('familiarity', 'warmth', 'initiative', 'note', 'preferences')",
-                        name="ck_phone_relationship_evidence_dimension"),
-    )
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
-    person_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("phone_people.id", ondelete="CASCADE"), nullable=False)
-    conversation_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("phone_conversations.id", ondelete="SET NULL"), nullable=True)
-    event_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    dimension: Mapped[str] = mapped_column(String(16), nullable=False)
-    observation: Mapped[str] = mapped_column(String(300), nullable=False)
-    value: Mapped[str | None] = mapped_column(String(300), nullable=True)  # the proposed label, or the note
-    exchange_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("phone_exchanges.id", ondelete="CASCADE"), index=True, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class PhoneExchange(Base):
-    """Her mind's reading of one exchange on the phone (affinity B2): which messages (the phone's event ids, never
-    their text), who she judged they were addressed to, a short scoped observation, the person's exact words when
-    it rests on a statement, the conversations those words explicitly cover, and what became of a personal lesson.
-    ``event_key`` (the cited events) makes a replay of the same notification one effect."""
-
-    __tablename__ = "phone_exchanges"
-    __table_args__ = (
-        UniqueConstraint("user_id", "person_id", "event_key", name="uq_phone_exchanges_event"),
-        CheckConstraint("addressed IN ('her', 'owner', 'group', 'unclear')", name="ck_phone_exchanges_addressed"),
-        Index("ix_phone_exchanges_person", "person_id", "conversation_id", "at"),
-    )
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
-    person_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("phone_people.id", ondelete="CASCADE"), nullable=False)
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("phone_conversations.id", ondelete="CASCADE"), nullable=False)
-    event_key: Mapped[str] = mapped_column(String(64), nullable=False)
-    events: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
-    addressed: Mapped[str] = mapped_column(String(8), nullable=False)
-    participated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
-    observation: Mapped[str] = mapped_column(String(300), nullable=False)
-    their_words: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    applies_to: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
-    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)  # the latest cited message
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-
-
-class PhoneAffinityShadow(Base):
-    """What her relationship record would say if the shadow proposals were live (affinity B2): per field, the
-    latest proposal not retracted (None: nothing proposed). Recomputed from the evidence in the transaction that
-    changes it, under the affinity row's lock. For backend review only: nothing she reads or does uses it."""
-
-    __tablename__ = "phone_affinity_shadows"
-
-    person_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("phone_people.id", ondelete="CASCADE"), primary_key=True)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
-    familiarity: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    warmth: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    initiative: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    note: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    note_conversation_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("phone_conversations.id", ondelete="SET NULL"), nullable=True)
-    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-
-
 class PhoneContactBoundary(Base):
     """A request for space a person clearly expressed (affinity B2): active at once, kept apart from shadow
     proposals and the rewritable note. ``scope``: ``everywhere`` or ``here`` (the conversation it was said in);
@@ -3247,7 +3141,7 @@ class PracticeNote(Base):
     __table_args__ = (
         CheckConstraint("status IN ('known', 'to_try')", name="ck_practice_notes_status"),
         CheckConstraint("source IN ('practice', 'user')", name="ck_practice_notes_source"),
-        CheckConstraint("kind IN ('tool', 'strategy', 'thing')", name="ck_practice_notes_kind"),
+        CheckConstraint("kind IN ('tool', 'strategy', 'thing', 'talk', 'person')", name="ck_practice_notes_kind"),
         CheckConstraint("basis IN ('seen', 'general')", name="ck_practice_notes_basis"),
         Index("ix_practice_notes_place", "user_id", "surface", "place"),
     )
@@ -3260,6 +3154,8 @@ class PracticeNote(Base):
     # tool: how to use her tools well there (her hands read it with the screen); strategy: free text on how to play
     # there (her planner reads it; migration d1f4b7a2c9e5, services/strategy.py), or ``thing``: what one kind of
     # thing in the place is and does (her planner and her mind read it; migration e6c3a9f1d4b8).
+    # On surface ``conversation`` (migration c3f8a1d6e9b2, services/conversation_review.py): ``talk``, her own habits
+    # with this person, and ``person``, what she's learned about them; place ``conversation``.
     kind: Mapped[str] = mapped_column(String(10), nullable=False, default="tool", server_default="tool")
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="known")
     source: Mapped[str] = mapped_column(String(8), nullable=False, default="practice")
@@ -3346,6 +3242,35 @@ class PracticeReview(Base):
     # What she watches for from now on, per place it reviewed ({"place", "text"}; migration b2f7c4e9a1d8): the newest
     # review of a place holds what she sees with every screen there (none listed for it: nothing).
     watch: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class ConversationReview(Base):
+    """One look back of her conversation reviewer at a stretch of a conversation (services/conversation_review.py;
+    migration c3f8a1d6e9b2): the messages after the previous row's ``through_sequence`` up to this one's. What it
+    found (summary, looking back), what she watches for from now on, what it changed in her notes and the questions
+    it handed her. ``outcome``: reviewed, nothing (a stretch with nothing to learn from), failed, or backlog
+    (marked reviewed by the migration)."""
+
+    __tablename__ = "conversation_reviews"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "through_sequence", name="uq_conversation_reviews_through"),
+        Index("ix_conversation_reviews_user", "user_id", "created_at"),
+        Index("ix_conversation_reviews_conversation", "conversation_id", "through_sequence"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"),
+                                                       nullable=False)
+    from_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    through_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    looking_back: Mapped[str | None] = mapped_column(Text, nullable=True)
+    watch: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    changes: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    questions: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 

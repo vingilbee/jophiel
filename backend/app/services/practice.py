@@ -399,7 +399,10 @@ def _limits(kind: str) -> tuple[int, int]:
         return S.THING_CHARS, S.USER_THINGS_PER_PLACE
     if kind == "tool":
         return USER_NOTE_CHARS, P.USER_NOTES_PER_PLACE
-    raise ValueError("kind is tool, strategy or thing")
+    if kind in ("talk", "person"):
+        from app.ai import conversation_review as C
+        return C.NOTE_CHARS, C.USER_NOTES_PER_KIND
+    raise ValueError("kind is tool, strategy, thing, talk or person")
 
 
 def keep_user_note(db: Session, user_id: uuid.UUID, *, place: str, text: str, tool: str | None = None,
@@ -410,6 +413,9 @@ def keep_user_note(db: Session, user_id: uuid.UUID, *, place: str, text: str, to
     that this one takes the place of (removed in the same transaction). At most so many of theirs per place and kind
     (``_limits``): past it, one has to be replaced."""
     chars, per_place = _limits(kind)
+    if kind in ("talk", "person"):  # one person, one place: her conversations with them
+        from app.ai import conversation_review as C
+        surface, place = C.SURFACE, C.PLACE
     text = " ".join((text or "").split())
     place = " ".join((place or "").split())[: P.PLACE_CHARS]
     if not text or not place:

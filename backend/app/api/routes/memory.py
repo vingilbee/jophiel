@@ -7,12 +7,11 @@
     GET /api/memory/recall        shared recall: event-embedding progress and her latest replies' receipts
                                   (search outcome, what each was given and what its words referred to)
     GET /api/memory/people        people she can tell apart on the phone, a page at a time (limit, offset, q =
-                                  a name): their relationship record, shared conversations, what she sent them
+                                  a name): her notes on them, shared conversations, what she sent them
                                   (services/phone_people.py)
-    DELETE /api/memory/people/{id}  forget one: keys, memberships, affinity and evidence, her readings, requests
-                                  for space, authorizations, phone assessments and lessons; her sent text stays
-    GET /api/memory/people/{id}/review  affinity B2's shadow results for one person (services/phone_relationships.py)
-    POST /api/memory/people/{id}/evidence/{evidence_id}/retract  a correction: one proposal stops counting
+    DELETE /api/memory/people/{id}  forget one: keys, memberships, her notes on them, requests for space,
+                                  authorizations; her sent text stays
+    GET /api/memory/people/{id}/review  everything held about one person: her notes, requests for space, grants
 """
 from __future__ import annotations
 
@@ -110,14 +109,3 @@ def review_person(person_id: uuid.UUID, user: User = Depends(get_current_user),
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     return PhonePersonReviewOut.model_validate(found)
 
-
-@router.post("/people/{person_id}/evidence/{evidence_id}/retract", status_code=status.HTTP_204_NO_CONTENT)
-def retract_evidence(person_id: uuid.UUID, evidence_id: uuid.UUID, user: User = Depends(get_current_user),
-                     db: Session = Depends(get_db)) -> Response:
-    from app.db.models import PhoneRelationshipEvidence
-
-    row = db.get(PhoneRelationshipEvidence, evidence_id)
-    if row is None or row.person_id != person_id or not phone_relationships.retract(db, user.id, evidence_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
-    db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)

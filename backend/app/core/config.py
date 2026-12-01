@@ -569,6 +569,18 @@ class Settings(BaseSettings):
     # alone and answer nothing.
     practice_review_max_tokens: int = Field(default=16000, ge=1024)
     practice_settle_seconds: float = Field(default=90.0, ge=5)
+    # Her conversation reviewer (services/conversation_review.py): a stretch of a conversation is looked back on
+    # once it has been quiet CONVERSATION_REVIEW_QUIET_SECONDS, or once it has CONVERSATION_REVIEW_MAX_MESSAGES
+    # unreviewed messages. Its notes pass a check model (None: memory_thought_model, else subagent_model).
+    conversation_review_model: str = "gpt-6-luna"
+    conversation_review_reasoning_effort: str | None = "medium"
+    conversation_review_max_tokens: int = Field(default=16000, ge=1024)
+    conversation_review_quiet_seconds: float = Field(default=20 * 60, ge=60)
+    conversation_review_max_messages: int = Field(default=40, ge=4)
+    conversation_review_check_model: str | None = None
+    # Chats on the phone (services/phone_review.py): the messages wait on a trail in Redis for their review, at most
+    # this long; never in the database.
+    phone_review_trail_seconds: int = Field(default=6 * 3600, ge=600)
     # Her picture of a place (services/place_memory.py): a small vision model updates it from her screenshots, in
     # the background, at most once every few seconds per place while she uses it.
     place_memory_model: str = "gpt-6-luna"
