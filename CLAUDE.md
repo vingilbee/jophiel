@@ -170,7 +170,8 @@ entity" (`people.subject`: claim tags, upkeep, reconcile, fingerprints), and the
 `prune` skip the owner's and phone people's rows (`memory_entities._talked_about`), so nothing she sees changed.
 `person_links`: two rows she found to be one person (`same_person` / `not_same_person` beside `note_commitment`, also
 on phone-scoped wakes where they find only that conversation's people and "the user"); a record, never a merge
-(`people.linked` follows live links; undo sets `undone_at`); `basis` owner / seen / claimed (owner only on the user's
+(`people.linked` follows live links; undo sets `undone_at`; one live record per pair and place, the app or one phone
+conversation, migration `b8e3f6a2d9c4`, so the owner's word and a phone claim stand apart); `basis` owner / seen / claimed (owner only on the user's
 own app message); phone grants unchanged. Talk / person notes by person (`practice_notes.person_id`: the app chat's
 the owner, the phone's the phone person's entity; filled from surface / place on insert); both reviewers read a
 person's notes with everyone linked (a phone read never the owner's side). `people.forget` takes a person whole

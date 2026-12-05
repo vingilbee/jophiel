@@ -190,11 +190,22 @@ def _pair(a: uuid.UUID, b: uuid.UUID) -> tuple[uuid.UUID, uuid.UUID]:
     return (a, b) if str(a) < str(b) else (b, a)
 
 
+APP = ""  # the place of a link made in the app (no phone conversation)
+
+
+def _place(query, place: str | None):
+    """Only links made in one place: ``APP`` (the app), a phone conversation's opaque id; None: anywhere."""
+    if place is None:
+        return query
+    if place == APP:
+        return query.where(PersonLink.phone_conversation_id.is_(None))
+    return query.where(PersonLink.phone_conversation_id == place)
+
+
 def _live(db: Session, user_id: uuid.UUID, conversation: str | None = None) -> list[PersonLink]:
-    """Live links; ``conversation``: only those made in that phone conversation."""
-    query = select(PersonLink).where(PersonLink.user_id == user_id, PersonLink.undone_at.is_(None))
-    if conversation is not None:
-        query = query.where(PersonLink.phone_conversation_id == conversation)
+    """Live links; ``conversation``: only those made in that place (``APP`` or a phone conversation)."""
+    query = _place(select(PersonLink).where(PersonLink.user_id == user_id, PersonLink.undone_at.is_(None)),
+                   conversation)
     return list(db.scalars(query.order_by(PersonLink.created_at)))
 
 
@@ -253,7 +264,9 @@ def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: 
     (linked through someone else). ``basis``: whose word it rests on; ``owner`` needs the owner's own message.
     ``scoped`` (a phone wake, ``phone_conversation_id`` its conversation): only links made in that conversation
     count, and the link is always its own record (its reason and source kept), even beside one made elsewhere for
-    the same pair: what the wake sees, retries and undoes is only ever its own, so nothing tells it another exists."""
+    the same pair: what the wake sees, retries and undoes is only ever its own, so nothing tells it another exists.
+    Unscoped (the app) likewise counts only links made in the app: the owner's word or what she saw there is kept as
+    its own evidence even when a phone claim came first, so undoing the claim on the phone leaves it standing."""
     if basis not in BASES:
         raise PeopleError(f"basis must be one of {', '.join(BASES)}")
     reason = " ".join((reason or "").split())
@@ -266,14 +279,14 @@ def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: 
     _check_person(db, user_id, a)
     _check_person(db, user_id, b)
     first, second = _pair(a, b)
-    conversation = phone_conversation_id if scoped else None
+    if scoped and not phone_conversation_id:
+        raise PeopleError("a phone wake's link needs its conversation")
+    conversation = phone_conversation_id or APP  # the place this link is made in: one record per pair there
 
     def live_pair() -> PersonLink | None:
-        query = select(PersonLink).where(
+        query = _place(select(PersonLink).where(
             PersonLink.user_id == user_id, PersonLink.entity_a == first, PersonLink.entity_b == second,
-            PersonLink.undone_at.is_(None))
-        if scoped:
-            query = query.where(PersonLink.phone_conversation_id == conversation)
+            PersonLink.undone_at.is_(None)), conversation)
         return db.scalars(query.order_by(PersonLink.created_at)).first()
 
     existing = live_pair()

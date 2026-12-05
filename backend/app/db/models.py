@@ -2089,7 +2089,7 @@ class PersonLink(Base):
                              ondelete="CASCADE", name="fk_person_links_a"),
         ForeignKeyConstraint(["entity_b", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
                              ondelete="CASCADE", name="fk_person_links_b"),
-        # One live record per pair and place (the app, or one phone conversation): a phone wake's link is its own.
+        # One live record per pair and place (the app, or one phone conversation; migration b8e3f6a2d9c4).
         Index("uq_person_links_live", "user_id", "entity_a", "entity_b", sa_text("coalesce(phone_conversation_id, '')"),
               unique=True, postgresql_where=sa_text("undone_at IS NULL")),
         Index("ix_person_links_a", "entity_a"),

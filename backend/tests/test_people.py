@@ -727,3 +727,96 @@ def test_two_linked_speakers_in_a_group_each_keep_their_own_cap(database) -> Non
                          about=rina_label)])
         kept, dropped = C.check(review, stretch)
         assert [c.about for c in kept] == [rina_label] and any("merge instead" in d for d in dropped)
+
+
+# --------------------------------------------------------------------------- #
+# Fourth review of PR #71
+# --------------------------------------------------------------------------- #
+
+
+def test_the_owners_confirmation_stands_after_a_phone_claim_is_undone(database, monkeypatch) -> None:
+    """A contact claims an identity on the phone first; the owner confirms it in the app later. The owner's word is
+    its own record, so undoing the claim on the phone leaves the pair linked on it."""
+    from app.ai.tools.memory import people as tools
+    from app.services import system_signals
+
+    monkeypatch.setattr(system_signals, "emit", lambda *a, **k: None)
+    with database() as db:
+        user = _user(db)
+        rina = _phone(db, user, "Rina", conversation="chat-1")
+        db.commit()
+    phone_same, phone_different = tools.build_link_tools(user.id, phone_scope="chat-1")
+    assert asyncio.run(phone_same.ainvoke({"a": "Rina", "b": "the user", "why": "says it's the user's work phone",
+                                           "basis": "claimed"})).startswith("Linked:")
+    with database() as db:
+        said = _app_message(db, user, content="yes Rina is my work phone")
+        db.commit()
+    app_same, _ = tools.build_link_tools(user.id, message_id=said.id)
+    answer = asyncio.run(app_same.ainvoke({"a": phone_people.handle(rina.id), "b": "the user",
+                                           "why": "the user confirmed it", "basis": "owner"}))
+    assert answer.startswith("Linked:") and "the user said so" in answer
+    assert asyncio.run(phone_different.ainvoke({"a": "Rina", "b": "the user", "why": "she took it back"})) \
+        .startswith("Undone:")
+    with database() as db:
+        live = list(db.scalars(select(PersonLink).where(PersonLink.undone_at.is_(None))))
+        assert [(r.basis, r.message_id, r.phone_conversation_id) for r in live] == [("owner", said.id, None)]
+        assert people.linked(db, user.id, rina.entity_id) == {rina.entity_id, user.id}
+
+
+def test_a_database_that_ran_the_earlier_revision_gets_the_per_place_index() -> None:
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set TEST_DATABASE_URL to run the migration")
+    name = "person_links_place_" + uuid.uuid4().hex[:12]
+    admin = create_engine(url, isolation_level="AUTOCOMMIT")
+    with admin.connect() as connection:
+        connection.execute(text(f'CREATE DATABASE "{name}"'))
+    target = make_url(url).set(database=name).render_as_string(hide_password=False)
+    backend = Path(__file__).resolve().parents[1]
+
+    def alembic(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "alembic", *args], cwd=backend, check=True, capture_output=True,
+                       env={**os.environ, "DATABASE_URL": target, "PYTHONPATH": str(backend)})
+
+    engine = create_engine(target)
+    user, a, b = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    a, b = sorted((a, b), key=str)
+
+    def add_link(c, place: str | None) -> None:
+        c.execute(text("INSERT INTO person_links (id, user_id, entity_a, entity_b, basis, reason, "
+                       "phone_conversation_id) VALUES (gen_random_uuid(), :u, :a, :b, 'seen', 'x', :p)"),
+                  {"u": user, "a": a, "b": b, "p": place})
+
+    def index(c) -> str:
+        return c.execute(text("SELECT indexdef FROM pg_indexes WHERE indexname = 'uq_person_links_live'")).scalar().lower()
+
+    try:
+        alembic("upgrade", "a1d5f8c3e7b9")  # as a database that ran the earlier revision has it
+        with engine.begin() as c:
+            assert "coalesce" not in index(c)
+            c.execute(text("INSERT INTO users (id, name, email, hashed_password) VALUES (:u, 'V', 'v@x.test', 'x')"),
+                      {"u": user})
+            for e in (a, b):
+                c.execute(text("INSERT INTO memory_entities (id, user_id, kind, name) VALUES (:e, :u, 'person', 'P')"),
+                          {"e": e, "u": user})
+            add_link(c, None)
+        alembic("upgrade", "head")
+        with engine.begin() as c:
+            assert "coalesce" in index(c)
+            add_link(c, "chat-1")  # the same pair, another place: allowed now
+        with pytest.raises(Exception):
+            with engine.begin() as c:
+                add_link(c, "chat-1")  # the same pair, the same place: still one
+        alembic("downgrade", "a1d5f8c3e7b9")
+        with engine.begin() as c:
+            assert "coalesce" not in index(c)
+            live = c.execute(text("SELECT phone_conversation_id FROM person_links WHERE undone_at IS NULL")).all()
+            assert live == [(None,)]  # the earliest stays live
+        alembic("upgrade", "head")
+        with engine.begin() as c:
+            assert "coalesce" in index(c)
+    finally:
+        engine.dispose()
+        with admin.connect() as connection:
+            connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        admin.dispose()
