@@ -524,11 +524,15 @@ class PhoneActivity(Base, TimestampMixin):
 # --------------------------------------------------------------------------- #
 
 class PhonePerson(Base):
-    """One person she can tell apart on the user's phone. Separate from ``MemoryEntity`` (people the user talks
-    *about*). Never merged automatically: two ids are two people."""
+    """One person she can tell apart on the user's phone: a way to reach someone, who is a ``MemoryEntity``
+    (``entity_id``). Never merged automatically: two ids are two people until she links them (``person_links``)."""
 
     __tablename__ = "phone_people"
-    __table_args__ = (CheckConstraint("status IN ('active', 'deleted')", name="ck_phone_people_status"),)
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'deleted')", name="ck_phone_people_status"),
+        ForeignKeyConstraint(["entity_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="CASCADE", name="fk_phone_people_entity"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
@@ -538,6 +542,9 @@ class PhonePerson(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", server_default="active")
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # Who they are (migration a1d5f8c3e7b9): their own row in the people table, made with them. This row is how
+    # she reaches them; forgetting the person (the entity) takes it too.
+    entity_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, unique=True)
 
 
 class PhonePersonKey(Base):
@@ -764,7 +771,13 @@ class MemoryEntity(Base):
     "my sister" finds what's known about her and a renamed dog keeps everything else said about it. A new
     mention is a new entity unless the message makes clear it's the same one: two of the same name stay two
     (recall says it's ambiguous), and nothing merges them on similar wording. ``name`` follows its current
-    name claim; earlier names stay in ``metadata.names``."""
+    name claim; earlier names stay in ``metadata.names``.
+
+    The people table (PLAN_PEOPLE_P1.md, migration a1d5f8c3e7b9): the owner has a row of their own (``is_owner``,
+    its id is the user's id, so a fact's ``entity_id == user_id`` reads "about the owner" with no lookup), every
+    person she can tell apart on the phone has one (``phone_people.entity_id``), and ``person_links`` joins two
+    rows she found to be one person without moving anything. ``user_id`` is whose world it is, never who she's
+    talking with."""
 
     __tablename__ = "memory_entities"
 
@@ -779,6 +792,8 @@ class MemoryEntity(Base):
         ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True)
     metadata_: Mapped[dict] = mapped_column("metadata", JSONB, nullable=False, default=dict,
                                             server_default=text("'{}'::jsonb"))
+    # The owner's own row: one per user, kind person, id = user_id (services/people.py ``owner_entity``).
+    is_owner: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
@@ -786,6 +801,8 @@ class MemoryEntity(Base):
     __table_args__ = (
         CheckConstraint("kind IN ({})".format(", ".join(f"'{k}'" for k in MEMORY_ENTITY_KINDS)),
                         name="ck_memory_entities_kind"),
+        CheckConstraint("NOT is_owner OR (id = user_id AND kind = 'person')", name="ck_memory_entities_owner"),
+        Index("uq_memory_entities_owner", "user_id", unique=True, postgresql_where=text("is_owner")),
         CheckConstraint("status IN ('active', 'deleted')", name="ck_memory_entities_status"),
         CheckConstraint("coalesce(btrim(name), '') <> '' OR coalesce(btrim(relation), '') <> ''",
                         name="ck_memory_entities_named"),
@@ -2036,6 +2053,71 @@ class MemoryEntityLink(Base):
     )
 
 
+PERSON_LINK_BASES = ("owner", "seen", "claimed")
+
+
+class PersonLink(Base):
+    """Two rows of the people table she found to be one person (PLAN_PEOPLE_P1.md, migration a1d5f8c3e7b9;
+    services/people.py): "that was my sister texting", "it's me, new number". A link moves nothing: reading a person
+    reads everything linked to them, and undoing one (``undone_at``) leaves each side with exactly what it had.
+    ``basis``: whose word it rests on (``owner``: the owner said so; ``seen``: she saw it herself; ``claimed``: only
+    the person's own claim). Where it came from: the owner's message in the app (``message_id``) or, for the phone,
+    the conversation's opaque id (``phone_conversation_id``; phone messages aren't kept here) and her own
+    ``reason``, never anyone's words. ``entity_a`` < ``entity_b``; one live record per pair and place (the app, or one
+    phone conversation), so a link made on a phone wake is its own beside one made in the app."""
+
+    __tablename__ = "person_links"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    entity_a: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    entity_b: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    basis: Mapped[str] = mapped_column(String(8), nullable=False)
+    message_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True)
+    phone_conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    undone_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("entity_a < entity_b", name="ck_person_links_order"),
+        CheckConstraint(f"basis IN ({_in(PERSON_LINK_BASES)})", name="ck_person_links_basis"),
+        CheckConstraint("btrim(reason) <> ''", name="ck_person_links_reason"),
+        ForeignKeyConstraint(["entity_a", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="CASCADE", name="fk_person_links_a"),
+        ForeignKeyConstraint(["entity_b", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="CASCADE", name="fk_person_links_b"),
+        # One live record per pair and place (the app, or one phone conversation; migration b8e3f6a2d9c4).
+        Index("uq_person_links_live", "user_id", "entity_a", "entity_b", sa_text("coalesce(phone_conversation_id, '')"),
+              unique=True, postgresql_where=sa_text("undone_at IS NULL")),
+        Index("ix_person_links_a", "entity_a"),
+        Index("ix_person_links_b", "entity_b"),
+    )
+
+
+def ensure_owner_row(connection, user_id: uuid.UUID) -> None:
+    """The owner's row in the people table (id = user_id), made if it isn't there; named from ``users.name``.
+    Connection-level, so it can run inside a flush (the inserts below) as well as from services/people.py."""
+    from sqlalchemy import select as sa_select
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    name = connection.execute(sa_select(User.name).where(User.id == user_id)).scalar()
+    name = " ".join((name or "").split()) or "the owner"
+    connection.execute(pg_insert(MemoryEntity.__table__).values(
+        id=user_id, user_id=user_id, kind="person", name=name, is_owner=True, metadata={"names": [name]},
+    ).on_conflict_do_nothing())
+
+
+@event.listens_for(SemanticMemory, "before_insert")
+def _fact_person(mapper, connection, target) -> None:
+    """A fact that names no one is the owner's (PLAN_PEOPLE_P1.md §2): it points at their row, never at nothing."""
+    if target.entity_id is None and target.user_id is not None:
+        ensure_owner_row(connection, target.user_id)
+        target.entity_id = target.user_id
+
+
 # --------------------------------------------------------------------------- #
 # Observation (docs/COLUMBINA_MEMORY_SESSION2_SPEC.md): what a source reported
 # --------------------------------------------------------------------------- #
@@ -3144,6 +3226,9 @@ class PracticeNote(Base):
         CheckConstraint("kind IN ('tool', 'strategy', 'thing', 'talk', 'person')", name="ck_practice_notes_kind"),
         CheckConstraint("basis IN ('seen', 'general')", name="ck_practice_notes_basis"),
         Index("ix_practice_notes_place", "user_id", "surface", "place"),
+        ForeignKeyConstraint(["person_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="CASCADE", name="fk_practice_notes_person"),
+        Index("ix_practice_notes_person", "user_id", "person_id", postgresql_where=text("person_id IS NOT NULL")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -3157,6 +3242,10 @@ class PracticeNote(Base):
     # On surface ``conversation`` (migration c3f8a1d6e9b2, services/conversation_review.py): ``talk``, her own habits
     # with this person, and ``person``, what she's learned about them; place ``conversation``.
     kind: Mapped[str] = mapped_column(String(10), nullable=False, default="tool", server_default="tool")
+    # Who a talk or person note is about (migration a1d5f8c3e7b9): the app chat's are the owner's row, the
+    # phone's that phone person's. ``surface`` / ``place`` still say where it was learned. Filled in on insert
+    # from them when left out (``_note_person`` below).
+    person_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="known")
     source: Mapped[str] = mapped_column(String(8), nullable=False, default="practice")
     text: Mapped[str] = mapped_column(Text, nullable=False)
@@ -3543,3 +3632,20 @@ class TrajectoryChunk(Base):
         Index("ix_trajectory_chunks_session", "game_session_id", "started_at"),
         Index("ix_trajectory_chunks_expires", "expires_at"),
     )
+
+
+@event.listens_for(PracticeNote, "before_insert")
+def _note_person(mapper, connection, target) -> None:
+    """A talk or person note is about someone: the app chat's are the owner's, the phone's that phone person's
+    (``place`` = the phone person's id), when the writer didn't say."""
+    from sqlalchemy import cast as sa_cast, select as sa_select
+
+    if target.person_id is not None or target.kind not in ("talk", "person") or target.user_id is None:
+        return
+    if target.surface == "conversation":
+        ensure_owner_row(connection, target.user_id)
+        target.person_id = target.user_id
+    elif target.surface == "phone_person":
+        target.person_id = connection.execute(sa_select(PhonePerson.entity_id).where(
+            PhonePerson.user_id == target.user_id,
+            sa_cast(PhonePerson.id, String) == target.place)).scalar()

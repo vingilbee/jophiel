@@ -6,6 +6,10 @@ it's that one; code still checks the message (or the few before it) mentions it 
 the user, and otherwise attaches nothing. A mention with no ref is a new entity, except one with the same name
 and the same relation as a known one ("my sister Nora" again). Two of the same name never merge: recall says
 which records are ambiguous (``ambiguous``). Renaming follows a name claim (``rename``); the old names stay.
+
+The people table (PLAN_PEOPLE_P1.md, services/people.py): the owner's own row and the rows made for people on the
+phone live here too. Neither is something the user talks *about* yet (phase 2), so neither is shown to the
+extractor, counted as ambiguous, named as what a record is about, or pruned (``_talked_about``).
 """
 from __future__ import annotations
 
@@ -18,7 +22,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.db.models import MemoryEntity, MemoryEntityLink, MemoryEvidence, SemanticMemory
+from app.db.models import MemoryEntity, MemoryEntityLink, MemoryEvidence, PhonePerson, SemanticMemory
 from app.schemas.long_term_memory import EntityMention
 
 log = logging.getLogger(__name__)
@@ -56,11 +60,16 @@ def label(entity: MemoryEntity) -> str:
     return entity.name or f"their {entity.relation}"
 
 
+def _talked_about():
+    """Rows the user talks about: not the owner's own, not one made for someone on the phone."""
+    return (~MemoryEntity.is_owner) & ~select(PhonePerson.id).where(PhonePerson.entity_id == MemoryEntity.id).exists()
+
+
 def known(db: Session, user_id: uuid.UUID, text: str) -> list[MemoryEntity]:
     """The active entities shown to the extractor: the ones the message (with its context) mentions, then the
     most recently touched, up to ``KNOWN_SHOWN``."""
     rows = list(db.scalars(select(MemoryEntity).where(MemoryEntity.user_id == user_id,
-                                                      MemoryEntity.status == "active")
+                                                      MemoryEntity.status == "active", _talked_about())
                            .order_by(MemoryEntity.updated_at.desc()).limit(500)))
     first = [e for e in rows if mentioned(e, text)]
     rest = [e for e in rows if e not in first]
@@ -196,14 +205,15 @@ def about(db: Session, user_id: uuid.UUID, *, facts: list[uuid.UUID] = (), items
         for fact_id, entity in db.execute(select(SemanticMemory.id, MemoryEntity).join(
                 MemoryEntity, MemoryEntity.id == SemanticMemory.entity_id).where(
                 SemanticMemory.id.in_(list(facts)), SemanticMemory.user_id == user_id,
-                MemoryEntity.status == "active")).all():
+                MemoryEntity.status == "active", ~MemoryEntity.is_owner)).all():
             out.setdefault(fact_id, []).append(entity)
     targets = ([MemoryEntityLink.item_id.in_(list(items))] if items else []) + (
         [MemoryEntityLink.episode_id.in_(list(episodes))] if episodes else [])
     if targets:
         rows = db.execute(select(MemoryEntityLink, MemoryEntity).join(
             MemoryEntity, MemoryEntity.id == MemoryEntityLink.entity_id).where(
-            MemoryEntityLink.user_id == user_id, MemoryEntity.status == "active", or_(*targets))
+            MemoryEntityLink.user_id == user_id, MemoryEntity.status == "active", ~MemoryEntity.is_owner,
+            or_(*targets))
             .order_by(MemoryEntityLink.id)).all()
         for link_row, entity in rows:
             key = link_row.item_id or link_row.episode_id
@@ -218,7 +228,7 @@ def ambiguous(db: Session, user_id: uuid.UUID, query_bases: set[str], pointers: 
     if not (query_bases or pointers):
         return []
     rows = list(db.scalars(select(MemoryEntity).where(MemoryEntity.user_id == user_id,
-                                                      MemoryEntity.status == "active")))
+                                                      MemoryEntity.status == "active", _talked_about())))
     found = []
     for word in sorted(query_bases):
         named = [e for e in rows if word in bases(e.name)]
@@ -242,7 +252,8 @@ def prune(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID]) -> int:
             MemoryEntityLink.entity_id == entity_id))
         if facts or links:
             continue
-        entity = db.scalar(select(MemoryEntity).where(MemoryEntity.id == entity_id, MemoryEntity.user_id == user_id))
+        entity = db.scalar(select(MemoryEntity).where(MemoryEntity.id == entity_id, MemoryEntity.user_id == user_id,
+                                                      _talked_about()))
         if entity is not None:
             db.execute(MemoryEvidence.__table__.delete().where(MemoryEvidence.entity_id == entity_id))
             db.delete(entity)

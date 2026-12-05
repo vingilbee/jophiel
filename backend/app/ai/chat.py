@@ -342,6 +342,13 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     if (settings.redis_url and context.mind is not None and context.wake is not None and context.third_party
             and context.game_event is None and context.nudge is None):
         direct_tools.extend(build_exchange_tools(context.user_id, getattr(context.mind, "phone_scope", None)))
+        # Joining two records of one person (PLAN_PEOPLE_P1.md §5): on a wake kept to one conversation too, where
+        # it finds only that conversation's people and the user, and says nothing of the owner's side.
+        scope = getattr(context.mind, "phone_scope", None)
+        if scope is not None and not context.memory_tools:
+            from app.ai.tools.memory.people import build_link_tools
+
+            direct_tools.extend(build_link_tools(context.user_id, phone_scope=scope))
         # Her own reply to someone there (affinity B3): only to an exchange this wake is bound to, the messages that
         # woke her or a follow-up she scheduled come due; every send checked (services/phone_replies.py).
         targets = getattr(context.mind, "reply_targets", None) or []

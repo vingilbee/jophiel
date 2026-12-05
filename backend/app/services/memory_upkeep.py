@@ -39,6 +39,7 @@ from app.db.models import (
     MemoryConflict, MemoryDependency, MemoryEvidence, MemoryFactRevision, MemoryForget, MemoryUpkeepPair,
     RecallReconstructionSource, RecallReference, SemanticMemory,
 )
+from app.services import people
 
 log = logging.getLogger(__name__)
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -78,7 +79,7 @@ def _norm(text: str | None) -> str:
 
 
 def fingerprint(fact: SemanticMemory) -> str:
-    parts = [fact.content, fact.revision, fact.status, fact.entity_id, fact.attribute, fact.value, fact.qualifier,
+    parts = [fact.content, fact.revision, fact.status, people.subject(fact), fact.attribute, fact.value, fact.qualifier,
              fact.historical, fact.time_words, fact.time_start, fact.time_end]
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:32]
 
@@ -97,9 +98,9 @@ def _same_text(a: str | None, b: str | None) -> bool:
 
 def _compatible(a: SemanticMemory, b: SemanticMemory) -> str | None:
     """None when the pair may be judged; else why not (a code reason)."""
-    if a.entity_id != b.entity_id:
+    if people.subject(a) != people.subject(b):
         return "different_entity"
-    if a.entity_id is None and a.kind != b.kind:
+    if people.subject(a) is None and a.kind != b.kind:
         return "different_kind"
     if _norm(a.attribute) != _norm(b.attribute):
         return "different_attribute"
@@ -150,7 +151,8 @@ def candidate_pairs(db: Session, user_id: uuid.UUID) -> list[tuple[SemanticMemor
     groups: dict[tuple, list[SemanticMemory]] = {}
     for fact in facts:
         if fact.id not in blocked:
-            groups.setdefault((fact.entity_id, fact.kind if fact.entity_id is None else None), []).append(fact)
+            about = people.subject(fact)  # the owner's own facts group by kind, as facts with no entity did
+            groups.setdefault((about, fact.kind if about is None else None), []).append(fact)
     out: list[tuple[SemanticMemory, SemanticMemory]] = []
     for group in groups.values():
         for i, a in enumerate(group):

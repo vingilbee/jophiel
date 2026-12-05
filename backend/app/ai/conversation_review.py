@@ -76,10 +76,13 @@ class Note:
     history: list[dict] = field(default_factory=list)
     updated: str | None = None
     about: str | None = None  # a chat on the phone: the label of the person it's about (p1)
+    # A note of someone linked to the person reviewed (services/people.py): read, never rewritten or removed, and
+    # not counted against this side's caps.
+    linked: bool = False
 
     @property
     def fixed(self) -> bool:
-        return self.source == "user" or self.pinned
+        return self.source == "user" or self.pinned or self.linked
 
 
 @dataclass(frozen=True)
@@ -352,6 +355,8 @@ def note_line(note: Note, *, review: bool = False, had: bool = False) -> str:
         extra += ", you had it"
     if review and note.pinned:
         extra += ", pinned by the user: never rewrite or remove it"
+    if review and note.linked:
+        extra += ", from someone you linked to them: read only, never rewrite or remove it"
     if review and not note.fixed and note.revision >= REWORDED:
         extra += f", rewritten {note.revision - 1} times"
     return f"- ({whose}{extra}) {note.text}"
@@ -431,7 +436,7 @@ def check(review: Review, stretch: Stretch) -> tuple[list[Checked], list[str]]:
     caps = PHONE_NOTES_PER_KIND if stretch.phone else NOTES_PER_KIND
     held: dict[tuple[str, str | None], int] = {}
     for n in stretch.notes:
-        if n.source != "user" and n.id not in removed:
+        if n.source != "user" and not n.linked and n.id not in removed:
             held[(n.kind, n.about)] = held.get((n.kind, n.about), 0) + 1
     for c in review.changes:
         kind = c.kind
@@ -442,7 +447,8 @@ def check(review: Review, stretch: Stretch) -> tuple[list[Checked], list[str]]:
                 dropped.append(f"{c.action}: no note {c.note!r} was shown")
                 continue
             if old.fixed:
-                dropped.append(f"{c.action}: {old.id} is the user's or pinned")
+                dropped.append(f"{c.action}: {old.id} is a linked person's, read only" if old.linked
+                               else f"{c.action}: {old.id} is the user's or pinned")
                 continue
             kind, about = old.kind, old.about
         elif stretch.phone and about not in stretch.people:

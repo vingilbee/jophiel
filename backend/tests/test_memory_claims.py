@@ -191,7 +191,8 @@ def test_a_name_correction_splits_the_note_and_keeps_the_rain(db, alice, monkeyp
                                                        MemoryEvidence.message_id == corrected.id)) == "correction"
     cat = _fact(db, alice, "pet:childhood_cat:name")
     assert cat.entity_id != name.entity_id and cat.historical is True
-    entities = {e.relation: e for e in db.scalars(select(MemoryEntity).where(MemoryEntity.user_id == alice.id))}
+    entities = {e.relation: e for e in db.scalars(select(MemoryEntity).where(MemoryEntity.user_id == alice.id,
+                                                                             ~MemoryEntity.is_owner))}
     assert set(entities) == {"dog", "childhood cat"} and entities["dog"].name == "Pretzel"
 
     result, text = _search(db, alice, "what's my dog called and does he like walks in the rain?")
@@ -294,7 +295,7 @@ def test_a_ref_the_message_does_not_mention_is_not_attached(db, alice, monkeypat
     _run(db, monkeypatch, job, _reads([MemoryCandidate(
         kind="fact", normalized_key="home:neighbours", content="The user's neighbours are loud.", importance=0.3,
         confidence=0.8, entity=EntityMention(ref="e1", kind="person"), attribute="noise", value="loud")]))
-    assert _fact(db, alice, "home:neighbours").entity_id is None
+    assert _fact(db, alice, "home:neighbours").entity_id == alice.id  # no one named: the owner's own row
 
 
 def test_an_old_fact_outside_the_recent_window_is_still_shown(db, alice, monkeypatch):

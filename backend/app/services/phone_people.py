@@ -20,8 +20,11 @@ is stored here.
   over their chats, services/phone_review.py), on the user's reply turns.
 - **B2** (services/phone_relationships.py): requests for space (shown by ``read_person``: they are active),
   authorizations.
-- **Inspection** (``inspect`` / ``delete_person``): ``/api/memory/people``. Deleting a person removes their keys,
-  memberships and her notes on them; her sent text stays (``person_id`` dropped).
+- **Inspection** (``inspect`` / ``delete_person``): ``/api/memory/people``. Deleting a person forgets them
+  (services/people.py ``forget``): keys, memberships, her notes on them, their row in the people table and its
+  links; her sent text stays (``person_id`` dropped).
+- **Who they are** (PLAN_PEOPLE_P1.md): every phone person is a person, an entity of their own made with them
+  (``entity_id``); the tables here are how she reaches them. Two alike names stay two until she links them.
 
 Facts only: nothing here decides what she does.
 """
@@ -41,7 +44,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    PhoneConversation, PhoneConversationMember, PhoneOutbound, PhonePerson, PhonePersonKey,
+    MemoryEntity, PhoneConversation, PhoneConversationMember, PhoneOutbound, PhonePerson, PhonePersonKey,
 )
 from app.db.session import SessionLocal
 from app.services import phone_state
@@ -167,8 +170,14 @@ def _person_for(db: Session, user_id: uuid.UUID, message: dict, now: datetime) -
     if key is None:
         try:
             with db.begin_nested():
+                # Who they are: a person of their own in the people table (services/people.py), made with them.
+                entity = MemoryEntity(user_id=user_id, kind="person", name=name,
+                                      relation=None if name else "someone on their phone",
+                                      metadata_={"names": [name] if name else []})
+                db.add(entity)
+                db.flush()
                 person = PhonePerson(user_id=user_id, display_name=name, names=[], in_contacts=message.get("in_contacts"),
-                                     first_seen_at=now, last_seen_at=now)
+                                     first_seen_at=now, last_seen_at=now, entity_id=entity.id)
                 db.add(person)
                 db.flush()
                 db.add(PhonePersonKey(user_id=user_id, sender_id=sender_id,
@@ -185,6 +194,11 @@ def _person_for(db: Session, user_id: uuid.UUID, message: dict, now: datetime) -
         if person.display_name and person.display_name not in person.names:
             person.names = [*person.names, person.display_name][-NAMES_KEPT:]
         person.display_name = name
+        entity = db.get(MemoryEntity, person.entity_id)
+        if entity is not None:  # their row in the people table follows the name the phone shows
+            names = [n for n in (entity.metadata_ or {}).get("names", []) if n != name]
+            entity.metadata_ = {**(entity.metadata_ or {}), "names": [*names, name][-NAMES_KEPT:]}
+            entity.name, entity.relation = name, None
     if message.get("in_contacts") is not None and message["in_contacts"] != person.in_contacts:
         person.in_contacts = message["in_contacts"]
     if now > person.last_seen_at:
@@ -501,6 +515,8 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
             k = found[person.id]
             from app.services import phone_review
             notes = phone_review.note_lines(db, user_id, person.id)
+            from app.services import people
+            links = people.link_lines(db, user_id, person.entity_id)
             sent = db.scalars(select(PhoneOutbound).where(
                 PhoneOutbound.user_id == user_id, PhoneOutbound.person_id == person.id,
                 PhoneOutbound.status.in_(("sent", "unknown"))).order_by(PhoneOutbound.created_at.desc())
@@ -518,6 +534,9 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
     lines = [f'[{k.handle}] "{_clean(k.display_name, NAME_CHARS)}"{earlier}: {contact}; first seen '
              f"{_span_ago(k.first_seen_at, now)}, last seen {_span_ago(k.last_seen_at, now)}.",
              f"Conversations they share with the user: {_shared_line(k)}."]
+    if links:
+        lines.append("Who else they are (your links, and whose word each rests on):")
+        lines.extend(f"- {line}" for line in links)
     if notes:
         lines.append("What you've come to know of them, from looking back over chats they were in (your own "
                      "reading; never shown to them):")
@@ -574,13 +593,11 @@ def inspect(db: Session, user_id: uuid.UUID, *, limit: int = 100, offset: int = 
 
 
 def delete_person(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> bool:
-    """Forget one person: keys and memberships go (cascade), and with them their requests for space and what the
-    user authorized for them; her notes on them go too (services/phone_review.py); her sent text stays."""
-    from app.services import phone_review
+    """Forget one person (services/people.py ``forget``): keys and memberships go (cascade), and with them their
+    requests for space and what the user authorized for them; her notes on them, their row in the people table and
+    its links go too; someone they were linked to stays; her sent text stays."""
+    from app.services import people
     person = db.scalar(select(PhonePerson).where(PhonePerson.id == person_id, PhonePerson.user_id == user_id))
     if person is None:
         return False
-    phone_review.forget(db, user_id, person_id)
-    db.delete(person)
-    db.flush()
-    return True
+    return people.forget(db, user_id, person.entity_id)

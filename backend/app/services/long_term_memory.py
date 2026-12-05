@@ -227,7 +227,10 @@ def _claim_tag(fact: SemanticMemory, entity_refs: dict[uuid.UUID, str]) -> str:
     notes (no attribute) have no tag."""
     if not fact.attribute:
         return ""
-    parts = [entity_refs.get(fact.entity_id, "another entity") if fact.entity_id else "the user", fact.attribute]
+    from app.services import people
+
+    about = people.subject(fact)  # the owner's own row reads "the user", as a fact with no entity did
+    parts = [entity_refs.get(about, "another entity") if about else "the user", fact.attribute]
     if fact.qualifier:
         parts.append(fact.qualifier)
     if fact.historical:
@@ -547,7 +550,7 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                 turn = (user_text, reply, turn[2])
         earlier = _earlier_messages(db, job.conversation_id, turn[2]) if turn else []
 
-        from app.services import memory_entities
+        from app.services import memory_entities, people
 
         context_text = " ".join([turn[0], *earlier]) if turn else ""
         entities = memory_entities.known(db, job.user_id, context_text) if turn else []
@@ -682,8 +685,10 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                 origin = source_message_id
                 # What it says changed: its wording, or a detail it already had (value, entity, time). Filling in
                 # what an older note didn't have (its entity, attribute, a time) says nothing new about it.
+                was = {"entity_id": people.subject(existing)}  # the owner's row is "no one named", as before
                 changed = (" ".join(existing.content.split()) != " ".join(candidate.content.split())
-                           or any(getattr(existing, k) is not None and getattr(existing, k) != v
+                           or any(was.get(k, getattr(existing, k)) is not None
+                                  and was.get(k, getattr(existing, k)) != v
                                   for k, v in claim.items() if v is not None and k != "historical")
                            or (claim["historical"] and not existing.historical)
                            or (when and existing.time_words is not None
@@ -716,6 +721,8 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                 # What this message doesn't say about it is kept, never cleared.
                 if value is not None:
                     setattr(existing, field, value)
+            if existing.entity_id is None:
+                existing.entity_id = people.owner_entity(db, job.user_id).id  # no one named: the owner's
             for field, value in when.items():
                 setattr(existing, field, value)
             db.flush()

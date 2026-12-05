@@ -162,6 +162,21 @@ them beyond naming them; anything about the people in the chat may stay, the use
 / 8 person each; read only where that person is concerned (`relationship_lines` on a wake that can write to them,
 `read_person`), forgotten with the person. Trace `var/phone_reviews.jsonl`. Tests keep the trail off unless they
 give their own Redis (`tests/conftest.py`).
+People table (2026-12-05, `PLAN_PEOPLE_P1.md`): migration `a1d5f8c3e7b9`. `memory_entities` is the one people
+table: the owner has a row (`is_owner`, id = their user id, named from `users.name`, made at signup and on first need),
+every fact with no one named points at it (backfilled; `models._fact_person` fills it on insert; `entity_id` stays
+nullable), every phone person has one (`phone_people.entity_id`, made with them). Readers treat the owner's row as "no
+entity" (`people.subject`: claim tags, upkeep, reconcile, fingerprints), and the extractor, `ambiguous`, `about` and
+`prune` skip the owner's and phone people's rows (`memory_entities._talked_about`), so nothing she sees changed.
+`person_links`: two rows she found to be one person (`same_person` / `not_same_person` beside `note_commitment`, also
+on phone-scoped wakes where they find only that conversation's people and "the user"); a record, never a merge
+(`people.linked` follows live links; undo sets `undone_at`; one live record per pair and place, the app or one phone
+conversation, migration `b8e3f6a2d9c4`, so the owner's word and a phone claim stand apart); `basis` owner / seen / claimed (owner only on the user's
+own app message); phone grants unchanged. Talk / person notes by person (`practice_notes.person_id`: the app chat's
+the owner, the phone's the phone person's entity; filled from surface / place on insert); both reviewers read a
+person's notes with everyone linked (a phone read never the owner's side). `people.forget` takes a person whole
+(facts, notes, phone records, links); `phone_people.delete_person` goes through it. `memory_reset` keeps the owner's
+and phone people's rows. System page Learning part: links, undo (`/api/memory/person-links`).
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

@@ -14,8 +14,9 @@ outgoing message stay as they were (services/phone_relationships.py, phone_reply
 - **The review.** The conversation reviewer in its phone form: notes about one person each (``about``), no watch
   lines or questions; a check model reads each against the phone policy (nothing about the user, nothing about
   anyone else; fails closed).
-- **Notes.** ``practice_notes`` on surface ``phone_person``, place = the person's id; forgotten with the person
-  (``phone_people.delete_person``). She reads a person's notes only where that person is concerned: a wake that can
+- **Notes.** ``practice_notes`` on surface ``phone_person``, place = the person's id, ``person_id`` = their row in
+  the people table (services/people.py); read by person, with everyone they're linked to except the owner (a phone
+  read holds nothing of the owner's); forgotten with the person (``phone_people.delete_person``). She reads a person's notes only where that person is concerned: a wake that can
   write to them (``phone_relationships.relationship_lines``) and ``read_person``.
 - Trace: ``var/phone_reviews.jsonl`` (counts and changes, never the messages).
 """
@@ -203,7 +204,15 @@ def stretch_for(db: Session, user_id: uuid.UUID, conversation_id: str,
         else:
             lines.append(C.Line(f"m{i}", _label_at(at), "you", text))
     people = {label: str(pid) for pid, label in labels.items()}
-    notes = [_view(r, {v: k for k, v in people.items()}) for r in _note_rows(db, user_id, list(people.values()))]
+    groups = _groups(db, user_id, list(people.values()))
+    label_by_phone = {v: k for k, v in people.items()}
+    label_of = {entity: label_by_phone[phone] for entity, phone in groups.items()}
+    # Each speaker's own notes are under their own label, even when two in the chat are linked, so each one's cap
+    # is counted on its own (C.check counts by label).
+    own = {str(persons[uuid.UUID(pid)].entity_id): label for label, pid in people.items()}
+    label_of.update(own)
+    notes = [_view(r, label_of, linked=str(r.person_id) not in own)
+             for r in _note_rows(db, user_id, list(people.values()), groups)]
     present = ", ".join(f"{label} = {phone_people._clean(persons[uuid.UUID(pid)].display_name, 40) or 'someone'}"
                         + {True: ", in their contacts", False: ", not in their contacts"}.get(
                             persons[uuid.UUID(pid)].in_contacts, "")
@@ -215,19 +224,34 @@ def stretch_for(db: Session, user_id: uuid.UUID, conversation_id: str,
     return C.Stretch(before=[], lines=lines, notes=notes, people=people, where=where), room
 
 
-def _note_rows(db: Session, user_id: uuid.UUID, person_ids: list[str]) -> list[PracticeNote]:
+def _groups(db: Session, user_id: uuid.UUID, person_ids: list[str]) -> dict[str, str]:
+    """Every row in the people table each phone person is (``people.linked``, never the owner's side), by entity id
+    -> that phone person's id. Notes of anyone linked to them are theirs to read."""
+    from app.services import people
+
+    out: dict[str, str] = {}
     if not person_ids:
-        return []
-    return list(db.scalars(select(PracticeNote).where(
-        PracticeNote.user_id == user_id, PracticeNote.surface == SURFACE, PracticeNote.place.in_(person_ids),
-        PracticeNote.kind.in_(C.KINDS)).order_by(PracticeNote.source.desc(), PracticeNote.pinned.desc(),
-                                                 PracticeNote.created_at)))
+        return out
+    for phone_id, entity_id in db.execute(select(PhonePerson.id, PhonePerson.entity_id).where(
+            PhonePerson.user_id == user_id, PhonePerson.id.in_([uuid.UUID(p) for p in person_ids]))):
+        for entity in people.linked(db, user_id, entity_id, owner_side=False):
+            out.setdefault(str(entity), str(phone_id))
+    return out
 
 
-def _view(row: PracticeNote, label_of: dict[str, str]) -> C.Note:
+def _note_rows(db: Session, user_id: uuid.UUID, person_ids: list[str],
+               groups: dict[str, str] | None = None) -> list[PracticeNote]:
+    """Her notes on these phone people (by their phone ids) and everyone they're linked to, owner aside."""
+    from app.services import people
+
+    groups = _groups(db, user_id, person_ids) if groups is None else groups
+    return people.note_rows(db, user_id, {uuid.UUID(e) for e in groups}, C.KINDS)
+
+
+def _view(row: PracticeNote, label_of: dict[str, str], *, linked: bool = False) -> C.Note:
     from app.services import conversation_review as review
-    note = review._view(row)
-    return C.Note(**{**note.__dict__, "about": label_of.get(row.place)})
+    note = review._view(row, linked=linked)
+    return C.Note(**{**note.__dict__, "about": label_of.get(str(row.person_id))})
 
 
 # --------------------------------------------------------------------------- #
@@ -265,6 +289,13 @@ def review(user_id: uuid.UUID, conversation_id: str, entries: list[dict], *, jud
         return {**trace, "outcome": "nothing"}  # only the user and her: nobody to learn about here
     result = judge(C.render_stretch(stretch))
     kept, dropped = C.check(result, stretch)
+    from app.services import people
+    with SessionLocal() as db:
+        own = set(db.scalars(select(PhonePerson.entity_id).where(
+            PhonePerson.user_id == user_id, PhonePerson.id.in_([uuid.UUID(p) for p in stretch.people.values()]))))
+        kept, linked = people.own_changes(kept, {str(r.id): r for r in _note_rows(
+            db, user_id, list(stretch.people.values()))}, own)
+    dropped += linked
     kept, refused = service._passing(kept, policy)
     trace.update(outcome="reviewed", summary=result.summary, dropped=dropped + refused)
     if not apply:
@@ -324,6 +355,7 @@ def note_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> list[st
 
 
 def forget(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> None:
-    """Her notes on a person she's forgetting (in the caller's transaction)."""
-    for row in _note_rows(db, user_id, [str(person_id)]):
+    """Her notes on a person she's forgetting (in the caller's transaction): their own, never a linked person's."""
+    for row in db.scalars(select(PracticeNote).where(PracticeNote.user_id == user_id, PracticeNote.surface == SURFACE,
+                                                     PracticeNote.place == str(person_id))):
         db.delete(row)

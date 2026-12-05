@@ -17,11 +17,19 @@ from app.db.models import (
     TrajectoryChunk, TrajectoryStream,
     AgentEventJob, CaptureBlob, CaptureGap, Conversation, DecisionAttempt, DecisionExecution, DesktopSession, EpisodicMemory, GameChallenge, GameExperience, GameLearnedSkill,
     GameLesson, GameProposal, GameReflectionJob, GameSkillAttempt, LearningMemory, MemoryConflict, MemoryContext,
-    MemoryCorrection, MemoryEntity, MemoryEntityLink, MemoryEvent, MemoryForget, MemoryForgottenSource, MemoryUpkeepPair,
+    MemoryCorrection, MemoryEntity, MemoryEntityLink, PersonLink, MemoryEvent, MemoryForget, MemoryForgottenSource, MemoryUpkeepPair,
     MemoryEvidence, MemoryJob, MemoryManagerState, Observation, ObservationBinding, ObservationProcessing,
     ObservationSource, MemoryEventEmbedding, RecallReceipt, RecallReconstruction, RecallReconstructionSource,
-    RecallReference, SemanticMemory, WorkingItem,
+    RecallReference, SemanticMemory, WorkingItem, PhonePerson,
 )
+
+
+def _kept(model):
+    """Rows a scope leaves: the owner's own row and phone people's rows in the people table."""
+    if model is MemoryEntity:
+        return (~MemoryEntity.is_owner) & ~select(PhonePerson.id).where(
+            PhonePerson.entity_id == MemoryEntity.id).exists()
+    return None
 
 # What each scope deletes, in order. Every model here has a ``user_id`` column.
 SCOPES: dict[str, tuple[type, ...]] = {
@@ -30,8 +38,10 @@ SCOPES: dict[str, tuple[type, ...]] = {
     # Corrections go with the consolidation that read them (their memory events, if any, are working memory).
     # Forget requests and their tombstones too: a test reset starts over (a user's forget never does this).
     # Entities (who memories are about) go after the facts and episodes that point at them.
+    # The owner's own row and phone people's rows stay (the account and the phone records need them); their links
+    # go (services/people.py).
     "memory": (MemoryCorrection, MemoryConflict, MemoryForgottenSource, MemoryForget, MemoryUpkeepPair, SemanticMemory, EpisodicMemory,
-               MemoryEntityLink, MemoryEntity, LearningMemory, MemoryJob),
+               MemoryEntityLink, PersonLink, MemoryEntity, LearningMemory, MemoryJob),
     # Learned moves before attempts: they point at the attempt they came from.
     "game": (AgentEventJob, GameReflectionJob, GameExperience, GameLesson, GameProposal, GameChallenge,
              GameLearnedSkill, GameSkillAttempt),
@@ -80,6 +90,8 @@ def reset(db: Session, *, user_ids: Iterable[uuid.UUID] | None = None,
             statement = delete(model)
             if ids is not None:
                 statement = statement.where(model.user_id.in_(ids))
+            if _kept(model) is not None:
+                statement = statement.where(_kept(model))
             counts[model.__tablename__] = db.execute(statement).rowcount or 0
     if "observation" in chosen:
         from app.services import observation
@@ -115,6 +127,8 @@ def preview(db: Session, *, user_ids: Iterable[uuid.UUID] | None = None,
             query = select(func.count()).select_from(model)
             if ids is not None:
                 query = query.where(model.user_id.in_(ids))
+            if _kept(model) is not None:
+                query = query.where(_kept(model))
             counts[model.__tablename__] = db.scalar(query) or 0
     if "consolidation" in scopes:
         query = select(func.count()).select_from(EpisodicMemory).where(EpisodicMemory.context["source"].astext == "game")

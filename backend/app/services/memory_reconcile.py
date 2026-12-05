@@ -94,7 +94,9 @@ def _candidates(db: Session, fact: SemanticMemory, message_id: uuid.UUID) -> set
         found |= set(db.scalars(select(MemoryEvidence.item_id).where(
             MemoryEvidence.user_id == fact.user_id, MemoryEvidence.message_id.in_(sources),
             MemoryEvidence.item_id.is_not(None))))
-    if fact.entity_id is not None:
+    from app.services import people
+
+    if people.subject(fact) is not None:  # not the owner's own: everything of theirs would match
         found |= set(db.scalars(select(MemoryEntityLink.item_id).where(
             MemoryEntityLink.user_id == fact.user_id, MemoryEntityLink.entity_id == fact.entity_id,
             MemoryEntityLink.item_id.is_not(None))))

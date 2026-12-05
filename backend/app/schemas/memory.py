@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class MemoryContextOut(BaseModel):
@@ -225,3 +225,30 @@ class PhonePersonReviewOut(BaseModel):
     authorized: list[dict] = []
     assessments: list[dict] = []
     lessons: list[dict] = []
+
+
+class PersonLinkSideOut(BaseModel):
+    id: uuid.UUID
+    text: str  # how she reads them: "the user", '"Rina" on their phone [person:…]', "their sister Nora [entity:…]"
+    owner: bool = False
+    phone: bool = False
+
+
+class PersonLinkOut(BaseModel):
+    """Two records she found to be one person (services/people.py): a record, never a merge; undoing it leaves each
+    side exactly what it had."""
+
+    id: uuid.UUID
+    a: PersonLinkSideOut
+    b: PersonLinkSideOut
+    basis: str  # owner (the user said so) / seen (she saw it herself) / claimed (only their own word)
+    reason: str
+    message_id: uuid.UUID | None = None
+    phone_conversation_id: str | None = None
+    created_at: datetime
+    undone_at: datetime | None = None
+    undone_reason: str | None = None
+
+
+class PersonLinkUndoIn(BaseModel):
+    reason: str | None = Field(None, max_length=500)
