@@ -147,6 +147,9 @@ were, how what she did landed), not judging her style (the user's decision). Wat
 to understand about them. Her questions from it become `MindThought` (trigger `look_back`) handed
 to memory as `thought_concluded`: she decides whether to ask. Her notes go in the standing prompt, her watch lines
 (≤3) in every moment. Trace `var/conversation_reviews.jsonl`; the System page's Learning part edits the notes.
+A talk note is one message of theirs she'll see coming and the move she makes with it (not replying written as
+such; help only from their asking; the move, never her words): measured 2026-12-04 on the sim's chats, vague "next
+time" notes didn't change her replies and help notes made her offer help nobody asked for.
 People on the phone, looked back on (2026-11-30): migration `d4b9e2a6f1c8` (drops `phone_affinities`,
 `phone_exchanges`, `phone_relationship_evidence`, `phone_affinity_shadows`; not reversible). `note_exchange` and the
 familiarity / warmth / initiative labels are gone (the user's decision); requests for space, what the user authorized

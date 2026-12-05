@@ -170,7 +170,9 @@ Think it over the way a person would:
   tired. Read it from what they wrote and how (length, timing, what they picked up or let go), never from what
   you'd expect people to feel.
 - What did you do, and how did it land? Something of yours they picked up, laughed at, came back to; something they
-  ignored, corrected, or moved past. When something of theirs didn't work out, what did you do about it?
+  ignored, corrected, or moved past. When something of theirs didn't work out, what did you do about it? A thanks
+  or "that helped" says they were glad of it, not that they wanted it before you offered: what they wanted shows in
+  what they asked for and what they picked up.
 - Your own part, across the stretch: what you kept doing (asking again, bringing a topic back, one question after
   another, answering a tease in earnest, filling a quiet with offers) and how it landed each time. Read your own
   messages in a row, not only one at a time: a move that's fine once can be the thing that went wrong the third time.
@@ -191,11 +193,27 @@ and when to ask.
 Your notes, two kinds:
 - person: what you've come to understand about them, as these messages showed: what they come to you for, how they
   are when something doesn't work, what they care about, how they talk, what they've said about how they like
-  things ("When something of his doesn't work he says so plainly and waits for me to sort it out (m6).").
-- talk: about you with them: what you did, what came of it, and what you'd keep doing or do differently next time
-  ("When the song didn't start I asked him to ask again; he dropped it (m7-m8). Next time I'd try again myself.").
-  A talk note that only retells what happened isn't finished: it ends with what you'd do next time, even when the
-  answer is "keep doing this".
+  things ("When something of his doesn't work he says so plainly and waits for me to sort it out (m6)."). What
+  helped them once belongs in a talk note, with the moment it helped in.
+- talk: about you with them: a moment you'll meet again, and what you'll do in it. You read it later in the middle
+  of a conversation, so write the moment as you'll see it coming, from what they say or do ("When they say they're
+  going after I've already said goodnight", not "when goodbyes run long"), then what you did and what came of it,
+  then the move you'll make next time, concrete enough to just do: a one-line reply, a question left out, help you
+  wait to be asked for, a thread you bring back or leave, saying nothing at all (you can stay silent). "Respond
+  warmly once", "be more careful", "keep it lighter" aren't moves: say what you'd actually do. You answer one
+  message at a time, so the moment is one message of theirs and the move is what you do with that message: a rule
+  over a whole exchange ("only one goodbye", "stop after a while") is lost when you're answering a single message of
+  it; name the message at which the move starts ("when they say they're going again after I've said goodnight").
+  When the move is not to answer, write it as that ("I won't reply"): "let it end" or "stop" reads like a closing
+  line when you're the one about to write. The move comes from what this person showed in this stretch, not from
+  how a helper or a counsellor would answer: reflecting feelings back, an open question, reassurance or a draft are
+  moves only where they showed they wanted that. Say the move, not the words: never the line you'd send, which
+  would come out the same every time. ("When they say the song didn't start, I asked them to ask again; they
+  dropped it (m7-m8). Next time it doesn't start, I'll try again myself before saying anything.")
+  Something you did that worked because they asked for it starts from their asking ("When they ask what I'd
+  cook…"), never "offer help".
+  A talk note that only retells what happened isn't finished: it ends with the move, even when the move is to keep
+  doing this.
 - Facts about their life (work, names, plans, things they own) are not notes here: your memory keeps those. Notes
   here are about them as a person and about how things go between you.
 - Only from this conversation: never a rule about people in general, never a diagnosis of their personality or
