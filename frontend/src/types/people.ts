@@ -1,0 +1,25 @@
+/** Two records she found to be one person (backend services/people.py): a record, never a merge. */
+export type PersonLinkBasis = 'owner' | 'seen' | 'claimed'
+
+export interface PersonLinkSide {
+  id: string
+  /** How she reads them: "the user", "Rina" on their phone [person:…], their sister Nora [entity:…]. */
+  text: string
+  owner: boolean
+  phone: boolean
+}
+
+export interface PersonLink {
+  id: string
+  a: PersonLinkSide
+  b: PersonLinkSide
+  /** Whose word it rests on: yours, what she saw herself, or only the person's own claim. */
+  basis: PersonLinkBasis
+  /** Her own words for why. */
+  reason: string
+  message_id: string | null
+  phone_conversation_id: string | null
+  created_at: string
+  undone_at: string | null
+  undone_reason: string | null
+}

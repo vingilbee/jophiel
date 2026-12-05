@@ -1,0 +1,384 @@
+"""The people she knows, as one table (PLAN_PEOPLE.md, phase 1: PLAN_PEOPLE_P1.md).
+
+``memory_entities`` is the people table. The owner has a row of their own (``owner_entity``: id = user_id, so a
+fact about them is ``entity_id == user_id``); every person she can tell apart on the phone has one
+(``phone_people.entity_id``, made with them); people the owner talks about have theirs (services/memory_entities.py).
+
+**Links** (``person_links``): when she finds two rows to be one person ("that was my sister texting", "it's me, new
+number"), ``link`` records it; ``unlink`` undoes it. Whether two are one is her judgement (her tools, and phase 2's
+memory writer), never code's: nothing here compares names to decide it. A link moves nothing: ``linked`` follows
+live links (transitively) when a person is read, so an undo leaves each side exactly what it had. Each link keeps
+whose word it rests on (``basis``: ``owner``, ``seen``, ``claimed``), shown wherever it's read. Linking someone to
+the owner has no stricter rule here; the owner's word counts only from their own message in the app.
+
+**Phone-scoped reads** (``owner_side=False``): a wake that can write to someone on the phone reads nothing of the
+owner's (services/mind_phone_scope.py): ``linked`` stops at the owner's row, ``resolve`` looks only at the people
+in that conversation. A link to the owner never makes anyone's words count as the owner's (phone grants stand
+only on the owner's own message: services/phone_authority.py).
+
+**Forgetting** (``forget``): one call takes a person: their row, their facts, notes and phone records, and their
+links (a person they were linked to stays).
+"""
+from __future__ import annotations
+
+import hashlib
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy import delete, or_, select
+from sqlalchemy.orm import Session
+
+from app.db.models import (
+    MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PhonePerson, PracticeNote, SemanticMemory,
+    ensure_owner_row,
+)
+
+BASES = ("owner", "seen", "claimed")
+ENTITY_PREFIX = "entity:"
+OWNER_WORDS = {"the user", "user", "the owner", "owner"}
+SHOWN = 8  # matches listed when a name fits several
+
+
+class PeopleError(Exception):
+    """A link or a forget that can't be done, said in words she can relay."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+# --------------------------------------------------------------------------- #
+# The owner
+# --------------------------------------------------------------------------- #
+
+
+def owner_entity(db: Session, user_id: uuid.UUID) -> MemoryEntity:
+    """The owner's row (made if it isn't there yet)."""
+    ensure_owner_row(db.connection(), user_id)
+    entity = db.get(MemoryEntity, user_id)
+    assert entity is not None and entity.is_owner
+    return entity
+
+
+def is_owner(user_id: uuid.UUID, entity_id: uuid.UUID | None) -> bool:
+    return entity_id is not None and entity_id == user_id
+
+
+def subject(fact: SemanticMemory) -> uuid.UUID | None:
+    """Who a fact is about besides the owner: None for the owner's own (or a fact from before the owner had a row),
+    as every reader took a fact with no entity before phase 1."""
+    return None if fact.entity_id is None or fact.entity_id == fact.user_id else fact.entity_id
+
+
+# --------------------------------------------------------------------------- #
+# Who someone is, in words
+# --------------------------------------------------------------------------- #
+
+
+def handle(entity_id: uuid.UUID | str) -> str:
+    """A short handle for a person not on the phone ("entity:3fa2c1d0"); phone people keep theirs ("person:…")."""
+    return ENTITY_PREFIX + hashlib.sha256(str(entity_id).encode()).hexdigest()[:8]
+
+
+@dataclass(frozen=True)
+class Who:
+    entity: MemoryEntity
+    phone: PhonePerson | None
+
+    @property
+    def id(self) -> uuid.UUID:
+        return self.entity.id
+
+    def text(self) -> str:
+        """How she reads them in a tool's answer."""
+        from app.services import memory_entities, phone_people
+
+        if self.entity.is_owner:
+            return "the user"
+        if self.phone is not None:
+            name = phone_people._clean(self.phone.display_name, 40) or "someone"
+            return f'"{name}" on their phone [{phone_people.handle(self.phone.id)}]'
+        return f"{memory_entities.label(self.entity)} [{handle(self.entity.id)}]"
+
+
+def _who(db: Session, entities: list[MemoryEntity]) -> list[Who]:
+    ids = [e.id for e in entities]
+    phones = {p.entity_id: p for p in db.scalars(select(PhonePerson).where(PhonePerson.entity_id.in_(ids)))} \
+        if ids else {}
+    return [Who(e, phones.get(e.id)) for e in entities]
+
+
+def who(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> Who | None:
+    entity = db.get(MemoryEntity, entity_id)
+    if entity is None or entity.user_id != user_id:
+        return None
+    return _who(db, [entity])[0]
+
+
+def _people(db: Session, user_id: uuid.UUID) -> list[MemoryEntity]:
+    return list(db.scalars(select(MemoryEntity).where(
+        MemoryEntity.user_id == user_id, MemoryEntity.kind == "person", MemoryEntity.status == "active")
+        .order_by(MemoryEntity.updated_at.desc())))
+
+
+def _scoped_phone(db: Session, user_id: uuid.UUID, conversation_id: str) -> list[PhonePerson]:
+    """The people who have written in one phone conversation (the opaque id)."""
+    return list(db.scalars(select(PhonePerson).join(
+        PhoneConversationMember, PhoneConversationMember.person_id == PhonePerson.id).join(
+        PhoneConversation, PhoneConversation.id == PhoneConversationMember.conversation_id).where(
+        PhonePerson.user_id == user_id, PhonePerson.status == "active",
+        PhoneConversation.user_id == user_id, PhoneConversation.conversation_id == conversation_id)))
+
+
+def resolve(db: Session, user_id: uuid.UUID, words: str, *, phone_scope: str | None = None) -> list[Who]:
+    """The people she means: "the user", a handle she was shown ("person:7c1e2a9b", "entity:3fa2c1d0"), or a
+    name or what they are to the user ("Nora", "their sister Nora"): exact first, else a part of it. This only
+    finds who she named; it never decides two are one. ``phone_scope``: a phone-scoped wake looks only at the
+    people in that conversation (and "the user")."""
+    from app.services import memory_entities, phone_people
+
+    wanted = " ".join((words or "").split())
+    needle = wanted.casefold()
+    if not needle:
+        return []
+    if needle in OWNER_WORDS:
+        return _who(db, [owner_entity(db, user_id)])
+    if phone_scope is not None:
+        phones = _scoped_phone(db, user_id, phone_scope)
+        if needle.startswith(phone_people.HANDLE_PREFIX):
+            found = [p for p in phones if phone_people.handle(p.id).startswith(needle)]
+        else:
+            names = {p.id: [n.casefold() for n in [p.display_name, *(p.names or [])] if n] for p in phones}
+            found = [p for p in phones if needle in names[p.id]] or [
+                p for p in phones if any(needle in n for n in names[p.id])]
+        by_entity = {e.id: e for e in db.scalars(select(MemoryEntity).where(
+            MemoryEntity.id.in_([p.entity_id for p in found]), MemoryEntity.status == "active"))} if found else {}
+        return [Who(by_entity[p.entity_id], p) for p in found if p.entity_id in by_entity]
+    people = _people(db, user_id)
+    if needle.startswith(phone_people.HANDLE_PREFIX):
+        entity_ids = {p.entity_id for p in phone_people.resolve(db, user_id, wanted)}
+        return _who(db, [e for e in people if e.id in entity_ids])
+    if needle.startswith(ENTITY_PREFIX):
+        return _who(db, [e for e in people if handle(e.id).startswith(needle)])
+    whos = _who(db, people)
+
+    def names(w: Who) -> list[str]:
+        e = w.entity
+        out = [e.name, *((e.metadata_ or {}).get("names") or [])]
+        if not e.is_owner:
+            out.append(memory_entities.label(e))
+            if e.relation and e.name:
+                out.append(f"{e.relation} {e.name}")
+            if e.relation:
+                out.append(f"their {e.relation}")
+        if w.phone is not None:
+            out += [w.phone.display_name, *(w.phone.names or [])]
+        return [" ".join(n.split()).casefold() for n in out if n]
+
+    exact = [w for w in whos if needle in names(w)]
+    return exact or [w for w in whos if any(needle in n for n in names(w))]
+
+
+# --------------------------------------------------------------------------- #
+# Links
+# --------------------------------------------------------------------------- #
+
+
+def _pair(a: uuid.UUID, b: uuid.UUID) -> tuple[uuid.UUID, uuid.UUID]:
+    return (a, b) if str(a) < str(b) else (b, a)
+
+
+def _live(db: Session, user_id: uuid.UUID) -> list[PersonLink]:
+    return list(db.scalars(select(PersonLink).where(PersonLink.user_id == user_id, PersonLink.undone_at.is_(None))
+                           .order_by(PersonLink.created_at)))
+
+
+def linked(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_side: bool = True) -> set[uuid.UUID]:
+    """Everyone this person is (themselves included), by live links followed transitively. ``owner_side=False``
+    (a phone-scoped read): never the owner's row, nor anyone reached only through it."""
+    edges: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for row in _live(db, user_id):
+        edges.setdefault(row.entity_a, set()).add(row.entity_b)
+        edges.setdefault(row.entity_b, set()).add(row.entity_a)
+    seen = {entity_id}
+    todo = [entity_id]
+    while todo:
+        current = todo.pop()
+        if not owner_side and is_owner(user_id, current):
+            continue
+        for other in edges.get(current, ()):
+            if other in seen or (not owner_side and is_owner(user_id, other)):
+                continue
+            seen.add(other)
+            todo.append(other)
+    if not owner_side:
+        seen.discard(user_id)
+    return seen
+
+
+def _check_person(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> MemoryEntity:
+    if is_owner(user_id, entity_id):
+        return owner_entity(db, user_id)
+    entity = db.get(MemoryEntity, entity_id)
+    if entity is None or entity.user_id != user_id or entity.status != "active":
+        raise PeopleError("that isn't someone you know")
+    if entity.kind != "person":
+        raise PeopleError(f"{entity.name or entity.relation} isn't a person")
+    return entity
+
+
+def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: str, reason: str,
+         message_id: uuid.UUID | None = None, phone_conversation_id: str | None = None,
+         owner_side: bool = True) -> tuple[PersonLink | None, bool]:
+    """Record that two people are one. Returns (the link, made now); (None, False) when they're one already
+    (linked through someone else; ``owner_side=False``: not counting a way through the owner, so a phone-scoped
+    answer says nothing of the owner's links). ``basis``: whose word it rests on; ``owner`` needs the owner's own
+    message."""
+    if basis not in BASES:
+        raise PeopleError(f"basis must be one of {', '.join(BASES)}")
+    reason = " ".join((reason or "").split())
+    if not reason:
+        raise PeopleError("say why they're one person")
+    if basis == "owner" and message_id is None:
+        raise PeopleError("the user's word counts only from their own message to you in the app")
+    if a == b:
+        raise PeopleError("that's the same record already")
+    _check_person(db, user_id, a)
+    _check_person(db, user_id, b)
+    first, second = _pair(a, b)
+    existing = db.scalar(select(PersonLink).where(
+        PersonLink.user_id == user_id, PersonLink.entity_a == first, PersonLink.entity_b == second,
+        PersonLink.undone_at.is_(None)))
+    if existing is not None:
+        return existing, False
+    if b in linked(db, user_id, a, owner_side=owner_side):
+        return None, False
+    row = PersonLink(user_id=user_id, entity_a=first, entity_b=second, basis=basis, reason=reason[:1000],
+                     message_id=message_id, phone_conversation_id=phone_conversation_id)
+    db.add(row)
+    db.flush()
+    return row, True
+
+
+def unlink(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, reason: str,
+           owner_side: bool = True) -> PersonLink:
+    """Undo the link between two people: each keeps exactly what it had. Only a direct link: two joined through
+    someone else are told apart by undoing the link that joined them (``links_of`` names it)."""
+    reason = " ".join((reason or "").split())
+    if not reason:
+        raise PeopleError("say why they're not one person")
+    first, second = _pair(a, b)
+    row = db.scalar(select(PersonLink).where(
+        PersonLink.user_id == user_id, PersonLink.entity_a == first, PersonLink.entity_b == second,
+        PersonLink.undone_at.is_(None)).with_for_update())
+    if row is None:
+        through = owner_side and b in linked(db, user_id, a)
+        raise PeopleError("they're joined only through someone else: undo that link instead" if through else
+                          "they aren't linked to each other")
+    return _undo(row, reason)
+
+
+def _undo(row: PersonLink, reason: str) -> PersonLink:
+    row.undone_at = datetime.now(timezone.utc)
+    row.undone_reason = reason[:1000]
+    return row
+
+
+def undo_link(db: Session, user_id: uuid.UUID, link_id: uuid.UUID, *, reason: str) -> PersonLink | None:
+    """The owner undoes one link from the System page."""
+    row = db.scalar(select(PersonLink).where(PersonLink.id == link_id, PersonLink.user_id == user_id)
+                    .with_for_update())
+    if row is None:
+        return None
+    if row.undone_at is None:
+        _undo(row, " ".join((reason or "").split()) or "undone by the user")
+    return row
+
+
+def links_of(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_side: bool = True) -> list[PersonLink]:
+    """The live links among everyone this person is (for reading: who they're linked to, and on whose word).
+    ``owner_side=False``: a link of theirs to the owner is shown as itself, but nothing beyond it."""
+    group = linked(db, user_id, entity_id, owner_side=owner_side)
+    if not owner_side:
+        group = group | {user_id}
+    return [r for r in _live(db, user_id) if r.entity_a in group and r.entity_b in group
+            and (owner_side or not (is_owner(user_id, r.entity_a) and is_owner(user_id, r.entity_b)))]
+
+
+BASIS_WORDS = {"owner": "the user said so", "seen": "you saw it yourself", "claimed": "only their own word"}
+
+
+def link_lines(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_side: bool = True) -> list[str]:
+    """Who else this person is, as she reads it: each link with whose word it rests on."""
+    rows = links_of(db, user_id, entity_id, owner_side=owner_side)
+    if not rows:
+        return []
+    ids = {r.entity_a for r in rows} | {r.entity_b for r in rows}
+    by_id = {w.id: w for w in _who(db, list(db.scalars(select(MemoryEntity).where(MemoryEntity.id.in_(ids)))))}
+    return [f"{by_id[r.entity_a].text()} is {by_id[r.entity_b].text()} ({BASIS_WORDS[r.basis]}: {r.reason})"
+            for r in rows]
+
+
+def inspect(db: Session, user_id: uuid.UUID, *, include_undone: bool = True, limit: int = 200) -> list[dict]:
+    """Every link, newest first, with both people in words: the System page."""
+    query = select(PersonLink).where(PersonLink.user_id == user_id)
+    if not include_undone:
+        query = query.where(PersonLink.undone_at.is_(None))
+    rows = list(db.scalars(query.order_by(PersonLink.created_at.desc()).limit(limit)))
+    ids = {r.entity_a for r in rows} | {r.entity_b for r in rows}
+    by_id = {w.id: w for w in _who(db, list(db.scalars(select(MemoryEntity).where(MemoryEntity.id.in_(ids)))))} \
+        if ids else {}
+
+    def side(entity_id: uuid.UUID) -> dict:
+        w = by_id.get(entity_id)
+        if w is None:
+            return {"id": entity_id, "text": "someone forgotten", "owner": False, "phone": False}
+        return {"id": entity_id, "text": w.text(), "owner": w.entity.is_owner, "phone": w.phone is not None}
+
+    return [{"id": r.id, "a": side(r.entity_a), "b": side(r.entity_b), "basis": r.basis, "reason": r.reason,
+             "message_id": r.message_id, "phone_conversation_id": r.phone_conversation_id,
+             "created_at": r.created_at, "undone_at": r.undone_at, "undone_reason": r.undone_reason} for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# Notes by person
+# --------------------------------------------------------------------------- #
+
+
+def note_rows(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID], kinds: tuple[str, ...]) -> list[PracticeNote]:
+    """Talk / person notes about these people (the caller passes ``linked`` sets), in the reviewers' order."""
+    if not entity_ids:
+        return []
+    return list(db.scalars(select(PracticeNote).where(
+        PracticeNote.user_id == user_id, PracticeNote.person_id.in_(list(entity_ids)), PracticeNote.kind.in_(kinds))
+        .order_by(PracticeNote.source.desc(), PracticeNote.pinned.desc(), PracticeNote.created_at)))
+
+
+# --------------------------------------------------------------------------- #
+# Forgetting
+# --------------------------------------------------------------------------- #
+
+
+def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
+    """Forget one person, in the caller's transaction: their facts, their notes, their phone records (keys,
+    memberships, requests for space, what the user authorized for them; her sent text stays without them), their
+    links and their row. Anyone they were linked to stays as they were. Never the owner."""
+    from app.services import phone_review
+
+    if is_owner(user_id, entity_id):
+        raise PeopleError("the user can't be forgotten as a person")
+    entity = db.scalar(select(MemoryEntity).where(MemoryEntity.id == entity_id, MemoryEntity.user_id == user_id))
+    if entity is None:
+        return False
+    for phone in db.scalars(select(PhonePerson).where(PhonePerson.entity_id == entity_id)):
+        phone_review.forget(db, user_id, phone.id)
+        db.delete(phone)
+    db.execute(delete(SemanticMemory).where(SemanticMemory.user_id == user_id, SemanticMemory.entity_id == entity_id))
+    db.execute(delete(PracticeNote).where(PracticeNote.user_id == user_id, PracticeNote.person_id == entity_id))
+    db.execute(delete(PersonLink).where(PersonLink.user_id == user_id,
+                                        or_(PersonLink.entity_a == entity_id, PersonLink.entity_b == entity_id)))
+    db.flush()
+    db.delete(entity)
+    db.flush()
+    return True

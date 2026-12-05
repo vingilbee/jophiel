@@ -88,6 +88,14 @@ def _fingerprint(*parts) -> str:
     return hashlib.sha256("|".join("" if p is None else str(p) for p in parts).encode()).hexdigest()[:16]
 
 
+def _subject(fact: SemanticMemory):
+    """Who a fact is about besides the owner (services/people.py): the owner's own row fingerprints as no entity,
+    so a fact's fingerprint didn't change when it got one."""
+    from app.services import people
+
+    return people.subject(fact)
+
+
 _shared_embeddings: ContextVar[dict[str, list[float] | None] | None] = ContextVar("recall_shared_embeddings",
                                                                                   default=None)
 
@@ -384,7 +392,7 @@ def _fact_record(fact: SemanticMemory) -> MemoryRecord:
         context_label=None, occurred_at=None, occurred_until=None, scheduled_at=None,
         recorded_at=_utc(fact.created_at), updated_at=_utc(fact.last_confirmed_at), status=fact.status,
         epistemic="reported", evidence=None,
-        fingerprint=_fingerprint("fact", fact.id, fact.revision, fact.status, fact.content, fact.entity_id,
+        fingerprint=_fingerprint("fact", fact.id, fact.revision, fact.status, fact.content, _subject(fact),
                                  fact.attribute, fact.value, fact.historical, fact.time_words, fact.time_start),
         matched=(), applicability=applicability,
         lifecycle=note if fact.status == "active" else "replaced by a later fact", time=memory_time.span(fact))

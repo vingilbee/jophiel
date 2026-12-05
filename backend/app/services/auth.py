@@ -32,6 +32,11 @@ def create_user(db: Session, *, name: str, email: str, password: str) -> User:
 
     user = User(name=name, email=email, hashed_password=hash_password(password))
     db.add(user)
+    db.flush()
+    # Their own row in the people table (services/people.py): facts about them point at it.
+    from app.services import people
+
+    people.owner_entity(db, user.id)
     db.commit()
     db.refresh(user)
     return user

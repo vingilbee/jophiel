@@ -12,6 +12,8 @@
     DELETE /api/memory/people/{id}  forget one: keys, memberships, her notes on them, requests for space,
                                   authorizations; her sent text stays
     GET /api/memory/people/{id}/review  everything held about one person: her notes, requests for space, grants
+    GET /api/memory/person-links  the people she found to be one person (services/people.py), newest first
+    POST /api/memory/person-links/{id}/undo  undo one: each side keeps exactly what it had
 """
 from __future__ import annotations
 
@@ -25,12 +27,14 @@ from app.db.models import User
 from app.db.session import get_db
 from app.schemas.memory import (
     ManagerStateOut, MemoryContextOut, MemoryCorrectionOut, MemoryEventOut, ObservationAdapterOut, ObservationOut, ObservationsOut,
-    ObservationSourceOut, PhonePeopleOut, PhonePersonOut, PhonePersonReviewOut, RecallOut, RecallReceiptOut, WorkingItemOut, WorkingMemoryOut,
+    ObservationSourceOut, PersonLinkOut, PersonLinkUndoIn, PhonePeopleOut, PhonePersonOut, PhonePersonReviewOut,
+    RecallOut, RecallReceiptOut, WorkingItemOut, WorkingMemoryOut,
 )
 from app.services import (
     memory_corrections, memory_dependencies, memory_manager, observation, phone_people, phone_relationships,
     recall_references,
 )
+from app.services import people as people_service
 
 # The owner only (deps.require_owner): her insides are not for other users.
 router = APIRouter(prefix="/memory", tags=["memory"], dependencies=[Depends(require_owner)])
@@ -109,3 +113,18 @@ def review_person(person_id: uuid.UUID, user: User = Depends(get_current_user),
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     return PhonePersonReviewOut.model_validate(found)
 
+
+@router.get("/person-links", response_model=list[PersonLinkOut])
+def person_links(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[PersonLinkOut]:
+    return [PersonLinkOut.model_validate(row) for row in people_service.inspect(db, user.id)]
+
+
+@router.post("/person-links/{link_id}/undo", response_model=PersonLinkOut)
+def undo_person_link(link_id: uuid.UUID, body: PersonLinkUndoIn | None = None,
+                     user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> PersonLinkOut:
+    row = people_service.undo_link(db, user.id, link_id, reason=(body.reason if body else None) or "")
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+    db.commit()
+    found = next(r for r in people_service.inspect(db, user.id) if r["id"] == row.id)
+    return PersonLinkOut.model_validate(found)

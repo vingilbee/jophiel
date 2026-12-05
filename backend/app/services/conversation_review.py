@@ -182,9 +182,10 @@ def stretch_for(db: Session, user_id: uuid.UUID, conversation_id: uuid.UUID, sta
 
 
 def _note_rows(db: Session, user_id: uuid.UUID) -> list[PracticeNote]:
-    return list(db.scalars(select(PracticeNote).where(
-        PracticeNote.user_id == user_id, PracticeNote.surface == C.SURFACE, PracticeNote.kind.in_(C.KINDS))
-        .order_by(PracticeNote.source.desc(), PracticeNote.pinned.desc(), PracticeNote.created_at)))
+    """Her notes on the owner (their row in the people table, services/people.py) and everyone linked to them."""
+    from app.services import people
+
+    return people.note_rows(db, user_id, people.linked(db, user_id, user_id), C.KINDS)  # owner's id = user_id
 
 
 def _view(row: PracticeNote) -> C.Note:

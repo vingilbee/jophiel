@@ -328,6 +328,9 @@ def relationship_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
         return []
     name = _clean(person.display_name, 40) or phone_people.handle(person_id)
     out = [f"- {name} [{phone_people.handle(person_id)}]"]
+    from app.services import people
+    # Who else they are (people.py links, on whose word), nothing of the owner's beyond a link to them itself.
+    out += [f"- Linked by you: {line}" for line in people.link_lines(db, user_id, person.entity_id, owner_side=False)]
     notes = phone_review.note_lines(db, user_id, person_id)
     if notes:
         out.append("- What you've come to know of them, from looking back over chats they were in (your own "

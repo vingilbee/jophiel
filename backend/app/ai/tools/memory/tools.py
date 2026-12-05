@@ -301,4 +301,7 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
 
     if background:
         return [note_intention, update_item]
-    return [set_goal, update_item, note_commitment, change_promise, note_intention, note_question, switch_context]
+    from app.ai.tools.memory.people import build_link_tools
+
+    return [set_goal, update_item, note_commitment, change_promise, note_intention, note_question, switch_context,
+            *build_link_tools(user_id, message_id=message_id)]
