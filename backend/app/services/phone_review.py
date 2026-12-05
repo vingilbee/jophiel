@@ -206,7 +206,9 @@ def stretch_for(db: Session, user_id: uuid.UUID, conversation_id: str,
     people = {label: str(pid) for pid, label in labels.items()}
     groups = _groups(db, user_id, list(people.values()))
     label_of = {entity: {v: k for k, v in people.items()}[phone] for entity, phone in groups.items()}
-    notes = [_view(r, label_of) for r in _note_rows(db, user_id, list(people.values()), groups)]
+    own = {str(persons[uuid.UUID(pid)].entity_id) for pid in people.values()}
+    notes = [_view(r, label_of, linked=str(r.person_id) not in own)
+             for r in _note_rows(db, user_id, list(people.values()), groups)]
     present = ", ".join(f"{label} = {phone_people._clean(persons[uuid.UUID(pid)].display_name, 40) or 'someone'}"
                         + {True: ", in their contacts", False: ", not in their contacts"}.get(
                             persons[uuid.UUID(pid)].in_contacts, "")
@@ -242,9 +244,9 @@ def _note_rows(db: Session, user_id: uuid.UUID, person_ids: list[str],
     return people.note_rows(db, user_id, {uuid.UUID(e) for e in groups}, C.KINDS)
 
 
-def _view(row: PracticeNote, label_of: dict[str, str]) -> C.Note:
+def _view(row: PracticeNote, label_of: dict[str, str], *, linked: bool = False) -> C.Note:
     from app.services import conversation_review as review
-    note = review._view(row)
+    note = review._view(row, linked=linked)
     return C.Note(**{**note.__dict__, "about": label_of.get(str(row.person_id))})
 
 

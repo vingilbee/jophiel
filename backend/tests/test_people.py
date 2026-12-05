@@ -600,3 +600,53 @@ def test_an_app_link_keeps_the_message_it_came_from(database, monkeypatch) -> No
         assert db.scalar(select(PersonLink)).message_id == theirs.id
         with pytest.raises(PeopleError, match="their own message"):
             people.link(db, user.id, nora.id, user.id, basis="owner", reason="x", message_id=hers.id)
+
+
+# --------------------------------------------------------------------------- #
+# Second review of PR #71
+# --------------------------------------------------------------------------- #
+
+
+def test_a_phone_wake_can_neither_find_nor_undo_a_link_made_in_the_app(database, monkeypatch) -> None:
+    """P1: the owner privately linked a contact to themselves; that contact's wake learns nothing of it and can't
+    revoke it."""
+    from app.ai.tools.memory import people as tools
+    from app.services import system_signals
+
+    monkeypatch.setattr(system_signals, "emit", lambda *a, **k: None)
+    with database() as db:
+        user = _user(db)
+        rina = _phone(db, user, "Rina", conversation="chat-1")
+        said = _app_message(db, user, content="Rina is me, my work phone")
+        row, _ = people.link(db, user.id, rina.entity_id, user.id, basis="owner", reason="their work phone",
+                             message_id=said.id)
+        db.commit()
+        link_id = row.id
+    same, different = tools.build_link_tools(user.id, phone_scope="chat-1")
+    undo = asyncio.run(different.ainvoke({"a": "Rina", "b": "the user", "why": "she says she isn't"}))
+    assert undo == "Not done: they aren't linked to each other."
+    again = asyncio.run(same.ainvoke({"a": "Rina", "b": "the user", "why": "says it's the user's phone",
+                                      "basis": "claimed"}))
+    assert again.startswith("Linked:") and "Already" not in again  # told as a new link: nothing to tell apart
+    with database() as db:
+        assert db.get(PersonLink, link_id).undone_at is None
+        assert db.scalar(select(func.count()).select_from(PersonLink)) == 1
+
+
+def test_a_linked_note_frees_no_slot_and_cannot_be_removed() -> None:
+    """P2: at the cap, removing a read-only linked note to make room is refused, and the new note with it."""
+    from app.ai import conversation_review as C
+
+    full = [C.Note(f"n{i}", "talk", "known", f"note {i}") for i in range(C.NOTES_PER_KIND["talk"])]
+    linked = C.Note("n-linked", "talk", "known", "from their phone", linked=True)
+    stretch = C.Stretch(before=[], lines=[C.Line("m1", "Dec 5 10:00", "they", "hi", "id-1")], notes=[*full, linked])
+    review = C.Review(summary="s", changes=[
+        C.NoteChange(action="remove", note="n-linked", kind="talk", evidence="merged"),
+        C.NoteChange(action="create", kind="talk", text="one more", evidence="m1")])
+    kept, dropped = C.check(review, stretch)
+    assert kept == []
+    assert any("linked person's, read only" in d for d in dropped) and any("merge instead" in d for d in dropped)
+    # Linked notes don't count against this side's cap either.
+    room = C.Stretch(before=[], lines=stretch.lines, notes=[*full[:-1], linked])
+    kept, _ = C.check(C.Review(summary="s", changes=[review.changes[1]]), room)
+    assert [c.action for c in kept] == ["create"]

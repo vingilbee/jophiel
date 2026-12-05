@@ -176,7 +176,8 @@ def stretch_for(db: Session, user_id: uuid.UUID, conversation_id: uuid.UUID, sta
         lines += [C.Line(None, _at(at), "record", text) for at, text in silences]
     return C.Stretch(before=[C.Line(None, _at(m.created_at), "they" if m.role == "user" else "you", _heard(m))
                              for m in before],
-                     lines=lines, skipped=skipped, notes=[_view(r) for r in _note_rows(db, user_id)],
+                     lines=lines, skipped=skipped,
+                     notes=[_view(r, linked=r.person_id != user_id) for r in _note_rows(db, user_id)],
                      past=_past(db, user_id), watch=current_watch(db, user_id),
                      open_questions=_open_questions(db, user_id))
 
@@ -188,10 +189,10 @@ def _note_rows(db: Session, user_id: uuid.UUID) -> list[PracticeNote]:
     return people.note_rows(db, user_id, people.linked(db, user_id, user_id), C.KINDS)  # owner's id = user_id
 
 
-def _view(row: PracticeNote) -> C.Note:
+def _view(row: PracticeNote, *, linked: bool = False) -> C.Note:
     return C.Note(id=str(row.id), kind=row.kind, status=row.status, text=row.text, source=row.source,
                   pinned=row.pinned, evidence=row.evidence, revision=row.revision, history=list(row.history or []),
-                  updated=row.updated_at.date().isoformat() if row.updated_at else None)
+                  updated=row.updated_at.date().isoformat() if row.updated_at else None, linked=linked)
 
 
 def _past(db: Session, user_id: uuid.UUID) -> list[C.Past]:

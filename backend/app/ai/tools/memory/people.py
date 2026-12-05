@@ -65,7 +65,9 @@ def build_link_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = None,
             first, second = one(db, a), one(db, b)
             row, made = people.link(db, user_id, first.id, second.id, basis=basis, reason=why,
                                     message_id=message_id,
-                                    phone_conversation_id=phone_scope, owner_side=phone_scope is None)
+                                    phone_conversation_id=phone_scope, scoped=phone_scope is not None)
+            if not made and phone_scope is not None and (row is None or row.phone_conversation_id != phone_scope):
+                made = True  # one made elsewhere: told exactly as a new one, so this wake learns nothing of it
             if not made:
                 return f"Already one person: {first.text()} and {second.text()}."
             return f"Linked: {first.text()} is {second.text()} ({people.BASIS_WORDS[basis]})."
@@ -77,7 +79,7 @@ def build_link_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = None,
         a, b: as for same_person. why: in your own words."""
         def do(db) -> str:
             first, second = one(db, a), one(db, b)
-            people.unlink(db, user_id, first.id, second.id, reason=why, owner_side=phone_scope is None)
+            people.unlink(db, user_id, first.id, second.id, reason=why, conversation=phone_scope)
             return f"Undone: {first.text()} and {second.text()} are two people again."
         return await asyncio.to_thread(run(do))
 

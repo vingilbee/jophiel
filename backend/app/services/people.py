@@ -190,16 +190,20 @@ def _pair(a: uuid.UUID, b: uuid.UUID) -> tuple[uuid.UUID, uuid.UUID]:
     return (a, b) if str(a) < str(b) else (b, a)
 
 
-def _live(db: Session, user_id: uuid.UUID) -> list[PersonLink]:
-    return list(db.scalars(select(PersonLink).where(PersonLink.user_id == user_id, PersonLink.undone_at.is_(None))
-                           .order_by(PersonLink.created_at)))
+def _live(db: Session, user_id: uuid.UUID, conversation: str | None = None) -> list[PersonLink]:
+    """Live links; ``conversation``: only those made in that phone conversation."""
+    query = select(PersonLink).where(PersonLink.user_id == user_id, PersonLink.undone_at.is_(None))
+    if conversation is not None:
+        query = query.where(PersonLink.phone_conversation_id == conversation)
+    return list(db.scalars(query.order_by(PersonLink.created_at)))
 
 
-def linked(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_side: bool = True) -> set[uuid.UUID]:
+def linked(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_side: bool = True,
+           conversation: str | None = None) -> set[uuid.UUID]:
     """Everyone this person is (themselves included), by live links followed transitively. ``owner_side=False``
     (a phone-scoped read): never the owner's row, nor anyone reached only through it."""
     edges: dict[uuid.UUID, set[uuid.UUID]] = {}
-    for row in _live(db, user_id):
+    for row in _live(db, user_id, conversation):
         edges.setdefault(row.entity_a, set()).add(row.entity_b)
         edges.setdefault(row.entity_b, set()).add(row.entity_a)
     seen = {entity_id}
@@ -244,11 +248,12 @@ def _check_person(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> Memo
 
 def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: str, reason: str,
          message_id: uuid.UUID | None = None, phone_conversation_id: str | None = None,
-         owner_side: bool = True) -> tuple[PersonLink | None, bool]:
+         scoped: bool = False) -> tuple[PersonLink | None, bool]:
     """Record that two people are one. Returns (the link, made now); (None, False) when they're one already
-    (linked through someone else; ``owner_side=False``: not counting a way through the owner, so a phone-scoped
-    answer says nothing of the owner's links). ``basis``: whose word it rests on; ``owner`` needs the owner's own
-    message."""
+    (linked through someone else). ``basis``: whose word it rests on; ``owner`` needs the owner's own message.
+    ``scoped`` (a phone wake, ``phone_conversation_id`` its conversation): only links made in that conversation
+    count, so its answer can't tell whether a link made elsewhere exists (the caller words a link made elsewhere
+    exactly as a new one)."""
     if basis not in BASES:
         raise PeopleError(f"basis must be one of {', '.join(BASES)}")
     reason = " ".join((reason or "").split())
@@ -266,7 +271,7 @@ def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: 
         PersonLink.undone_at.is_(None)))
     if existing is not None:
         return existing, False
-    if b in linked(db, user_id, a, owner_side=owner_side):
+    if b in linked(db, user_id, a, conversation=phone_conversation_id if scoped else None):
         return None, False
     row = PersonLink(user_id=user_id, entity_a=first, entity_b=second, basis=basis, reason=reason[:1000],
                      message_id=message_id, phone_conversation_id=phone_conversation_id)
@@ -286,9 +291,10 @@ def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: 
 
 
 def unlink(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, reason: str,
-           owner_side: bool = True) -> PersonLink:
+           conversation: str | None = None) -> PersonLink:
     """Undo the link between two people: each keeps exactly what it had. Only a direct link: two joined through
-    someone else are told apart by undoing the link that joined them (``links_of`` names it)."""
+    someone else are told apart by undoing the link that joined them (``links_of`` names it). ``conversation`` (a
+    phone wake): only a link made in that conversation can be found or undone there; any other reads as no link."""
     reason = " ".join((reason or "").split())
     if not reason:
         raise PeopleError("say why they're not one person")
@@ -296,8 +302,10 @@ def unlink(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, reaso
     row = db.scalar(select(PersonLink).where(
         PersonLink.user_id == user_id, PersonLink.entity_a == first, PersonLink.entity_b == second,
         PersonLink.undone_at.is_(None)).with_for_update())
+    if row is not None and conversation is not None and row.phone_conversation_id != conversation:
+        row = None
     if row is None:
-        through = owner_side and b in linked(db, user_id, a)
+        through = b in linked(db, user_id, a, conversation=conversation)
         raise PeopleError("they're joined only through someone else: undo that link instead" if through else
                           "they aren't linked to each other")
     return _undo(row, reason)
