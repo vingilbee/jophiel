@@ -118,8 +118,11 @@ def upgrade():
             REFERENCES memory_entities (id, user_id) ON DELETE CASCADE
     )
     """)
-    op.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_person_links_live ON person_links (user_id, entity_a, entity_b) "
-               "WHERE undone_at IS NULL")
+    # One live record per pair and place (the app, or one phone conversation). Dropped first: an earlier build of
+    # this revision made it per pair only.
+    op.execute("DROP INDEX IF EXISTS uq_person_links_live")
+    op.execute("CREATE UNIQUE INDEX uq_person_links_live ON person_links "
+               "(user_id, entity_a, entity_b, coalesce(phone_conversation_id, '')) WHERE undone_at IS NULL")
     op.execute("CREATE INDEX IF NOT EXISTS ix_person_links_a ON person_links (entity_a)")
     op.execute("CREATE INDEX IF NOT EXISTS ix_person_links_b ON person_links (entity_b)")
 

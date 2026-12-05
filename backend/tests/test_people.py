@@ -625,12 +625,21 @@ def test_a_phone_wake_can_neither_find_nor_undo_a_link_made_in_the_app(database,
     same, different = tools.build_link_tools(user.id, phone_scope="chat-1")
     undo = asyncio.run(different.ainvoke({"a": "Rina", "b": "the user", "why": "she says she isn't"}))
     assert undo == "Not done: they aren't linked to each other."
-    again = asyncio.run(same.ainvoke({"a": "Rina", "b": "the user", "why": "says it's the user's phone",
+    # Linking, retrying and undoing behave exactly as they would with no app link: each acts on the phone's own
+    # record, which keeps its reason and source.
+    first = asyncio.run(same.ainvoke({"a": "Rina", "b": "the user", "why": "says it's the user's phone",
                                       "basis": "claimed"}))
-    assert again.startswith("Linked:") and "Already" not in again  # told as a new link: nothing to tell apart
+    assert first.startswith("Linked:")
+    retry = asyncio.run(same.ainvoke({"a": "Rina", "b": "the user", "why": "again", "basis": "claimed"}))
+    assert retry.startswith("Already one person")
     with database() as db:
-        assert db.get(PersonLink, link_id).undone_at is None
-        assert db.scalar(select(func.count()).select_from(PersonLink)) == 1
+        phone_row = db.scalar(select(PersonLink).where(PersonLink.phone_conversation_id == "chat-1"))
+        assert phone_row.reason == "says it's the user's phone" and phone_row.basis == "claimed"
+    undone = asyncio.run(different.ainvoke({"a": "Rina", "b": "the user", "why": "she says she isn't"}))
+    assert undone.startswith("Undone:")
+    with database() as db:
+        assert db.get(PersonLink, link_id).undone_at is None  # the owner's own link stands
+        assert db.get(PersonLink, phone_row.id).undone_at is not None
 
 
 def test_a_linked_note_frees_no_slot_and_cannot_be_removed() -> None:
@@ -650,3 +659,71 @@ def test_a_linked_note_frees_no_slot_and_cannot_be_removed() -> None:
     room = C.Stretch(before=[], lines=stretch.lines, notes=[*full[:-1], linked])
     kept, _ = C.check(C.Review(summary="s", changes=[review.changes[1]]), room)
     assert [c.action for c in kept] == ["create"]
+
+
+
+# --------------------------------------------------------------------------- #
+# Third review of PR #71
+# --------------------------------------------------------------------------- #
+
+
+def test_the_same_outcomes_with_or_without_a_private_app_link(database, monkeypatch) -> None:
+    """P1: a phone wake's link, retry and undo read the same whether or not the owner linked them in the app."""
+    from app.ai.tools.memory import people as tools
+    from app.services import system_signals
+
+    monkeypatch.setattr(system_signals, "emit", lambda *a, **k: None)
+
+    def run(private: bool) -> list[str]:
+        with database() as db:
+            user = _user(db)
+            _phone(db, user, "Rina", conversation="chat-1")
+            rina = db.scalar(select(PhonePerson).where(PhonePerson.user_id == user.id))
+            if private:
+                said = _app_message(db, user, content="Rina is me")
+                people.link(db, user.id, rina.entity_id, user.id, basis="owner", reason="theirs", message_id=said.id)
+            db.commit()
+        same, different = tools.build_link_tools(user.id, phone_scope="chat-1")
+        args = {"a": "Rina", "b": "the user", "why": "she says so", "basis": "claimed"}
+        undo = {"a": "Rina", "b": "the user", "why": "she isn't"}
+        return [asyncio.run(same.ainvoke(args)), asyncio.run(same.ainvoke(args)),
+                asyncio.run(different.ainvoke(undo)), asyncio.run(different.ainvoke(undo)),
+                asyncio.run(same.ainvoke(args))]
+
+    import re
+
+    def same(answers: list[str]) -> list[str]:  # each run has its own person, so its own handle
+        return [re.sub(r"person:[0-9a-f]{8}", "person:…", a) for a in answers]
+
+    assert same(run(private=True)) == same(run(private=False))
+
+
+def test_two_linked_speakers_in_a_group_each_keep_their_own_cap(database) -> None:
+    """P2: each speaker's own notes count under their own label, so one at capacity can't take a new note because
+    they're linked to someone who isn't."""
+    from app.ai import conversation_review as C
+    from app.db.models import PhonePersonKey
+
+    with database() as db:
+        user = _user(db)
+        rina, ri = _phone(db, user, "Rina", conversation="group"), _phone(db, user, "Ri", conversation="group")
+        people.link(db, user.id, rina.entity_id, ri.entity_id, basis="seen", reason="old and new number")
+        cap = C.PHONE_NOTES_PER_KIND["person"]
+        for i in range(cap):
+            db.add(PracticeNote(user_id=user.id, surface="phone_person", place=str(ri.id), kind="person",
+                                text=f"Ri note {i}"))
+        db.flush()
+        key = {k.person_id: k.sender_id for k in db.scalars(select(PhonePersonKey))}
+        at = NOW.isoformat()
+        entries = [{"event": "e1", "sender_id": key[rina.id], "text": "hi all", "at": at, "seq": 1},
+                   {"event": "e2", "sender_id": key[ri.id], "text": "hey", "at": at, "seq": 2}]
+        stretch, _ = phone_review.stretch_for(db, user.id, "group", entries)
+        label = {pid: lab for lab, pid in stretch.people.items()}
+        rina_label, ri_label = label[str(rina.id)], label[str(ri.id)]
+        assert {n.about for n in stretch.notes} == {ri_label} and not any(n.linked for n in stretch.notes)
+        review = C.Review(summary="s", changes=[
+            C.NoteChange(action="create", kind="person", text="Ri says hey", evidence="m2", about=ri_label),
+            C.NoteChange(action="create", kind="person", text="Rina greets everyone", evidence="m1",
+                         about=rina_label)])
+        kept, dropped = C.check(review, stretch)
+        assert [c.about for c in kept] == [rina_label] and any("merge instead" in d for d in dropped)

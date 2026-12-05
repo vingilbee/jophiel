@@ -66,8 +66,6 @@ def build_link_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = None,
             row, made = people.link(db, user_id, first.id, second.id, basis=basis, reason=why,
                                     message_id=message_id,
                                     phone_conversation_id=phone_scope, scoped=phone_scope is not None)
-            if not made and phone_scope is not None and (row is None or row.phone_conversation_id != phone_scope):
-                made = True  # one made elsewhere: told exactly as a new one, so this wake learns nothing of it
             if not made:
                 return f"Already one person: {first.text()} and {second.text()}."
             return f"Linked: {first.text()} is {second.text()} ({people.BASIS_WORDS[basis]})."

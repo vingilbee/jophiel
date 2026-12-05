@@ -252,8 +252,8 @@ def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: 
     """Record that two people are one. Returns (the link, made now); (None, False) when they're one already
     (linked through someone else). ``basis``: whose word it rests on; ``owner`` needs the owner's own message.
     ``scoped`` (a phone wake, ``phone_conversation_id`` its conversation): only links made in that conversation
-    count, so its answer can't tell whether a link made elsewhere exists (the caller words a link made elsewhere
-    exactly as a new one)."""
+    count, and the link is always its own record (its reason and source kept), even beside one made elsewhere for
+    the same pair: what the wake sees, retries and undoes is only ever its own, so nothing tells it another exists."""
     if basis not in BASES:
         raise PeopleError(f"basis must be one of {', '.join(BASES)}")
     reason = " ".join((reason or "").split())
@@ -266,12 +266,20 @@ def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: 
     _check_person(db, user_id, a)
     _check_person(db, user_id, b)
     first, second = _pair(a, b)
-    existing = db.scalar(select(PersonLink).where(
-        PersonLink.user_id == user_id, PersonLink.entity_a == first, PersonLink.entity_b == second,
-        PersonLink.undone_at.is_(None)))
+    conversation = phone_conversation_id if scoped else None
+
+    def live_pair() -> PersonLink | None:
+        query = select(PersonLink).where(
+            PersonLink.user_id == user_id, PersonLink.entity_a == first, PersonLink.entity_b == second,
+            PersonLink.undone_at.is_(None))
+        if scoped:
+            query = query.where(PersonLink.phone_conversation_id == conversation)
+        return db.scalars(query.order_by(PersonLink.created_at)).first()
+
+    existing = live_pair()
     if existing is not None:
         return existing, False
-    if b in linked(db, user_id, a, conversation=phone_conversation_id if scoped else None):
+    if b in linked(db, user_id, a, conversation=conversation):
         return None, False
     row = PersonLink(user_id=user_id, entity_a=first, entity_b=second, basis=basis, reason=reason[:1000],
                      message_id=message_id, phone_conversation_id=phone_conversation_id)
@@ -280,10 +288,8 @@ def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: 
             db.add(row)
             db.flush()
     except IntegrityError:
-        # The same pair linked at the same moment elsewhere (uq_person_links_live): theirs stands.
-        existing = db.scalar(select(PersonLink).where(
-            PersonLink.user_id == user_id, PersonLink.entity_a == first, PersonLink.entity_b == second,
-            PersonLink.undone_at.is_(None)))
+        # The same pair linked at the same moment from the same place (uq_person_links_live): theirs stands.
+        existing = live_pair()
         if existing is None:
             raise
         return existing, False
@@ -294,21 +300,25 @@ def unlink(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, reaso
            conversation: str | None = None) -> PersonLink:
     """Undo the link between two people: each keeps exactly what it had. Only a direct link: two joined through
     someone else are told apart by undoing the link that joined them (``links_of`` names it). ``conversation`` (a
-    phone wake): only a link made in that conversation can be found or undone there; any other reads as no link."""
+    phone wake): only a link made in that conversation can be found or undone there; any other reads as no link.
+    Unscoped (the app): every live record of the pair is undone."""
     reason = " ".join((reason or "").split())
     if not reason:
         raise PeopleError("say why they're not one person")
     first, second = _pair(a, b)
-    row = db.scalar(select(PersonLink).where(
+    query = select(PersonLink).where(
         PersonLink.user_id == user_id, PersonLink.entity_a == first, PersonLink.entity_b == second,
-        PersonLink.undone_at.is_(None)).with_for_update())
-    if row is not None and conversation is not None and row.phone_conversation_id != conversation:
-        row = None
-    if row is None:
+        PersonLink.undone_at.is_(None))
+    if conversation is not None:
+        query = query.where(PersonLink.phone_conversation_id == conversation)
+    rows = list(db.scalars(query.order_by(PersonLink.created_at).with_for_update()))
+    if not rows:
         through = b in linked(db, user_id, a, conversation=conversation)
         raise PeopleError("they're joined only through someone else: undo that link instead" if through else
                           "they aren't linked to each other")
-    return _undo(row, reason)
+    for row in rows:
+        _undo(row, reason)
+    return rows[0]
 
 
 def _undo(row: PersonLink, reason: str) -> PersonLink:

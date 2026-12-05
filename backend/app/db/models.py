@@ -2063,7 +2063,8 @@ class PersonLink(Base):
     ``basis``: whose word it rests on (``owner``: the owner said so; ``seen``: she saw it herself; ``claimed``: only
     the person's own claim). Where it came from: the owner's message in the app (``message_id``) or, for the phone,
     the conversation's opaque id (``phone_conversation_id``; phone messages aren't kept here) and her own
-    ``reason``, never anyone's words. ``entity_a`` < ``entity_b``; one live link per pair."""
+    ``reason``, never anyone's words. ``entity_a`` < ``entity_b``; one live record per pair and place (the app, or one
+    phone conversation), so a link made on a phone wake is its own beside one made in the app."""
 
     __tablename__ = "person_links"
 
@@ -2088,8 +2089,9 @@ class PersonLink(Base):
                              ondelete="CASCADE", name="fk_person_links_a"),
         ForeignKeyConstraint(["entity_b", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
                              ondelete="CASCADE", name="fk_person_links_b"),
-        Index("uq_person_links_live", "user_id", "entity_a", "entity_b", unique=True,
-              postgresql_where=sa_text("undone_at IS NULL")),
+        # One live record per pair and place (the app, or one phone conversation): a phone wake's link is its own.
+        Index("uq_person_links_live", "user_id", "entity_a", "entity_b", sa_text("coalesce(phone_conversation_id, '')"),
+              unique=True, postgresql_where=sa_text("undone_at IS NULL")),
         Index("ix_person_links_a", "entity_a"),
         Index("ix_person_links_b", "entity_b"),
     )

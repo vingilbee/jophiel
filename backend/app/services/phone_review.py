@@ -205,8 +205,12 @@ def stretch_for(db: Session, user_id: uuid.UUID, conversation_id: str,
             lines.append(C.Line(f"m{i}", _label_at(at), "you", text))
     people = {label: str(pid) for pid, label in labels.items()}
     groups = _groups(db, user_id, list(people.values()))
-    label_of = {entity: {v: k for k, v in people.items()}[phone] for entity, phone in groups.items()}
-    own = {str(persons[uuid.UUID(pid)].entity_id) for pid in people.values()}
+    label_by_phone = {v: k for k, v in people.items()}
+    label_of = {entity: label_by_phone[phone] for entity, phone in groups.items()}
+    # Each speaker's own notes are under their own label, even when two in the chat are linked, so each one's cap
+    # is counted on its own (C.check counts by label).
+    own = {str(persons[uuid.UUID(pid)].entity_id): label for label, pid in people.items()}
+    label_of.update(own)
     notes = [_view(r, label_of, linked=str(r.person_id) not in own)
              for r in _note_rows(db, user_id, list(people.values()), groups)]
     present = ", ".join(f"{label} = {phone_people._clean(persons[uuid.UUID(pid)].display_name, 40) or 'someone'}"
