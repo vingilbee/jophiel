@@ -128,6 +128,40 @@ is no note; known needs its effect seen again or an info screen.
 The planner may answer `nothing_yet` (a loading screen, another app): no plan kept, she's told what it saw. Every turn
 of hers keeps its last screen on the practice trail, and every read_phone_screen while a stretch is on it (`practice.last_look` / `looks`); both
 reviewers see up to `LOOKS_REVIEWED` (6) of them, spread, always the last.
+Not an assistant (2026-11-30): migration `a9c3e7f1b5d4` (her profile: no preset interests or preferences, no feeds
+the code no longer gives; "Her life" is what she's done). The base prompt no longer calls her an agent; she's an AI
+who doesn't volunteer what she lacks. Her moments: `note_moment` (phone hands) keeps her own line on what stood out,
+beside the turn's steps (`phone_control.note_moment`, same memory and wipe), shown in what she did lately (every
+moment in the window) and a stopped turn's read-back. No migration.
+Looking back over conversations (2026-11-30, `PLAN_CONVERSATION_LEARNING.md`): migration `c3f8a1d6e9b2`
+(`conversation_reviews`, `practice_notes.kind` `talk` / `person` on surface and place `conversation`; every existing
+conversation marked `backlog`, so reviews start from now). A stretch of a conversation (messages after the newest
+review's `through_sequence`) is reviewed once quiet `conversation_review_quiet_seconds` (20 min) or at
+`conversation_review_max_messages` (40), claimed by inserting its row (`conversation-review` worker). One call
+(luna, `medium`) over every message (heard text, refs m1…), her record of each turn (silences and why, tools in one
+line), her notes, past reviews, watch lines and open questions; `app/ai/conversation_review.check` keeps notes only
+with refs of the stretch (new = to_try, the user's and pinned untouched, talk 10 / person 20 of hers), and a check
+model reads each against a written policy (only this person, no rules about people, no diagnosis; fails closed).
+No general knowledge (the user's decision). It's for understanding (what was going on, what they wanted, how they
+were, how what she did landed), not judging her style (the user's decision). Watch lines are what she's still trying
+to understand about them. Her questions from it become `MindThought` (trigger `look_back`) handed
+to memory as `thought_concluded`: she decides whether to ask. Her notes go in the standing prompt, her watch lines
+(≤3) in every moment. Trace `var/conversation_reviews.jsonl`; the System page's Learning part edits the notes.
+A talk note is one message of theirs she'll see coming and the move she makes with it (not replying written as
+such; help only from their asking; the move, never her words): measured 2026-12-04 on the sim's chats, vague "next
+time" notes didn't change her replies and help notes made her offer help nobody asked for.
+People on the phone, looked back on (2026-11-30): migration `d4b9e2a6f1c8` (drops `phone_affinities`,
+`phone_exchanges`, `phone_relationship_evidence`, `phone_affinity_shadows`; not reversible). `note_exchange` and the
+familiarity / warmth / initiative labels are gone (the user's decision); requests for space, what the user authorized
+and the outgoing check stay. Every chat notification's messages (every chat she sees, the user's decision) go on a
+short-lived trail in Redis per conversation (`phone_review:trail:*`, `phone_review_trail_seconds`, wiped with the
+notification sense; never Postgres); once quiet, the `phone-review` worker reviews it with the same reviewer in its
+phone form (`system_prompt(phone=True)`: people p1…, "The user", her replies; a note about one person each
+(`about`), talk notes only where she wrote; no watch lines or questions) and `PHONE_POLICY` (only the user's privacy: nothing about
+them beyond naming them; anything about the people in the chat may stay, the user's decision; fails closed). Notes: `practice_notes` surface `phone_person`, place = person id, 5 talk
+/ 8 person each; read only where that person is concerned (`relationship_lines` on a wake that can write to them,
+`read_person`), forgotten with the person. Trace `var/phone_reviews.jsonl`. Tests keep the trail off unless they
+give their own Redis (`tests/conftest.py`).
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -534,8 +568,8 @@ Each line is the rule you need while coding. The detail lives in the module docs
 
 **Product rules**
 - **Always on (2026-10-28, the user's decision):** no feature flags for her own parts. Flags remain only for outside setup or behaviour choices.
-- **People on the phone (B2, 2026-11-22):** relationship proposals are shadow: nothing she reads
-  or does uses them (`GET /api/memory/people/{id}/review` inspects them); requests for space are active at once. Her mind writes replies to others
+- **People on the phone (B2, 2026-11-22; 2026-11-30):** what she knows of someone comes only from looking back over
+  chats they were in (`services/phone_review.py`); requests for space are active at once. Her mind writes replies to others
   herself; a check model (`services/phone_reply_check.py`) reads each against a written policy and only that
   conversation's material before it goes out (and messages the user asks her to send, with their request). No
   content rule in code.

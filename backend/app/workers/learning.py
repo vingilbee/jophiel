@@ -45,6 +45,18 @@ def practice_once() -> bool:
     return practice.run_once()
 
 
+def conversation_review_once() -> bool:
+    from app.services import conversation_review
+
+    return conversation_review.run_once()
+
+
+def phone_review_once() -> bool:
+    from app.services import phone_review
+
+    return phone_review.run_once()
+
+
 def strategy_once() -> bool:
     from app.services import strategy
 

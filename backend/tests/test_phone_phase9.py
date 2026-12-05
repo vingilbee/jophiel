@@ -370,6 +370,57 @@ def test_what_her_hands_did_lately_spans_her_finished_turns(monkeypatch):
     assert phone_control.recent_steps(user, now=now) == []  # wiped, not hidden
 
 
+def test_her_moments_sit_beside_her_steps_and_go_with_them(monkeypatch):
+    user = uuid.uuid4()
+    monkeypatch.setattr(phone_control, "_epoch", lambda *args, **kwargs: 0)
+    state = {"control_on": True}
+    monkeypatch.setattr(phone_state, "read", lambda *args, **kwargs: state)
+    now = time.time()
+    assert not phone_control.note_moment(user, "a", "too early", now=now - 300)  # no step yet: nothing to sit beside
+    for i in range(phone_control.RECENT_STEPS + 5):  # a long turn: its taps never push her moments out
+        phone_control.note_step(user, "a", i, f"tapped [{i}] → Phone screen s{i}: Clash of Clans in front",
+                                now=now - 200 + i, place="Clash of Clans")
+    assert phone_control.note_moment(user, "a", "it wouldn't let me drop the dragons,\n red zone", now=now - 199,
+                                     place="Clash of Clans")
+    assert phone_control.note_moment(user, "a", "x" * 500, now=now - 30, place="Clash of Clans")
+    assert not phone_control.note_moment(user, "a", "   ", now=now - 20)
+    assert phone_control.moments(user, "a", now=now) == ["it wouldn't let me drop the dragons, red zone",
+                                                         "x" * phone_control.MOMENT_CHARS]
+    assert phone_control.moments_text(["one", "two"]) == 'what stood out to you: "one"; "two"'
+    assert phone_control.moments_text([]) == ""
+    assert phone_control.recent_steps(user, now=now) == []  # not finished by her: read back in history instead
+    phone_control.answered(user, "a")
+    lines = phone_control.recent_steps(user, now=now)
+    assert len([line for line in lines if "tapped" in line]) == phone_control.RECENT_STEPS
+    assert lines[0] == ('3 min ago, Clash of Clans: what stood out to you: '
+                        '"it wouldn\'t let me drop the dragons, red zone"')
+    assert lines[-1].startswith("just now, Clash of Clans: what stood out to you: \"xxx")
+    state["control_on"] = False
+    assert phone_control.recent_steps(user, now=now) == []
+    state["control_on"] = True
+    assert phone_control.moments(user, "a", now=now) == []  # wiped with her steps, not hidden
+
+
+def test_note_moment_keeps_her_line_only_once_her_hands_have_done_something(monkeypatch):
+    user, turn = uuid.uuid4(), uuid.uuid4()
+    monkeypatch.setattr(phone_control, "_epoch", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(phone_state, "read", lambda *args, **kwargs: None)
+    monkeypatch.setattr(phone_control, "begin_turn", lambda *args, **kwargs: None)
+    monkeypatch.setattr(phone_control, "_client", lambda: None)
+    monkeypatch.setattr(phone_actions, "act", lambda *a, **k: phone_actions.Outcome(
+        "done", uuid.uuid4(), "Done", screen=screen("s1", "Clash of Clans")))
+    tools, _ = control_tools.build_phone_control_tools(user, uuid.uuid4(), turn_id=turn)
+    named = tools_by_name(tools)
+    assert "note_moment" not in control_tools.SCREEN_TOOLS
+    assert asyncio.run(named["note_moment"].ainvoke({"text": "here we go"})).startswith("Not kept")
+    asyncio.run(named["read_phone_screen"].ainvoke({}))
+    assert asyncio.run(named["note_moment"].ainvoke({"text": "freeze landed on the inferno"})) == "Kept."
+    assert phone_control.moments(user, turn) == ["freeze landed on the inferno"]
+    from app.services import chat as chat_service
+    out = chat_service._with_steps(user, {}, [turn])
+    assert out[turn].endswith('; what stood out to you: "freeze landed on the inferno"')
+
+
 def test_her_prompt_carries_what_her_hands_did_lately():
     from app.ai.context import AgentRuntimeContext
     from app.ai.prompts import build_prompt_parts

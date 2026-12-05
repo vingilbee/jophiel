@@ -25,6 +25,9 @@ the tools are ``app/ai/tools/phone_control.py`` and every action travels the pha
   (services/chat.py), not as "16 steps". With them, the turn's last screen as text (``note_screen`` /
   ``last_screen``, same memory, same rules): the next turn reads where things stood when it was cut off, without
   a tool call, so she can carry on from there (2026-11-26).
+- **Her moments** (``note_moment`` / ``moments``): her own lines on what stood out while her hands were on the
+  phone (2026-11-30), kept beside the turn's steps (same memory, same wipe) and shown with them in what she did
+  lately and in a stopped turn's read-back: what she lived through in it, not only what her hands did.
 """
 from __future__ import annotations
 
@@ -244,11 +247,13 @@ _stamps: dict[str, dict[str, list[tuple[float, str | None]]]] = {}
 # user id -> the turns she finished herself (answered): their steps are what she did lately (``recent_steps``); a
 # turn that was stopped is read back step by step in her history instead.
 _answered: dict[str, set[str]] = {}
+# user id -> turn id -> (the epoch, her moments: (when, the app in front, her line)); kept and dropped with its steps.
+_moments: dict[str, dict[str, tuple[int, list[tuple[float, str | None, str]]]]] = {}
 
 
 def _forget(user_id: uuid.UUID | str) -> None:
-    """Drop a user's remembered turns (steps, their times and places, last screens). Under ``_lock``."""
-    for kept in (_steps, _screens, _stamps, _answered):
+    """Drop a user's remembered turns (steps, their times and places, last screens, her moments). Under ``_lock``."""
+    for kept in (_steps, _screens, _stamps, _answered, _moments):
         kept.pop(str(user_id), None)
 
 
@@ -398,7 +403,7 @@ def note_step(user_id: uuid.UUID | str, turn: str, index: int, line: str, *, now
         while len(turns) > STEP_TURNS:
             oldest = min(turns, key=lambda t: turns[t][0])
             turns.pop(oldest)
-            for kept in (_screens, _stamps):
+            for kept in (_screens, _stamps, _moments):
                 (kept.get(str(user_id)) or {}).pop(oldest, None)
             (_answered.get(str(user_id)) or set()).discard(oldest)
 
@@ -413,6 +418,49 @@ def note_screen(user_id: uuid.UUID | str, turn: str, text: str) -> None:
         if str(turn) not in (_steps.get(str(user_id)) or {}):
             return
         _screens.setdefault(str(user_id), {})[str(turn)] = (epoch, text[:SCREEN_CHARS])
+
+
+MOMENT_CHARS = 200
+MOMENTS_PER_TURN = 12
+
+
+def note_moment(user_id: uuid.UUID | str, turn: str, text: str, *, place: str | None = None,
+                now: float | None = None) -> bool:
+    """A moment of hers in a turn (``note_moment``): her own line on something that stood out while her hands were
+    on the phone. Kept beside the turn's steps (same memory, same wipe), so only once the turn has a step; the
+    newest ``MOMENTS_PER_TURN``. False when it couldn't be kept."""
+    words = " ".join((text or "").split())[:MOMENT_CHARS]
+    epoch = _epoch(user_id)
+    if not words or epoch is None:
+        return False
+    now = time.time() if now is None else now
+    with _lock:
+        if str(turn) not in (_steps.get(str(user_id)) or {}):
+            return False
+        turns = _moments.setdefault(str(user_id), {})
+        kept_epoch, lines = turns.get(str(turn)) or (epoch, [])
+        if kept_epoch != epoch:
+            lines = []
+        lines = [*lines, (now, place, words)][-MOMENTS_PER_TURN:]
+        turns[str(turn)] = (epoch, lines)
+    return True
+
+
+def moments(user_id: uuid.UUID | str, turn: uuid.UUID | str, *, now: float | None = None) -> list[str]:
+    """A turn's moments, oldest first, while its steps are remembered."""
+    if not steps(user_id, turn, now=now):
+        return []
+    epoch = _epoch(user_id)
+    with _lock:
+        kept = (_moments.get(str(user_id)) or {}).get(str(turn))
+        if kept is None or epoch is None or kept[0] != epoch:
+            return []
+        return [line for _at, _place, line in kept[1]]
+
+
+def moments_text(lines: list[str]) -> str:
+    """A turn's moments as one clause for her history."""
+    return "what stood out to you: " + "; ".join(f'"{line}"' for line in lines) if lines else ""
 
 
 def last_screen(user_id: uuid.UUID | str, turn: uuid.UUID | str, *, now: float | None = None) -> str | None:
@@ -463,8 +511,9 @@ def recent_steps(user_id: uuid.UUID | str, *, skip: uuid.UUID | str | None = Non
     """What her hands did on the phone lately, oldest first, across the turns she finished herself: the last
     ``RECENT_STEPS`` within ``RECENT_SECONDS``, each with how long ago and the app in front ("3 min ago, Clash of
     Clans: tapped point (1540, 400) → Phone screen s41: Clash of Clans in front"). ``skip``: the turn being
-    answered now (its own steps are in its history). Same memory and wipe as her screens: nothing from before a
-    wipe, nothing while the phone reports control off."""
+    answered now (its own steps are in its history). Her moments (``note_moment``) come in time order beside them,
+    every one in the window: a long turn's taps never push them out. Same memory and wipe as her screens: nothing
+    from before a wipe, nothing while the phone reports control off."""
     now = time.time() if now is None else now
     epoch = _epoch(user_id)
     off = _control_off(user_id)
@@ -476,16 +525,22 @@ def recent_steps(user_id: uuid.UUID | str, *, skip: uuid.UUID | str | None = Non
             return []
         turns = _steps.get(str(user_id)) or {}
         stamps = _stamps.get(str(user_id)) or {}
+        noted = _moments.get(str(user_id)) or {}
         done = _answered.get(str(user_id)) or set()
         out: list[tuple[float, str]] = []
+        felt: list[tuple[float, str]] = []  # her moments: all of them in the window, never trimmed for steps
         for turn, (_started, kept_epoch, lines) in turns.items():
             if turn not in done or kept_epoch != epoch or turn == str(skip):
                 continue
             for line, (at, place) in zip(lines, stamps.get(turn) or []):
                 if now - at < RECENT_SECONDS:
                     out.append((at, f"{_ago(now - at)}{f', {place}' if place else ''}: {line}"))
+            moment_epoch, moment_lines = noted.get(turn) or (None, [])
+            for at, place, line in moment_lines if moment_epoch == epoch else []:
+                if now - at < RECENT_SECONDS:  # her own line, beside what her hands did
+                    felt.append((at, f'{_ago(now - at)}{f", {place}" if place else ""}: what stood out to you: "{line}"'))
     out.sort(key=lambda kept: kept[0])
-    return [line for _at, line in out[-RECENT_STEPS:]]
+    return [line for _at, line in sorted([*out[-RECENT_STEPS:], *felt], key=lambda kept: kept[0])]
 
 
 def steps_text(lines: list[str]) -> str:

@@ -211,6 +211,7 @@ async def _generate(job: ChatJob) -> None:
         asyncio.to_thread(_phone_line, job.user_id),
         asyncio.to_thread(_phone_recent, job.user_id, job.turn_id),
         asyncio.to_thread(_places, job.user_id),
+        asyncio.to_thread(_talk_learning, job.user_id),
     ))
     try:
         mind, wake_text, info = await _prepare_mind(job, payload, user, claim_token)
@@ -226,7 +227,7 @@ async def _generate(job: ChatJob) -> None:
     recall_turn = mind.recall_turn
     # After her memory check (a new message closes thinking for earlier ones), so these read what it left.
     (game, (desktop, desktop_usable, desktop_commands), security, files, picture, personality_page, phone,
-     phone_recent, places), \
+     phone_recent, places, (talk_notes, talk_watch)), \
         (working_memory, now, mind_state) = await asyncio.gather(
             early_reads,
             asyncio.gather(
@@ -246,6 +247,7 @@ async def _generate(job: ChatJob) -> None:
         history, game, desktop, desktop_usable, security, files, working_memory = [], None, None, False, None, (), None
         desktop_commands = False
         picture, mind_state, phone, recall_turn, phone_recent, places = None, None, None, None, None, None
+        talk_notes = talk_watch = None
         payload = {**payload, "awareness": "", "image_ids": [], "asset_ids": [], "vision_enabled": False}
         gmail_token = drive_token = None
 
@@ -299,6 +301,8 @@ async def _generate(job: ChatJob) -> None:
         phone=phone,
         phone_recent=phone_recent if phone is not None else None,
         places=places if phone is not None else None,
+        talk_notes=talk_notes,
+        talk_watch=talk_watch,
         zone=payload.get("zone"),
         turn_id=job.turn_id,
         conversation_id=job.conversation_id,
@@ -651,6 +655,16 @@ def _phone_recent(user_id: uuid.UUID, turn_id: uuid.UUID | None) -> str | None:
         logger.exception("Reading what her hands did lately failed")
         return None
     return "\n".join(f"- {line}" for line in lines) or None
+
+
+def _talk_learning(user_id: uuid.UUID) -> tuple[str | None, str | None]:
+    """Her notes and watch lines from looking back over her conversations; never fails a turn."""
+    try:
+        from app.services import conversation_review
+        return conversation_review.for_turn(user_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("Reading her conversation notes failed")
+        return None, None
 
 
 def _places(user_id: uuid.UUID) -> str | None:

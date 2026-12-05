@@ -336,6 +336,11 @@ def report(user_id: uuid.UUID | str, payload: PhoneNotificationsReport, *, now: 
         log.warning("phone_notifications: could not record a report for user %s", user_id)
         return 0, 0
     phone_people.ingest(user_id, [(n, fresh) for n, fresh in applied if n.key in writes], now=now)
+    # Chats wait on a short-lived trail for her looking back (services/phone_review.py); switched off, it goes too.
+    from app.services import phone_review
+    if payload.all_removed:
+        phone_review.wipe(user_id)
+    phone_review.add(user_id, [n for n, _ in applied if n.key in writes], now=now)
     removed = len([d for d in deletes if d not in writes])
     return len(writes), removed
 

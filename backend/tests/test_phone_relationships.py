@@ -4,7 +4,6 @@ third-party writer's input is filtered by audience before anything is read. Fict
 Real Redis and PostgreSQL (TEST_REDIS_URL, TEST_DATABASE_URL)."""
 from __future__ import annotations
 
-import threading
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -12,12 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import func, select
-from sqlalchemy.exc import OperationalError
 
 from app.db.models import (
-    CoordinatorWork, PhoneAffinity, PhoneAffinityShadow, PhoneContactBoundary,
-    PhoneConversation, PhoneDisclosure, PhoneExchange, PhoneOutbound, PhonePerson, PhonePersonKey,
-    PhoneRelationshipEvidence,
+    PhoneContactBoundary, PhoneConversation, PhoneDisclosure, PhoneOutbound, PhonePerson,
+    PhonePersonKey, PracticeNote,
 )
 from app.services import phone_notifications, phone_people, phone_relationships
 from app.services import phone_reply_check as RC
@@ -143,47 +140,6 @@ def test_the_conversation_shows_who_wrote_her_confirmed_reply_reply_to_and_the_u
 # Scenario 2: a missed call, a message to the user, an ambiguous addressee
 # --------------------------------------------------------------------------- #
 
-def test_a_missed_call_a_message_to_the_user_and_an_ambiguous_one(env):
-    missed = {"key": "n_call", "revision": 1, "app": "Phone", "package": "com.android.dialer",
-              "title": "Missed call", "text": "Rina", "messages": []}
-    report(env, missed, rina_dm(message("e_r1", "Rina", "p_rina", "Vin, are you bringing the amp tonight?"),
-                                message("e_r2", "Rina", "p_rina", "who's this?")))
-    # A missed call carries no one's words: nothing to rest a reading on.
-    assert phone_relationships.note_exchange(
-        env.user, ref("n_call"), about=["msg:00000000"], addressed="unclear", meaning="Rina called",
-        ).startswith("Not recorded")
-    # A message clearly to the user can shape an impression, never familiarity.
-    said = phone_relationships.note_exchange(
-        env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], addressed="the_user",
-        meaning="Rina is organised about the band's gear", changed={"warmth": "warm", "familiarity": "acquainted"})
-    assert "warmth warm" in said and "Familiarity not proposed" in said
-    said = phone_relationships.note_exchange(
-        env.user, ref(DM_KEY), about=[msg("c_rina", "e_r2")], addressed="unclear",
-        meaning="can't tell who she's asking")
-    assert said.startswith("Noted")
-    rina = person(env)
-    with env.db() as db:
-        rows = {x.addressed: x for x in db.scalars(select(PhoneExchange))}
-        assert set(rows) == {"owner", "unclear"}
-        shadow = db.get(PhoneAffinityShadow, rina.id)
-        assert (shadow.warmth, shadow.familiarity) == ("warm", None)
-
-
-def test_her_own_messages_alone_never_make_them_familiar(env):
-    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "ok")))
-    send(env, "Hi Rina, it's Jophiel!")
-    # She wrote; Rina's "ok" may have been to the user: not mutual.
-    said = phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")],
-                                             addressed="unclear", meaning="a short ok",
-                                             changed={"familiarity": "acquainted"})
-    assert "Familiarity not proposed" in said
-    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "ok"), message("e_r2", "Rina", "p_rina", "hi Jophiel :)"),
-                        revision=2))
-    said = phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r2")], addressed="you",
-                                             meaning="she greeted me back", changed={"familiarity": "acquainted"})
-    assert "familiarity acquainted" in said and "not proposed" not in said
-
-
 # --------------------------------------------------------------------------- #
 # Scenario 3: her words include the band chat
 # --------------------------------------------------------------------------- #
@@ -192,7 +148,7 @@ def test_her_own_messages_alone_never_make_them_familiar(env):
 # Scenario 4: a request for space about the audition
 # --------------------------------------------------------------------------- #
 
-def test_a_request_for_space_holds_at_once_survives_a_note_rewrite_and_leaves_other_topics_open(env):
+def test_a_request_for_space_holds_at_once_and_leaves_other_topics_open(env):
     report(env, rina_dm(message("e_r1", "Rina", "p_rina", "please stop asking me about the audition, ok?")))
     assert phone_relationships.note_request_for_space(
         env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], their_words="stop asking me about the audition",
@@ -204,12 +160,6 @@ def test_a_request_for_space_holds_at_once_survives_a_note_rewrite_and_leaves_ot
     assert phone_relationships.note_request_for_space(
         env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], their_words="please stop asking me about the audition",
         everywhere=True, topic="the audition").startswith("Already noted")
-    rina = person(env)
-    # A later reading rewrites the note: the request stands.
-    phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], addressed="you",
-                                      meaning="she's tired of the topic", changed={"note": "Rina's busy lately"})
-    with env.db() as db:
-        assert db.get(PhoneAffinityShadow, rina.id).note == "Rina's busy lately"
     # No code matches topics: the check on a reply reads the request (their words only where they were said).
     report(env, band(message("e_b1", "Rina", "p_rina", "practice tonight?")))
     assert RC.material_for(env.user, ref(DM_KEY)).requests == [
@@ -245,17 +195,12 @@ def test_the_check_on_a_group_reply_never_reads_the_dm_and_holds_what_carries_it
     report(env, rina_dm(message("e_r1", "Rina", "p_rina", "I'll send you my rehearsal recording, it's my first solo"),
                         owner("e_o1", "I'd love to hear it!"),
                         message("e_r2", "Rina", "p_rina", "haha ok, tomorrow"), revision=2))
-    phone_relationships.note_exchange(
-        env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], addressed="you",
-        meaning="Rina offered to share her rehearsal recording: her first solo",
-        their_words="I'll send you my rehearsal recording", changed={"warmth": "fond", "note": "her first solo"})
     group_seen = RC.material_for(env.user, ref(BAND_KEY)).render("I'm in for saturday!")
-    for private in ("recording", "solo", "I'd love to hear it", "fond"):
+    for private in ("recording", "solo", "I'd love to hear it"):
         assert private not in group_seen, private
     assert "who's coming saturday?" in group_seen
     dm = RC.material_for(env.user, ref(DM_KEY))
     assert any("I'd love to hear it!" in line for line in dm.messages)
-    assert dm.their_words == [("Rina", "I'll send you my rehearsal recording")]
     # A draft carrying the DM into the group: the check reads the policy and the group's material only.
     judge = Judge(RC.Verdict(send=False, reveals=["her rehearsal recording"], why="it was only said in the DM"))
     held = RC.check_reply(env.user, ref(BAND_KEY), "Rina, how's the recording going?", model=judge)
@@ -289,146 +234,36 @@ def test_a_detail_the_user_authorized_for_rinas_dm_reaches_only_that_audience(en
 # Scenario 7: replay, concurrency, a failed lookup, deletion
 # --------------------------------------------------------------------------- #
 
-def test_a_replayed_notification_has_one_effect(env):
-    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "you're funny")))
-    args = dict(about=[msg("c_rina", "e_r1")], addressed="you", meaning="she enjoyed the joke",
-                changed={"warmth": "warm"})
-    assert "warmth warm" in phone_relationships.note_exchange(env.user, ref(DM_KEY), **args)
-    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "you're funny"), revision=2))  # the same snapshot again
-    assert phone_relationships.note_exchange(env.user, ref(DM_KEY), **args).startswith("Already noted")
-    assert count(env, PhoneExchange) == 1 and count(env, PhoneRelationshipEvidence) == 1
-    with env.db() as db:
-        assert db.get(PhoneAffinityShadow, person(env).id).version == 1
-
-
-def test_concurrent_readings_of_different_fields_both_stand(env):
-    report(env, rina_dm(*(message(f"e_r{i}", "Rina", "p_rina", f"line {i}") for i in range(2))))
-    barrier, results = threading.Barrier(2), []
-
-    def note(i: int, field: str, value: str):
-        barrier.wait()
-        results.append(phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", f"e_r{i}")],
-                                                         addressed="you", meaning=f"reading {i}",
-                                                         changed={field: value}))
-
-    threads = [threading.Thread(target=note, args=(0, "warmth", "warm")),
-               threading.Thread(target=note, args=(1, "initiative", "would_enjoy"))]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert all(r.startswith("Noted") for r in results), results
-    with env.db() as db:
-        shadow = db.get(PhoneAffinityShadow, person(env).id)
-        assert (shadow.warmth, shadow.initiative, shadow.version) == ("warm", "would_enjoy", 2)
-
-
-def test_a_failed_write_or_lookup_leaves_everything_as_it_was(env, monkeypatch):
-    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "you're funny"), message("e_r2", "Rina", "p_rina", "lol")))
-    phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], addressed="you",
-                                      meaning="she enjoyed the joke", changed={"warmth": "warm"})
+def test_a_failed_lookup_records_nothing(env):
+    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "please don't message me for a while")))
     rina = person(env)
-
-    def broken(*args, **kwargs):
-        raise OperationalError("UPDATE", {}, Exception("database is down"))
-
-    with monkeypatch.context() as patched:
-        patched.setattr(phone_relationships, "_recompute", broken)
-        said = phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r2")],
-                                                 addressed="you", meaning="more laughing", changed={"warmth": "cool"})
-    assert said.startswith("Not recorded") and "Nothing changed" in said
-    with env.db() as db:
-        assert db.scalar(select(func.count()).select_from(PhoneExchange)) == 1
-        assert db.get(PhoneAffinityShadow, rina.id).warmth == "warm"
-        assert db.scalar(select(PhoneAffinity.warmth).where(PhoneAffinity.person_id == rina.id)) == "neutral"
-        # Who wrote can't be looked up (their key is gone): nothing is created, no defaults.
+    with env.db() as db:  # who wrote can't be looked up (their key is gone): nothing is created
         db.query(PhonePersonKey).filter(PhonePersonKey.person_id == rina.id).delete()
         db.commit()
-    said = phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r2")], addressed="you",
-                                             meaning="more laughing", changed={"warmth": "cool"})
+    said = phone_relationships.note_request_for_space(
+        env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], their_words="please don't message me for a while",
+        everywhere=False)
     assert "couldn't look them up" in said
-    assert count(env, PhonePerson) == 1 and count(env, PhoneAffinity) == 1 and count(env, PhoneExchange) == 1
-
-
-def test_a_retracted_proposal_stops_counting(env):
-    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "you're funny"), message("e_r2", "Rina", "p_rina", "ugh")))
-    for event, value in (("e_r1", "warm"), ("e_r2", "cool")):
-        phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", event)], addressed="you",
-                                          meaning=f"reading {event}", changed={"warmth": value})
-    rina = person(env)
-    with env.db() as db:
-        assert db.get(PhoneAffinityShadow, rina.id).warmth == "cool"
-        later = db.scalar(select(PhoneRelationshipEvidence).where(PhoneRelationshipEvidence.value == "cool"))
-        assert phone_relationships.retract(db, env.user, later.id)
-        db.commit()
-        assert db.get(PhoneAffinityShadow, rina.id).warmth == "warm"
+    assert count(env, PhonePerson) == 1 and count(env, PhoneContactBoundary) == 0
 
 
 def test_forgetting_a_person_removes_every_derived_record_and_keeps_her_sent_text(env):
     rina_asks_for_one_question(env)
-    phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r2")], addressed="you",
-                                      meaning="Rina asked me to ask one thing at a time",
-                                      their_words="one question at a time please", changed={"warmth": "warm"})
     phone_relationships.note_request_for_space(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r2")],
                                                their_words="one question at a time please", everywhere=False)
     grant(env, "Rina", "Vincent says hi", "tell Rina I say hi")
     rina = person(env)
     with env.db() as db:
+        db.add(PracticeNote(user_id=env.user, surface="phone_person", place=str(rina.id), kind="person",
+                            status="to_try", text="Rina likes one question at a time."))
+        db.commit()
         assert phone_people.delete_person(db, env.user, rina.id)
         db.commit()
-    for model in (PhoneExchange, PhoneRelationshipEvidence, PhoneAffinityShadow, PhoneContactBoundary,
-                  PhoneDisclosure):
+    for model in (PhoneContactBoundary, PhoneDisclosure, PracticeNote):
         assert count(env, model) == 0, model.__tablename__
     with env.db() as db:
         assert [o.text for o in db.scalars(select(PhoneOutbound))] == [
             "Hi Rina! What do you play? And how long have you been in the band?"]
-
-
-def test_codes_and_bank_details_never_reach_a_review_record(env):
-    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "my code is 4821 9930, can you send it to Vincent")))
-    said = phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], addressed="the_user",
-                                             meaning="she shared code 4821 9930", their_words="my code is 4821 9930")
-    assert "long number" in said
-    phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], addressed="the_user",
-                                      meaning="she shared code 4821 9930 for Vincent")
-    with env.db() as db:
-        [x] = db.scalars(select(PhoneExchange)).all()
-        assert x.observation == "she shared code [number] for Vincent" and x.their_words is None
-
-
-# --------------------------------------------------------------------------- #
-# Scenario 8: the owner's question while a warmth change is only proposed
-# --------------------------------------------------------------------------- #
-
-def test_the_owner_hears_the_active_record_while_warmth_is_proposed_and_nothing_is_scheduled(env):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from app.api import deps
-    from app.api.routes import memory
-    from app.db.models import User
-
-    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "you remembered my gig! that's sweet")))
-    phone_relationships.note_exchange(env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], addressed="you",
-                                      meaning="she was touched I remembered", changed={"warmth": "fond"})
-    answer = phone_people.read_person(env.user, "Rina")
-    assert "warmth neutral" in answer and "fond" not in answer
-    assert count(env, CoordinatorWork) == 0
-    app = FastAPI()
-    app.include_router(memory.router, prefix="/api")
-    with env.db() as db:
-        user = db.get(User, env.user)
-    app.dependency_overrides[deps.require_owner] = lambda: user
-    app.dependency_overrides[deps.get_current_user] = lambda: user
-    rina = person(env)
-    with TestClient(app) as client:
-        review = client.get(f"/api/memory/people/{rina.id}/review").json()
-        assert review["active"]["warmth"] == "neutral" and review["shadow"]["warmth"] == "fond"
-        [evidence] = review["evidence"]
-        assert evidence["observation"] == "she was touched I remembered" and evidence["audience"]["title"] == "Rina"
-        assert client.post(f"/api/memory/people/{rina.id}/evidence/{evidence['id']}/retract").status_code == 204
-        assert client.get(f"/api/memory/people/{rina.id}/review").json()["shadow"]["warmth"] is None
-        assert client.get(f"/api/memory/people/{uuid.uuid4()}/review").status_code == 404
 
 
 # --------------------------------------------------------------------------- #
@@ -460,7 +295,7 @@ def test_exchange_tools_only_on_turns_someone_elses_words_caused_and_authorizati
     reply = AgentRuntimeContext(uuid.uuid4(), conversation_id=uuid.uuid4(), source_message_id=uuid.uuid4(), mind=mind)
     theirs = replace(reply, source_message_id=None, wake="a notification", third_party=True)
     own = replace(theirs, third_party=False)
-    exchange = {"read_phone_conversation", "note_exchange", "note_request_for_space"}
+    exchange = {"read_phone_conversation", "note_request_for_space"}
     assert {"read_person", "authorize_detail"} <= names(reply) and not exchange & names(reply)
     assert exchange <= names(theirs) and not {"read_person", "authorize_detail", "phone_action"} & names(theirs)
     assert not exchange & names(own)
@@ -510,18 +345,6 @@ def test_no_content_rule_in_code_the_verdict_decides(env):
     assert "PIN" in RC.POLICY and "leave alone" in RC.POLICY  # codes and requests for space: the policy's
 
 
-def test_a_message_from_before_her_first_reply_there_is_not_an_exchange_she_took_part_in(env):
-    early = datetime.now(timezone.utc) - timedelta(hours=2)
-    report(env, rina_dm(message("e_r1", "Rina", "p_rina", "Jophiel, never send me voice notes", at=early)))
-    send(env, "Hi Rina!")  # her first reply there, after Rina's message
-    said = phone_relationships.note_exchange(
-        env.user, ref(DM_KEY), about=[msg("c_rina", "e_r1")], addressed="you", meaning="no voice notes",
-        their_words="never send me voice notes")
-    with env.db() as db:
-        [exchange] = db.scalars(select(PhoneExchange)).all()
-        assert said.startswith("Noted") and exchange.participated is False
-
-
 # --------------------------------------------------------------------------- #
 # Review fixes (PR 49, the check)
 # --------------------------------------------------------------------------- #
@@ -535,18 +358,6 @@ def test_a_reply_after_the_user_spoke_in_the_group_answers_no_one_and_inherits_n
     report(env, band(message("e_b1", "Budi", "p_budi", "is Vincent around?"), owner("e_o1", "one sec"), revision=2))
     after = RC.material_for(env.user, ref(BAND_KEY))
     assert after.recipient is None and after.authorized == [] and "studio" not in after.render("ok")
-
-
-def test_each_noted_quote_keeps_who_said_it(env):
-    report(env, band(message("e_b1", "Rina", "p_rina", "I'm bringing snacks"),
-                     message("e_b2", "Budi", "p_budi", "I'll drive us there")))
-    for event, words in (("e_b1", "I'm bringing snacks"), ("e_b2", "I'll drive us there")):
-        phone_relationships.note_exchange(env.user, ref(BAND_KEY), about=[msg("c_band", event)], addressed="everyone",
-                                          meaning="a plan for saturday", their_words=words)
-    seen = RC.material_for(env.user, ref(BAND_KEY))
-    assert set(seen.their_words) == {("Rina", "I'm bringing snacks"), ("Budi", "I'll drive us there")}
-    rendered = seen.render("ok")
-    assert '- Rina: "I\'m bringing snacks"' in rendered and '- Budi: "I\'ll drive us there"' in rendered
 
 
 def test_a_failure_reading_the_evidence_holds_the_reply(env, monkeypatch):
@@ -588,16 +399,11 @@ def test_one_notification_answers_its_last_message_timed_or_not(env):
 def test_two_people_with_the_same_name_stay_two_people(env):
     report(env, band(message("e_b1", "Rina", "p_rina", "I'm bringing snacks"),
                      message("e_b2", "Rina", "p_rina2", "I'll drive us there")))
-    for event, words in (("e_b1", "I'm bringing snacks"), ("e_b2", "I'll drive us there")):
-        phone_relationships.note_exchange(env.user, ref(BAND_KEY), about=[msg("c_band", event)], addressed="everyone",
-                                          meaning="a plan for saturday", their_words=words)
     seen = RC.material_for(env.user, ref(BAND_KEY))
-    speakers = {who for who, _ in seen.their_words}
-    assert len(speakers) == 2 and all(who.startswith("Rina (person:") for who in speakers)
-    # The same label in the messages, the quotes and the one she's answering.
-    assert seen.recipient in speakers and dict((w, who) for who, w in seen.their_words)["I'll drive us there"] == \
-        seen.recipient
+    # Two labels, and the one she's answering is the second Rina, in the messages too.
+    assert seen.recipient.startswith("Rina (person:")
     assert any(line.endswith(': "I\'ll drive us there"') and seen.recipient in line for line in seen.messages)
+    assert not any(line.endswith(': "I\'m bringing snacks"') and seen.recipient in line for line in seen.messages)
 
 
 def test_a_tie_between_speakers_across_notifications_answers_no_one(env):
@@ -616,11 +422,9 @@ def test_labels_use_the_name_this_conversation_shows(env):
     report(env, band(message("e_b1", "Rina", "p_rina", "I'm bringing snacks")))
     report(env, rina_dm(message("e_r1", "Rina Kusuma (work)", "p_rina", "hey")))  # the latest name, shown elsewhere
     assert person(env, "Rina Kusuma (work)") is not None and person(env) is None  # one person, renamed
-    phone_relationships.note_exchange(env.user, ref(BAND_KEY), about=[msg("c_band", "e_b1")], addressed="everyone",
-                                      meaning="snacks for saturday", their_words="I'm bringing snacks")
     seen = RC.material_for(env.user, ref(BAND_KEY))
     rendered = seen.render("ok")
-    assert seen.recipient == "Rina" and seen.their_words == [("Rina", "I'm bringing snacks")]
+    assert seen.recipient == "Rina"
     assert "Kusuma" not in rendered and "work" not in rendered
 
 

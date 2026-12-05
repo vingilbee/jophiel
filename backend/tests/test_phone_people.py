@@ -10,12 +10,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import OperationalError
 
 from app.core.config import get_settings
 from app.db.models import (
-    PhoneAffinity, PhoneConversation, PhoneConversationMember, PhoneOutbound, PhonePerson, PhonePersonKey,
-    PhoneRelationshipEvidence,
+    PhoneConversation, PhoneConversationMember, PhoneOutbound, PhonePerson, PhonePersonKey, PracticeNote,
 )
 from app.schemas.phone import PhoneNotificationsReport
 from app.services import mind_phone, phone_notifications, phone_people, phone_state
@@ -57,7 +56,7 @@ def report(channel, *posted: dict, now: float | None = None):
 def counts(channel) -> dict[str, int]:
     with channel.db() as db:
         return {model.__tablename__: db.scalar(select(func.count()).select_from(model))
-                for model in (PhonePerson, PhonePersonKey, PhoneConversation, PhoneConversationMember, PhoneAffinity)}
+                for model in (PhonePerson, PhonePersonKey, PhoneConversation, PhoneConversationMember)}
 
 
 @pytest.fixture(autouse=True)
@@ -88,7 +87,7 @@ def test_the_same_group_snapshot_twice_changes_only_last_seen(channel):
         before = {p.display_name: p.last_seen_at for p in db.scalars(select(PhonePerson))}
     report(channel, chat("n_band", "c_band", "Band", BAND, group=True, revision=2))
     assert counts(channel) == {"phone_people": 2, "phone_person_keys": 2, "phone_conversations": 1,
-                               "phone_conversation_members": 2, "phone_affinities": 2}
+                               "phone_conversation_members": 2}
     with channel.db() as db:
         people = {p.display_name: p for p in db.scalars(select(PhonePerson))}
         assert set(people) == {"Rina", "Budi"} and all(p.names == [] for p in people.values())
@@ -96,8 +95,6 @@ def test_the_same_group_snapshot_twice_changes_only_last_seen(channel):
         assert people["Rina"].in_contacts is True and people["Budi"].in_contacts is False
         [conversation] = db.scalars(select(PhoneConversation))
         assert (conversation.title, conversation.is_group, conversation.app) == ("Band", True, "WhatsApp")
-        affinities = db.scalars(select(PhoneAffinity)).all()
-        assert {(a.familiarity, a.warmth, a.initiative, a.note) for a in affinities} == {("new", "neutral", "none", None)}
 
 
 def test_a_contact_in_a_dm_and_a_group_is_one_person_two_strangers_called_budi_are_two(channel):
@@ -142,9 +139,6 @@ def test_notifications_without_messages_and_owner_messages_make_no_person(channe
 
 def test_a_failed_write_never_overwrites_and_the_moment_says_it_couldnt_look_them_up(channel, monkeypatch):
     report(channel, RINA_DM)
-    with channel.db() as db:
-        db.execute(update(PhoneAffinity).values(warmth="warm"))
-        db.commit()
     phone_notifications.acknowledge_news(channel.user, phone_notifications.pending_news(channel.user))
 
     def down(*args, **kwargs):
@@ -156,7 +150,7 @@ def test_a_failed_write_never_overwrites_and_the_moment_says_it_couldnt_look_the
         chat("n_ayu", "c_ayu", "Ayu", [message("e_a1", "Ayu", "p_ayu", "hi, I'm Ayu")])]})
     assert response.status_code == 200 and response.json() == {"posted": 2, "removed": 0}
     with channel.db() as db:
-        assert db.scalar(select(PhoneAffinity.warmth)) == "warm"
+        assert db.scalar(select(PhonePerson.display_name)) == "Rina"
         assert db.scalar(select(func.count()).select_from(PhonePerson)) == 1
     news = phone_notifications.pending_news(channel.user)
     lines = phone_notifications.news_lines(news, people=phone_notifications.news_people(channel.user, news))
@@ -165,19 +159,6 @@ def test_a_failed_write_never_overwrites_and_the_moment_says_it_couldnt_look_the
     # The records unreadable at all: everyone is "couldn't look them up", never "new".
     monkeypatch.setattr(phone_people, "SessionLocal", lambda: (_ for _ in ()).throw(down()))
     assert set(phone_notifications.news_people(channel.user, news).values()) == {"couldn't look them up"}
-
-
-def test_labels_are_fixed_sets():
-    assert phone_people.valid_labels(familiarity="close", warmth="fond", initiative="holding_back")
-    assert not phone_people.valid_labels(warmth="loves")
-    assert not phone_people.valid_labels(trust="high")
-
-
-def test_the_database_refuses_a_label_outside_its_set(channel):
-    report(channel, RINA_DM)
-    with channel.db() as db, pytest.raises(IntegrityError):
-        db.execute(update(PhoneAffinity).values(familiarity="best_friend"))
-        db.flush()
 
 
 # --------------------------------------------------------------------------- #
@@ -572,8 +553,7 @@ def test_read_person_one_several_none(channel):
                                                            identity="name", in_contacts=False)], group=True))
     rina = phone_people.read_person(channel.user, "Rina")
     assert '"Rina": a contact of theirs' in rina
-    assert "familiarity new, warmth neutral, initiative none" in rina
-    assert "Last direct exchange: none yet." in rina and "You haven't sent them anything." in rina
+    assert "You have no notes on them yet" in rina and "You haven't sent them anything." in rina
     assert "you two haven't really spoken" in rina
     assert '"Band" group' in rina and "a direct chat (WhatsApp)" in rina
 
@@ -623,16 +603,18 @@ def test_forgetting_a_person_cascades_and_keeps_her_sent_text(channel):
     sent = send(channel, "hi Rina")
     with channel.db() as db:
         rina = db.scalar(select(PhonePerson.id).where(PhonePerson.display_name == "Rina"))
-        db.add(PhoneRelationshipEvidence(user_id=channel.user, person_id=rina, event_id="e_r1", dimension="warmth",
-                                         observation="she asked how I was"))
+        db.add(PracticeNote(user_id=channel.user, surface="phone_person", place=str(rina), kind="person",
+                            status="to_try", text="Rina asks how I am before anything else."))
         db.commit()
         [entry] = [p for p in phone_people.inspect(db, channel.user)[0] if p["id"] == rina]
-        assert entry["sent"] == 1 and entry["affinity"]["familiarity"] == "new"
+        assert entry["sent"] == 1 and entry["notes"] == ["(to try) Rina asks how I am before anything else."]
         assert phone_people.delete_person(db, channel.user, rina)
         db.commit()
         assert not phone_people.delete_person(db, channel.user, rina)
-        for model in (PhonePersonKey, PhoneAffinity, PhoneRelationshipEvidence):
-            assert db.scalar(select(func.count()).select_from(model).where(model.person_id == rina)) == 0
+        assert db.scalar(select(func.count()).select_from(PhonePersonKey).where(
+            PhonePersonKey.person_id == rina)) == 0
+        assert db.scalar(select(func.count()).select_from(PracticeNote).where(
+            PracticeNote.place == str(rina))) == 0  # her notes on her go too
         assert db.scalar(select(func.count()).select_from(PhoneConversationMember).where(
             PhoneConversationMember.person_id == rina)) == 0
         row = db.get(PhoneOutbound, sent)

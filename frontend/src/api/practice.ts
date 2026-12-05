@@ -5,7 +5,12 @@ import type { PlaceEntry, PlaceLayout, PracticeNote, PracticeNoteKind, PracticeN
 export const practiceApi = {
   notes: () => api.get<PracticeNote[]>('/practice/notes'),
   create: (place: string, text: string, kind: PracticeNoteKind = 'tool') =>
-    api.post<PracticeNote>('/practice/notes', { place, text, kind }),
+    api.post<PracticeNote>('/practice/notes', {
+      place,
+      text,
+      kind,
+      surface: kind === 'talk' || kind === 'person' ? 'conversation' : 'phone',
+    }),
   update: (id: string, change: { text?: string; status?: PracticeNoteStatus; pinned?: boolean }) =>
     api.patch<PracticeNote>(`/practice/notes/${id}`, change),
   remove: (id: string) => api.delete<void>(`/practice/notes/${id}`),

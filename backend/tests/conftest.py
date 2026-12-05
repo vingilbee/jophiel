@@ -77,6 +77,14 @@ def _no_phone_action_redis(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_phone_review_trail(monkeypatch):
+    """Chats' trails for her looking back (services/phone_review.py) stay off unless a test gives its own Redis."""
+    from app.services import phone_review
+
+    monkeypatch.setattr(phone_review, "_client", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_chat_warmup(monkeypatch):
     """The chat worker's warm-up and keep-warm pings (workers/chat.py ``start``) would reach OpenAI: off."""
     from app.workers import chat as chat_worker

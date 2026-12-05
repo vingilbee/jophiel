@@ -6,7 +6,7 @@ reply button (``phone_outbound``). Names, opaque ids and her own sent text only:
 is stored here.
 
 - **Ingestion** (``ingest``, from ``phone_notifications.report`` after its Redis write, its own transaction): a
-  conversation per ``conversation_id``, a person per sender id (created with a key and default affinity only
+  conversation per ``conversation_id``, a person per sender id (created with a key only
   when the key truly doesn't exist), memberships. Never merged automatically; the same snapshot twice changes only
   ``last_seen_at``; a failure logs and never fails the phone's report.
 - **Her replies echoed back** (``record_outbound`` / ``settle_outbound`` from ``phone_actions.act``; matching in
@@ -16,11 +16,12 @@ is stored here.
 - **What her moments say** (``known`` / ``bracket``): a ``person:`` handle, contact or not, new or seen before,
   whether she has spoken with them, the other conversations they share with the user (titles only). Never a label
   or a score.
-- **"How do you feel about Rina?"** (``read_person``): her record for that person, on the user's reply turns.
-- **B2** (services/phone_relationships.py): her readings of exchanges, shadow proposals, requests for space (shown
-  by ``read_person``: they are active), authorizations. Shadow proposals are never read here.
+- **"How do you feel about Rina?"** (``read_person``): what she knows of that person (her notes from looking back
+  over their chats, services/phone_review.py), on the user's reply turns.
+- **B2** (services/phone_relationships.py): requests for space (shown by ``read_person``: they are active),
+  authorizations.
 - **Inspection** (``inspect`` / ``delete_person``): ``/api/memory/people``. Deleting a person removes their keys,
-  memberships, affinity and evidence; her sent text stays (``person_id`` dropped).
+  memberships and her notes on them; her sent text stays (``person_id`` dropped).
 
 Facts only: nothing here decides what she does.
 """
@@ -40,7 +41,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    PhoneAffinity, PhoneConversation, PhoneConversationMember, PhoneOutbound, PhonePerson, PhonePersonKey,
+    PhoneConversation, PhoneConversationMember, PhoneOutbound, PhonePerson, PhonePersonKey,
 )
 from app.db.session import SessionLocal
 from app.services import phone_state
@@ -58,21 +59,9 @@ SHARED_SHOWN = 3
 SENT_CHARS = 200  # her own sent words, as a line beside news shows them
 SENT_SHOWN = 3
 
-# Relationship labels (§5): fixed sets, plain language, labels not steps. Chosen by her mind from B2.
-FAMILIARITY = ("new", "acquainted", "familiar", "close")
-WARMTH = ("wary", "cool", "neutral", "warm", "fond")
-INITIATIVE = ("none", "would_enjoy", "wants_to", "holding_back")
-DEFAULTS = {"familiarity": "new", "warmth": "neutral", "initiative": "none"}
-LABELS = {"familiarity": FAMILIARITY, "warmth": WARMTH, "initiative": INITIATIVE}
-
 # A reply's result (phone_actions statuses) -> what the outbound row says.
 SETTLED = {"done": "sent", "failed": "failed", "refused": "failed", "expired": "failed", "notified": "failed",
            "unconfirmed": "unknown"}
-
-
-def valid_labels(**labels: str | None) -> bool:
-    """Whether every given label is one of its fixed set (``familiarity`` / ``warmth`` / ``initiative``)."""
-    return all(name in LABELS and (value is None or value in LABELS[name]) for name, value in labels.items())
 
 
 def handle(person_id: uuid.UUID | str) -> str:
@@ -170,7 +159,7 @@ def _ingest_one(db: Session, user_id: uuid.UUID, n: Any, now: datetime, fresh_ow
 
 
 def _person_for(db: Session, user_id: uuid.UUID, message: dict, now: datetime) -> PhonePerson:
-    """The person behind a sender id: created with its key and default affinity only when the key doesn't exist."""
+    """The person behind a sender id: created with its key only when the key doesn't exist."""
     sender_id = str(message["sender_id"])
     name = _clean(message.get("sender"), 120) or None
     key = db.scalar(select(PhonePersonKey).where(PhonePersonKey.user_id == user_id,
@@ -184,7 +173,6 @@ def _person_for(db: Session, user_id: uuid.UUID, message: dict, now: datetime) -
                 db.flush()
                 db.add(PhonePersonKey(user_id=user_id, sender_id=sender_id,
                                       identity=message.get("identity") or "name", person_id=person.id))
-                db.add(PhoneAffinity(user_id=user_id, person_id=person.id, **DEFAULTS))
                 db.flush()
             return person
         except IntegrityError:  # another report created them first
@@ -511,12 +499,13 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
                 return "\n".join(lines)
             person = people[0]
             k = found[person.id]
-            affinity = db.scalar(select(PhoneAffinity).where(PhoneAffinity.person_id == person.id))
+            from app.services import phone_review
+            notes = phone_review.note_lines(db, user_id, person.id)
             sent = db.scalars(select(PhoneOutbound).where(
                 PhoneOutbound.user_id == user_id, PhoneOutbound.person_id == person.id,
                 PhoneOutbound.status.in_(("sent", "unknown"))).order_by(PhoneOutbound.created_at.desc())
                 .limit(SENT_SHOWN)).all()
-            # Requests for space (affinity B2) are active state: shown here. Shadow proposals never are.
+            # Requests for space (affinity B2) are active state: shown here.
             from app.db.models import PhoneContactBoundary
             space = db.scalars(select(PhoneContactBoundary).where(
                 PhoneContactBoundary.person_id == person.id, PhoneContactBoundary.lifted_at.is_(None))
@@ -529,28 +518,23 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
     lines = [f'[{k.handle}] "{_clean(k.display_name, NAME_CHARS)}"{earlier}: {contact}; first seen '
              f"{_span_ago(k.first_seen_at, now)}, last seen {_span_ago(k.last_seen_at, now)}.",
              f"Conversations they share with the user: {_shared_line(k)}."]
-    labels = {name: getattr(affinity, name) if affinity else DEFAULTS[name] for name in DEFAULTS}
-    lines.append("Your relationship record (yours to put in your own words; never shown to them, not a trust "
-                 f"level): familiarity {labels['familiarity']}, warmth {labels['warmth']}, initiative "
-                 f"{labels['initiative'].replace('_', ' ')}.")
-    if affinity and affinity.note:
-        lines.append(f"Your note: {affinity.note}")
+    if notes:
+        lines.append("What you've come to know of them, from looking back over chats they were in (your own "
+                     "reading; never shown to them):")
+        lines.extend(f"- {line}" for line in notes)
+    else:
+        lines.append("You have no notes on them yet: you haven't looked back over a chat with them.")
     if space:
         lines.append("What they've asked of you (holds now): " + "; ".join(
             f'"{b.words}"' + (f" (about {b.topic})" if b.topic else "")
             + (" everywhere" if b.scope == "everywhere" else " in the conversation they said it in") for b in space))
-    if affinity and affinity.preferences:
-        lines.append("What they've asked for: " + "; ".join(f"{key}: {value}" for key, value in
-                                                             affinity.preferences.items()))
-    lines.append("Last direct exchange: " + (_span_ago(affinity.last_direct_exchange_at, now)
-                                             if affinity and affinity.last_direct_exchange_at else "none yet") + ".")
     if sent:
         lines.append("What you've sent them through a reply button (newest first):")
         lines.extend(f"- {_span_ago(row.created_at, now)}: '{_clean(row.text, 200)}'"
                      + (" (it may not have arrived)" if row.status == "unknown" else "") for row in sent)
     else:
         lines.append("You haven't sent them anything.")
-    if labels == DEFAULTS and not sent and not (affinity and affinity.last_direct_exchange_at):
+    if not notes and not sent:
         lines.append("In plain terms: you two haven't really spoken; whatever you feel about them can only come "
                      "from what you've seen.")
     return "\n".join(lines)
@@ -558,7 +542,7 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
 
 def inspect(db: Session, user_id: uuid.UUID, *, limit: int = 100, offset: int = 0,
             name: str | None = None) -> tuple[list[dict], int]:
-    """One page of people (newest seen first, then by id: a stable order), with their affinity record, shared
+    """One page of people (newest seen first, then by id: a stable order), with her notes on them, shared
     conversations and what she sent them, and how many there are in all. ``name``: only those whose name (shown
     now or before) contains it."""
     query = select(PhonePerson).where(PhonePerson.user_id == user_id)
@@ -570,37 +554,33 @@ def inspect(db: Session, user_id: uuid.UUID, *, limit: int = 100, offset: int = 
     people = list(db.scalars(query.order_by(PhonePerson.last_seen_at.desc(), PhonePerson.id)
                              .limit(limit).offset(offset)))
     found = _known(db, user_id, people)
-    affinities = {a.person_id: a for a in db.scalars(select(PhoneAffinity).where(
-        PhoneAffinity.person_id.in_([p.id for p in people])))} if people else {}
+    from app.services import phone_review
     keys: dict[uuid.UUID, list[str]] = {}
     for person_id, identity in db.execute(select(PhonePersonKey.person_id, PhonePersonKey.identity).where(
             PhonePersonKey.user_id == user_id, PhonePersonKey.person_id.in_([p.id for p in people]))):
         keys.setdefault(person_id, []).append(identity)
     out = []
     for person in people:
-        k, affinity = found[person.id], affinities.get(person.id)
+        k = found[person.id]
         out.append({
             "id": person.id, "handle": k.handle, "display_name": person.display_name, "names": k.names,
             "in_contacts": person.in_contacts, "status": person.status, "identities": keys.get(person.id, []),
             "first_seen_at": person.first_seen_at, "last_seen_at": person.last_seen_at,
             "conversations": [{"title": s.title, "is_group": s.is_group, "app": s.app} for s in k.conversations],
-            "affinity": None if affinity is None else {
-                "familiarity": affinity.familiarity, "warmth": affinity.warmth, "initiative": affinity.initiative,
-                "note": affinity.note, "preferences": affinity.preferences,
-                "last_direct_exchange_at": affinity.last_direct_exchange_at, "version": affinity.version,
-                "updated_at": affinity.updated_at},
+            "notes": phone_review.note_lines(db, user_id, person.id),
             "sent": k.sent, "last_sent_at": k.last_sent_at,
         })
     return out, total
 
 
 def delete_person(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> bool:
-    """Forget one person: keys, memberships, affinity and evidence go (cascade), and with them (affinity B2) her
-    readings of their exchanges, the shadow view, their requests for space, what the user authorized for them, and
-    their phone assessments and lessons; her sent text stays."""
+    """Forget one person: keys and memberships go (cascade), and with them their requests for space and what the
+    user authorized for them; her notes on them go too (services/phone_review.py); her sent text stays."""
+    from app.services import phone_review
     person = db.scalar(select(PhonePerson).where(PhonePerson.id == person_id, PhonePerson.user_id == user_id))
     if person is None:
         return False
+    phone_review.forget(db, user_id, person_id)
     db.delete(person)
     db.flush()
     return True

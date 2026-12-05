@@ -337,7 +337,7 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
                 context.mind.phone_asked = asked
             hook = hook or screenshot_hook
             hands = frozenset(t.name for t in control_tools)
-    # Her reading of what people on the phone said (affinity B2: shadow records, requests for space): only on her
+    # Reading a conversation on the phone and keeping a request for space (affinity B2): only on her
     # mind's turns someone else's words there caused. Nothing in them sends or acts.
     if (settings.redis_url and context.mind is not None and context.wake is not None and context.third_party
             and context.game_event is None and context.nudge is None):

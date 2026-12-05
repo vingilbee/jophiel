@@ -379,6 +379,9 @@ def _with_steps(user_id: uuid.UUID, lines: dict[uuid.UUID, str], turn_ids: list[
     out = dict(lines)
     for turn in turn_ids:
         steps = phone_control.steps_text(phone_control.steps(user_id, turn))
+        felt = phone_control.moments_text(phone_control.moments(user_id, turn))
+        if felt:
+            steps = f"{steps}; {felt}" if steps else felt
         if steps:
             out[turn] = f"{out[turn]}; {steps}" if turn in out else f"Used your phone; {steps}"
             screen = phone_control.last_screen(user_id, turn) if turn == carry_on else None

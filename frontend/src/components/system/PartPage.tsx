@@ -101,6 +101,8 @@ export function PartPage({ part, status, signals, anchor, onClose }: {
             )}
           >
             <Feed part={part.id} anchor={anchor} />
+            {part.id === 'learning' && <PracticeNotes kind="talk" />}
+            {part.id === 'learning' && <PracticeNotes kind="person" />}
             {part.id === 'learning' && <PracticeNotes kind="strategy" />}
             {part.id === 'learning' && <PracticeNotes kind="thing" />}
             {part.id === 'learning' && <PracticeNotes />}
@@ -648,31 +650,22 @@ function sectionsFor(part: keyof PartFeeds, data: PartFeeds[keyof PartFeeds], tr
         },
         {
           id: 'people', sub: 'people', title: 'People',
-          hint: 'Who she has met through the phone and her record of each: how familiar, how warm, who starts. Her readings of exchanges below are shadow: nothing she does reads them yet.',
+          hint: 'Who she has met through the phone, and what she has come to know of each from looking back over the chats they were in (every chat she sees, kept only until it is reviewed). She reads a person\'s notes only when writing to that person, or when you ask her about them.',
           body: (
-            <div className="space-y-6">
-              <Timeline empty="No one yet.">
-                {f.people.map((p) => (
-                  <Entry key={p.id} at={p.at} tone={p.status !== 'active' ? 'muted' : undefined} meta={join(p.contact ? 'contact' : p.contact === false ? 'not a contact' : null, p.familiarity, p.warmth, p.initiative && `initiative: ${p.initiative}`, p.status !== 'active' && p.status)}>
-                    {p.name ?? <span className="text-[#8C97A3]">(no name)</span>}
-                    {p.note && <p className="mt-1 text-[14px] text-[#AEB7BF]">{p.note}</p>}
-                  </Entry>
-                ))}
-              </Timeline>
-              <Timeline empty="No exchanges read yet.">
-                {f.exchanges.map((e) => (
-                  <Entry
-                    key={e.id}
-                    at={e.at}
-                    meta={join(e.person, e.conversation, `to ${words(e.addressed)}`, e.participated && 'she took part')}
-                    more={e.their_words ? <Facts rows={{ 'their words': e.their_words }} /> : undefined}
-                    moreLabel="Their words"
-                  >
-                    {e.observation}
-                  </Entry>
-                ))}
-              </Timeline>
-            </div>
+            <Timeline empty="No one yet.">
+              {f.people.map((p) => (
+                <Entry key={p.id} at={p.at} tone={p.status !== 'active' ? 'muted' : undefined} meta={join(p.contact ? 'contact' : p.contact === false ? 'not a contact' : null, p.status !== 'active' && p.status)}>
+                  {p.name ?? <span className="text-[#8C97A3]">(no name)</span>}
+                  {p.notes.length > 0 ? (
+                    <ul className="mt-1 space-y-0.5 text-[14px] text-[#AEB7BF]">
+                      {p.notes.map((line, i) => <li key={i}>{line}</li>)}
+                    </ul>
+                  ) : (
+                    <p className="mt-1 text-[13px] text-[#8C97A3]">No notes yet.</p>
+                  )}
+                </Entry>
+              ))}
+            </Timeline>
           ),
         },
         {

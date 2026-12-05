@@ -220,8 +220,8 @@ export interface PhoneFeed {
   /** Outcomes of the phone's checks: reply / draft (a message going out), operation (a phone read or action on
    * the user's turn), grant (a detail the user let her pass on). ok null: no verdict recorded. */
   checks: { at: string | null; check: string | null; kind: string | null; ok: boolean | null; what: string | null; why: string | null; reveals: string[] }[]
-  people: { id: string; name: string | null; contact: boolean | null; status: string; at: string | null; familiarity: string | null; warmth: string | null; initiative: string | null; note: string | null }[]
-  exchanges: { id: string; at: string | null; person: string | null; conversation: string | null; addressed: string; participated: boolean; observation: string | null; their_words: string | null }[]
+  /** Her notes on each, from looking back over the chats they were in (backend services/phone_review.py). */
+  people: { id: string; name: string | null; contact: boolean | null; status: string; at: string | null; notes: string[] }[]
   space: { id: string; at: string | null; person: string | null; conversation: string | null; scope: string; topic: string | null; words: string | null }[]
   actions: { id: string; at: string | null; text: string | null }[]
   pushes: { id: string; at: string | null; kind: string; status: string; attempts: number; error: string | null }[]

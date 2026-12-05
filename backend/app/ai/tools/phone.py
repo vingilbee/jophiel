@@ -19,9 +19,9 @@ turns only (never on a wake, never on a turn someone else's words caused). ``aut
 beside it: what the user told her she may pass to whom.
 
 ``build_exchange_tools`` (affinity B2, services/phone_relationships.py): on a turn someone else's words on the phone
-caused, her reading of what was said there: ``read_phone_conversation``, ``note_exchange`` (shadow relationship
-proposals and a personal lesson, both for review only) and ``note_request_for_space`` (active at once). No device
-action, no message: nothing she can send.
+caused: ``read_phone_conversation`` and ``note_request_for_space`` (active at once). What she learns about the
+people there comes from looking back over their chats afterwards (services/phone_review.py), not from a tool. No
+device action, no message: nothing she can send.
 """
 from __future__ import annotations
 
@@ -514,8 +514,8 @@ def build_people_tools(user_id: uuid.UUID, message_id: uuid.UUID | None = None) 
 
     @tool
     async def read_person(name: str) -> str:
-        """What you know of someone who has written on the user's phone: your relationship record with them, the
-        conversations they share with the user, your last direct exchange and what you've sent them.
+        """What you know of someone who has written on the user's phone: your notes on them from looking back over
+        chats they were in, the conversations they share with the user, and what you've sent them.
 
         Use it when the user asks about someone from their phone ("how do you feel about Rina?"). name: the name as
         they said it, or a handle you were shown (person:...). When several people match, you get the list: ask
@@ -567,18 +567,9 @@ def build_reply_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, targets
     return [reply_notification]
 
 
-Addressed = Literal["you", "the_user", "everyone", "unclear"]
-
-
-class _Changed(BaseModel):
-    familiarity: Optional[Literal[phone_people.FAMILIARITY]] = None  # type: ignore[valid-type]
-    warmth: Optional[Literal[phone_people.WARMTH]] = None  # type: ignore[valid-type]
-    initiative: Optional[Literal[phone_people.INITIATIVE]] = None  # type: ignore[valid-type]
-    note: Optional[str] = Field(default=None, description="your short note on them, rewritten whole (about 40 words)")
-
-
 def build_exchange_tools(user_id: uuid.UUID, conversation: str | None = None) -> list[BaseTool]:
-    """Her reading of phone exchanges: on turns someone else's words on the phone caused (app/ai/chat.py).
+    """Reading a phone conversation and keeping a request for space: on turns someone else's words on the phone
+    caused (app/ai/chat.py).
     ``conversation``: the one phone conversation this turn is kept to (services/mind_phone_scope.py): every tool
     refuses a notification of another one, so another conversation never enters this turn."""
     from app.services import phone_relationships
@@ -595,38 +586,11 @@ def build_exchange_tools(user_id: uuid.UUID, conversation: str | None = None) ->
     @tool
     async def read_phone_conversation(notification: str) -> str:
         """Read the conversation behind a notification: the messages the phone shows (who wrote each, with msg:
-        handles), which phone-written messages were your own replies, what you sent there and your earlier readings
-        of it. What isn't known (above all who a message was for) is said so. notification: its notif: handle."""
+        handles), which phone-written messages were your own replies and what you sent there. What isn't known
+        (above all who a message was for) is said so. notification: its notif: handle."""
         if why := await elsewhere(notification):
             return why
         return await asyncio.to_thread(phone_relationships.read_conversation, user_id, notification)
-
-    @tool
-    async def note_exchange(notification: str, about: list[str], addressed: Addressed, meaning: str,
-                            their_words: Optional[str] = None, changed: Optional[_Changed] = None,
-                            also_for: Optional[list[str]] = None) -> str:
-        """Keep your reading of an exchange with someone on the phone, when it says something about them or about
-        you two. Most exchanges change nothing: only note one that does. What you note is kept for review: it
-        doesn't change your relationship record or what you do yet.
-
-        notification: its notif: handle. about: the msg: handles of their messages it rests on (one person's).
-        addressed: who you judge they were talking to, from the words and who has been talking with whom
-        (unclear when you can't tell). meaning: what it meant, in a few words, about this conversation only.
-        their_words: their exact words, when it rests on something they said (no numbers or codes).
-        changed: only the parts of how you stand with them that this changed, each on its own evidence:
-        familiarity (how well you know each other), warmth (how you feel towards them), initiative (whether you'd
-        reach out to them yourself: only when they showed they'd welcome it, or not; a friendly hello, a thank-you
-        or a warm reply isn't that), your note. A request for space is note_request_for_space, not a change of
-        warmth.
-        also_for: other conversations their own words explicitly say it applies to, by name.
-        """
-        if why := await elsewhere(notification):
-            return why
-        fields = changed.model_dump(exclude_none=True) if changed else {}
-        return await asyncio.to_thread(
-            phone_relationships.note_exchange, user_id, notification, about=about, addressed=addressed,
-            meaning=meaning, their_words=their_words, changed=fields,
-            also_for=also_for or [])
 
     @tool
     async def note_request_for_space(notification: str, about: list[str], their_words: str,
@@ -643,4 +607,4 @@ def build_exchange_tools(user_id: uuid.UUID, conversation: str | None = None) ->
         return await asyncio.to_thread(phone_relationships.note_request_for_space, user_id, notification,
                                        about=about, their_words=their_words, everywhere=everywhere, topic=topic)
 
-    return [read_phone_conversation, note_exchange, note_request_for_space]
+    return [read_phone_conversation, note_request_for_space]

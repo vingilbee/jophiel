@@ -211,6 +211,10 @@ Look for what this stretch teaches about using the tools here:
   what the pictures and screens show (cause and effect you can see across them, a count that changed, a message
   the place gave), never what you'd expect from knowing the game or app. Describe things by how they look in the
   pictures (colour, shape, where they sit) as well as their name if the screen gives one.
+- A number, counter or label whose meaning the pictures and screens don't show (no caption naming it, no change you
+  saw follow from something you did): note only what you saw, where and when ("a 10/10 counter appeared beside the
+  field after the harvest"), and say its meaning isn't clear yet. Never give it a meaning, and never build advice on
+  one; a later stretch that shows what it counts can say so.
 - One stretch shows what happened once. A new note about how the place behaves (no tool) is kept as to_try whatever
   status you give it ("seems to"; what would show it again); it becomes known when a later stretch agrees and you
   rewrite it as known. A stretch that contradicts a note of yours says so: rewrite or remove it.
