@@ -64,7 +64,7 @@ def build_link_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = None,
                 raise PeopleError("the user's word counts only from their own message to you in the app")
             first, second = one(db, a), one(db, b)
             row, made = people.link(db, user_id, first.id, second.id, basis=basis, reason=why,
-                                    message_id=message_id if basis == "owner" else None,
+                                    message_id=message_id,
                                     phone_conversation_id=phone_scope, owner_side=phone_scope is None)
             if not made:
                 return f"Already one person: {first.text()} and {second.text()}."

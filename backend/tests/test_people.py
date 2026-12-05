@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -22,7 +22,7 @@ from app.db.models import (
 )
 from app.services import conversation_review, memory_entities, people, phone_people, phone_review
 from app.services.people import PeopleError
-from tests.db_support import database  # noqa: F401
+from tests.db_support import database, db_env  # noqa: F401
 
 NOW = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
 
@@ -462,3 +462,141 @@ def test_migration_on_real_shaped_data() -> None:
         with admin.connect() as connection:
             connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
         admin.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# Review of PR #71
+# --------------------------------------------------------------------------- #
+
+
+def _app_message(db, user: User, role: str = "user", content: str = "Rina is my sister Nora, she got a new phone"):
+    from app.db.models import ChatMessage, Conversation
+
+    conv = db.scalar(select(Conversation).where(Conversation.user_id == user.id))
+    if conv is None:
+        conv = Conversation(user_id=user.id)
+        db.add(conv)
+        db.flush()
+    message = ChatMessage(conversation_id=conv.id, role=role, content=content)
+    db.add(message)
+    db.flush()
+    return message
+
+
+def test_a_link_made_in_the_app_never_reaches_a_phone_prompt(database) -> None:
+    """P1: the phone wake's prompt shows only links made in that conversation, never an app-side label or reason."""
+    from app.services import phone_relationships
+
+    with database() as db:
+        user = _user(db)
+        rina = _phone(db, user, "Rina", conversation="chat-1")
+        nora = MemoryEntity(user_id=user.id, kind="person", name="Nora", relation="sister")
+        db.add(nora)
+        db.flush()
+        said = _app_message(db, user)
+        people.link(db, user.id, rina.entity_id, nora.id, basis="owner", reason="the user says it's their sister's "
+                    "new phone after the divorce", message_id=said.id)
+        room = db.scalar(select(PhoneConversation).where(PhoneConversation.conversation_id == "chat-1"))
+        prompt = "\n".join(phone_relationships.relationship_lines(db, user.id, rina.id, room.id))
+        assert "Nora" not in prompt and "sister" not in prompt and "divorce" not in prompt
+        assert "Linked by you" not in prompt
+        # One she made on that conversation's own wake is shown there.
+        people.link(db, user.id, rina.entity_id, user.id, basis="claimed", reason="says this is the user's number",
+                    phone_conversation_id="chat-1")
+        prompt = "\n".join(phone_relationships.relationship_lines(db, user.id, rina.id, room.id))
+        assert "Linked by you" in prompt and "the user" in prompt and "Nora" not in prompt
+
+
+def test_the_app_reviewer_never_rewrites_a_linked_phone_note(db_env) -> None:
+    """P2: linked notes are read; only the reviewing side's own are changed, so an undo gives them back as they
+    were."""
+    from app.ai import conversation_review as C
+    from app.db.models import ChatMessage, Conversation
+    from app.services import conversation_review as service
+
+    with db_env.db() as db:
+        user = _user(db)
+        rina = _phone(db, user, "Rina", conversation="chat-1")
+        phone_note = PracticeNote(user_id=user.id, surface="phone_person", place=str(rina.id), kind="person",
+                                  text="Rina is training for a marathon")
+        db.add(phone_note)
+        conv = Conversation(user_id=user.id)
+        db.add(conv)
+        db.flush()
+        for role, content in (("user", "my knee is wrecked from all the running"), ("assistant", "Oh no, how bad?")):
+            db.add(ChatMessage(conversation_id=conv.id, role=role, content=content))
+            db.flush()
+        link, _ = people.link(db, user.id, user.id, rina.entity_id, basis="seen", reason="the user's second phone")
+        db.commit()
+        user_id, note_id, link_id = user.id, phone_note.id, link.id
+
+    seen = {}
+
+    def judge(text):
+        seen["text"] = text
+        return C.Review(summary="a hurt knee", changes=[
+            C.NoteChange(action="rewrite", note=str(note_id), kind="person", text="Their knee is wrecked.",
+                         evidence="m1"),
+            C.NoteChange(action="create", kind="person", text="They run a lot.", evidence="m1")])
+
+    def policy(notes):
+        return C.Verdicts(verdicts=[C.Verdict(id=n["id"], keep=True, why="ok") for n in notes])
+
+    assert service.run_once(now=datetime.now(timezone.utc) + timedelta(hours=1), judge=judge, policy=policy)
+    assert "Rina is training for a marathon" in seen["text"]  # read
+    with db_env.db() as db:
+        assert db.get(PracticeNote, note_id).text == "Rina is training for a marathon"  # never rewritten
+        created = db.scalar(select(PracticeNote).where(PracticeNote.text == "They run a lot."))
+        assert created.person_id == user_id
+        people.undo_link(db, user_id, link_id, reason="")
+        db.commit()
+        lines = phone_review.note_lines(db, user_id, rina.id)
+        assert len(lines) == 1 and "Rina is training for a marathon" in lines[0]
+
+
+def test_the_same_link_made_at_once_twice_gives_both_the_one_link(database, monkeypatch) -> None:
+    """P2: two requests for the same link at the same moment: the loser gets the winner's row, not an error."""
+    with database() as db:
+        user = _user(db)
+        a, b = _phone(db, user, "Rina"), _phone(db, user, "R.")
+        db.commit()
+        user_id, ea, eb = user.id, a.entity_id, b.entity_id
+
+    real = people.linked
+
+    def racing(db, uid, entity_id, **kw):
+        monkeypatch.setattr(people, "linked", real)
+        with database() as other:  # the other request commits first, after this one looked
+            people.link(other, uid, ea, eb, basis="seen", reason="first")
+            other.commit()
+        return {entity_id}
+
+    monkeypatch.setattr(people, "linked", racing)
+    with database() as db:
+        row, made = people.link(db, user_id, ea, eb, basis="seen", reason="second")
+        db.commit()
+        assert not made and row.reason == "first"
+        assert db.scalar(select(func.count()).select_from(PersonLink)) == 1
+
+
+def test_an_app_link_keeps_the_message_it_came_from(database, monkeypatch) -> None:
+    """P2: a seen or claimed link made in the app keeps its message; ``owner`` needs a message of the owner's."""
+    from app.ai.tools.memory import people as tools
+    from app.services import system_signals
+
+    monkeypatch.setattr(system_signals, "emit", lambda *a, **k: None)
+    with database() as db:
+        user = _user(db)
+        _phone(db, user, "Rina")
+        nora = MemoryEntity(user_id=user.id, kind="person", name="Nora", relation="sister")
+        db.add(nora)
+        theirs = _app_message(db, user)
+        hers = _app_message(db, user, role="assistant", content="Oh, that's Nora?")
+        db.commit()
+    same, _ = tools.build_link_tools(user.id, message_id=theirs.id)
+    assert asyncio.run(same.ainvoke({"a": "Rina", "b": "Nora", "why": "same photo", "basis": "seen"})).startswith(
+        "Linked:")
+    with database() as db:
+        assert db.scalar(select(PersonLink)).message_id == theirs.id
+        with pytest.raises(PeopleError, match="their own message"):
+            people.link(db, user.id, nora.id, user.id, basis="owner", reason="x", message_id=hers.id)

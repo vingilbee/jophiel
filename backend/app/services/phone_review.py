@@ -283,6 +283,13 @@ def review(user_id: uuid.UUID, conversation_id: str, entries: list[dict], *, jud
         return {**trace, "outcome": "nothing"}  # only the user and her: nobody to learn about here
     result = judge(C.render_stretch(stretch))
     kept, dropped = C.check(result, stretch)
+    from app.services import people
+    with SessionLocal() as db:
+        own = set(db.scalars(select(PhonePerson.entity_id).where(
+            PhonePerson.user_id == user_id, PhonePerson.id.in_([uuid.UUID(p) for p in stretch.people.values()]))))
+        kept, linked = people.own_changes(kept, {str(r.id): r for r in _note_rows(
+            db, user_id, list(stretch.people.values()))}, own)
+    dropped += linked
     kept, refused = service._passing(kept, policy)
     trace.update(outcome="reviewed", summary=result.summary, dropped=dropped + refused)
     if not apply:

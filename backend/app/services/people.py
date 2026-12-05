@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy import delete, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -217,6 +218,19 @@ def linked(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_side:
     return seen
 
 
+def _owners_message(db: Session, user_id: uuid.UUID, message_id: uuid.UUID | None) -> bool:
+    """The message is the owner's own, in a conversation of theirs in the app (what ``basis="owner"`` rests on)."""
+    from app.db.models import ChatMessage, Conversation
+
+    if message_id is None:
+        return False
+    message = db.get(ChatMessage, message_id)
+    if message is None or message.role != "user":
+        return False
+    conversation = db.get(Conversation, message.conversation_id)
+    return conversation is not None and conversation.user_id == user_id
+
+
 def _check_person(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> MemoryEntity:
     if is_owner(user_id, entity_id):
         return owner_entity(db, user_id)
@@ -240,7 +254,7 @@ def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: 
     reason = " ".join((reason or "").split())
     if not reason:
         raise PeopleError("say why they're one person")
-    if basis == "owner" and message_id is None:
+    if basis == "owner" and not _owners_message(db, user_id, message_id):
         raise PeopleError("the user's word counts only from their own message to you in the app")
     if a == b:
         raise PeopleError("that's the same record already")
@@ -256,8 +270,18 @@ def link(db: Session, user_id: uuid.UUID, a: uuid.UUID, b: uuid.UUID, *, basis: 
         return None, False
     row = PersonLink(user_id=user_id, entity_a=first, entity_b=second, basis=basis, reason=reason[:1000],
                      message_id=message_id, phone_conversation_id=phone_conversation_id)
-    db.add(row)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(row)
+            db.flush()
+    except IntegrityError:
+        # The same pair linked at the same moment elsewhere (uq_person_links_live): theirs stands.
+        existing = db.scalar(select(PersonLink).where(
+            PersonLink.user_id == user_id, PersonLink.entity_a == first, PersonLink.entity_b == second,
+            PersonLink.undone_at.is_(None)))
+        if existing is None:
+            raise
+        return existing, False
     return row, True
 
 
@@ -309,9 +333,16 @@ def links_of(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_sid
 BASIS_WORDS = {"owner": "the user said so", "seen": "you saw it yourself", "claimed": "only their own word"}
 
 
-def link_lines(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_side: bool = True) -> list[str]:
-    """Who else this person is, as she reads it: each link with whose word it rests on."""
-    rows = links_of(db, user_id, entity_id, owner_side=owner_side)
+def link_lines(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_side: bool = True,
+               conversation: str | None = None) -> list[str]:
+    """Who else this person is, as she reads it: each link with whose word it rests on. ``conversation`` (a phone
+    wake's prompt, the phone's opaque id): only this person's own links made in that conversation, since a link
+    made elsewhere (in the app chat) carries the owner's private labels and her reasons from there."""
+    if conversation is not None:
+        rows = [r for r in _live(db, user_id) if entity_id in (r.entity_a, r.entity_b)
+                and r.phone_conversation_id == conversation]
+    else:
+        rows = links_of(db, user_id, entity_id, owner_side=owner_side)
     if not rows:
         return []
     ids = {r.entity_a for r in rows} | {r.entity_b for r in rows}
@@ -344,6 +375,19 @@ def inspect(db: Session, user_id: uuid.UUID, *, include_undone: bool = True, lim
 # --------------------------------------------------------------------------- #
 # Notes by person
 # --------------------------------------------------------------------------- #
+
+
+def own_changes(kept: list, rows: dict, own: set[uuid.UUID]) -> tuple[list, list[str]]:
+    """A reviewer changes only its own side's notes: a linked person's are read, never rewritten or removed (they
+    were written under that side's policy, and an undo must give them back as they were). ``kept``: the checked
+    changes; ``rows``: note id -> row; ``own``: the people (entity ids) this review is about."""
+    out, dropped = [], []
+    for c in kept:
+        if c.action in ("rewrite", "remove") and (rows.get(c.note) is None or rows[c.note].person_id not in own):
+            dropped.append(f"{c.action} {c.note}: a linked person's note, read only here")
+        else:
+            out.append(c)
+    return out, dropped
 
 
 def note_rows(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID], kinds: tuple[str, ...]) -> list[PracticeNote]:

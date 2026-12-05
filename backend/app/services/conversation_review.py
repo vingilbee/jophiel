@@ -343,7 +343,10 @@ def review(db: Session, row: ConversationReview, *, judge=_judge, policy=_policy
     db.commit()  # nothing held while the model thinks (the claimed row is already committed)
     result = judge(C.render_stretch(stretch))
     kept, dropped = C.check(result, stretch)
+    from app.services import people
+    kept, linked = people.own_changes(kept, {str(r.id): r for r in _note_rows(db, row.user_id)}, {row.user_id})
     kept, refused = _passing(kept, policy)
+    dropped += linked
     watch = C.check_watch(result, stretch)
     questions, unasked = C.check_questions(result, stretch)
     trace.update(outcome="reviewed", summary=result.summary, reading=result.reading,
