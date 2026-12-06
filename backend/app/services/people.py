@@ -17,7 +17,12 @@ in that conversation. A link to the owner never makes anyone's words count as th
 only on the owner's own message: services/phone_authority.py).
 
 **Forgetting** (``forget``): one call takes a person: their row, their facts, notes and phone records, and their
-links (a person they were linked to stays).
+links (a person they were linked to stays). Since phase 2 (PLAN_PEOPLE_P2.md) it takes everything that came from
+them too: facts and episodes about them or told by them ("Dan quit", told by Theo, goes with Theo), their requests
+to let something go, and their lines in the memory writer's trace. The owner's privacy switch, never hers.
+
+**How she knows someone** (``known_how``): ``talked`` (the owner, someone on the phone) or ``heard`` (only talked
+about), read from what points at the row: no column of its own.
 """
 from __future__ import annotations
 
@@ -31,8 +36,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PhonePerson, PracticeNote, SemanticMemory,
-    ensure_owner_row,
+    EpisodicMemory, MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PhonePerson, PracticeNote,
+    SemanticMemory, ensure_owner_row,
 )
 
 BASES = ("owner", "seen", "claimed")
@@ -70,6 +75,17 @@ def subject(fact: SemanticMemory) -> uuid.UUID | None:
     """Who a fact is about besides the owner: None for the owner's own (or a fact from before the owner had a row),
     as every reader took a fact with no entity before phase 1."""
     return None if fact.entity_id is None or fact.entity_id == fact.user_id else fact.entity_id
+
+
+def known_how(db: Session, user_id: uuid.UUID, entity_ids) -> dict[uuid.UUID, str]:
+    """How she knows each of these people (PLAN_PEOPLE_P2.md): ``talked`` (the owner, or someone she sees writing on
+    the phone) or ``heard`` (someone only talked about). Derived from what points at the row."""
+    ids = {e for e in entity_ids if e is not None}
+    if not ids:
+        return {}
+    phone = set(db.scalars(select(PhonePerson.entity_id).where(PhonePerson.user_id == user_id,
+                                                               PhonePerson.entity_id.in_(ids))))
+    return {e: "talked" if is_owner(user_id, e) or e in phone else "heard" for e in ids}
 
 
 # --------------------------------------------------------------------------- #
@@ -436,10 +452,12 @@ def note_rows(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID], kinds
 
 
 def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
-    """Forget one person, in the caller's transaction: their facts, their notes, their phone records (keys,
-    memberships, requests for space, what the user authorized for them; her sent text stays without them), their
-    links and their row. Anyone they were linked to stays as they were. Never the owner."""
-    from app.services import phone_review
+    """Erase one person, in the caller's transaction: everything about them or that came from them (facts and
+    episodes about them or told by them, their requests to let something go, by cascade), their notes, their phone
+    records (keys, memberships, requests for space, what the user authorized for them; her sent text stays without
+    them), their links, their row, and their lines in the memory writer's trace. Anyone they were linked to stays as
+    they were. Works on someone only heard of as on a phone person. Never the owner."""
+    from app.services import memory_writer, phone_review
 
     if is_owner(user_id, entity_id):
         raise PeopleError("the user can't be forgotten as a person")
@@ -449,11 +467,14 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
     for phone in db.scalars(select(PhonePerson).where(PhonePerson.entity_id == entity_id)):
         phone_review.forget(db, user_id, phone.id)
         db.delete(phone)
-    db.execute(delete(SemanticMemory).where(SemanticMemory.user_id == user_id, SemanticMemory.entity_id == entity_id))
+    for model in (SemanticMemory, EpisodicMemory):
+        db.execute(delete(model).where(model.user_id == user_id, or_(model.entity_id == entity_id,
+                                                                     model.told_by_entity_id == entity_id)))
     db.execute(delete(PracticeNote).where(PracticeNote.user_id == user_id, PracticeNote.person_id == entity_id))
     db.execute(delete(PersonLink).where(PersonLink.user_id == user_id,
                                         or_(PersonLink.entity_a == entity_id, PersonLink.entity_b == entity_id)))
     db.flush()
     db.delete(entity)
     db.flush()
+    memory_writer.erase_trace(user_id, entity_id)
     return True

@@ -276,7 +276,7 @@ def test_two_people_of_one_name_stay_two_and_recall_says_so(db, alice, monkeypat
         importance=0.5, confidence=1.0,
         entity=EntityMention(ref=sister_ref, kind="person", relation="coworker", name="Ines"),
         attribute="diet", value="vegan")]))
-    rows = list(db.scalars(select(MemoryEntity).where(MemoryEntity.user_id == alice.id)))
+    rows = list(db.scalars(select(MemoryEntity).where(MemoryEntity.user_id == alice.id, ~MemoryEntity.is_owner)))
     assert sorted(e.relation for e in rows) == ["coworker", "sister"]
     result, text = _search(db, alice, "what should I cook when Ines visits?")
     assert result.coverage.get("references_ambiguous") and result.coverage["ambiguous_about"] == ["ine"]
@@ -382,7 +382,8 @@ def test_forgetting_a_plan_takes_the_people_only_it_was_about(db, alice, monkeyp
     db.add(forget)
     db.commit()
     assert memory_forget._apply(db, forget.id, 0, [{"kind": "item", "id": str(plan.id)}]) == "done"
-    assert db.scalars(select(MemoryEntity).where(MemoryEntity.user_id == alice.id)).all() == []
+    # The owner's own row stays (PLAN_PEOPLE_P1.md); everyone the plan was about goes.
+    assert db.scalars(select(MemoryEntity).where(MemoryEntity.user_id == alice.id, ~MemoryEntity.is_owner)).all() == []
 
 
 def plan_source(db, plan) -> uuid.UUID:

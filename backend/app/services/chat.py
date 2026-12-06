@@ -127,6 +127,8 @@ def add_message(
         asset_ids=list(asset_ids) if asset_ids else None,
         source_channel=source_channel,
         external_message_id=external_message_id,
+        # Who said it (PLAN_PEOPLE_P2.md): a user message in the app is the owner's; hers names no one.
+        speaker_entity_id=conversation.user_id if role == "user" else None,
     )
     db.add(message)
     from app.services import background_wake
