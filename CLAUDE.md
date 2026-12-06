@@ -191,6 +191,19 @@ backoff, then `failed` on the System page; every existing conversation marked `b
 read against `PHONE_POLICY` (fails closed); trail entries go only once the review and the writer are both done
 (`phone_review.prune`, tombstones). `people.forget` also takes what that person told her (facts, episodes), their
 let-go requests and their trace lines. The switch (2c) waits on the owner's decision after the dry1 / dry2 test.
+The switch, 2c (2026-12-05, the owner's decision after the dry1 / dry2 test): no migration. The stretch writer keeps her
+memories (`memory_writer.save`, in the transaction that marks its stretch written, under the memory lock, corrections
+read once more) through the one save path (`long_term_memory.keep_fact` / `keep_episode` / `keep_plan`): a plan said
+again revises the one it `updates` (never a second copy); a phone stretch's plan is a dated fact told by them; a
+disagreement leaves its fact as it was, kept unresolved (app only); its links stay trace-only suggestions. The per-turn
+pass (`long_term_memory._extract`, `TurnCheck`) keeps only the owner's corrections and disagreements, at once.
+"Forget that" is letting go (`services/memory_let_go.py`, her `let_go` tool on reply turns and on phone-scoped wakes,
+their words checked against their own message): kept, out of per-turn recall unless their words bring it up (then
+marked), out of working memory, follow-ups, KNOWN and `what_i_know`; the owner's request covers anything, someone
+else's only what they told her (links on `owner` / `seen` only), plans only the owner's. A phone audience hears back
+only what it has seen (`phone_reply_check.remembered`: this conversation's, and in a direct chat what the recipient told
+her; read by the outgoing check and her phone moment). System page Learning part: people she knows, erase one
+(`GET /api/memory/everyone`, `DELETE /api/memory/people/{id}` takes someone only heard of too, never the owner).
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

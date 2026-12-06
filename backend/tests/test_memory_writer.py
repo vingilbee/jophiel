@@ -1,5 +1,5 @@
 """Memory per person, phase 2 (PLAN_PEOPLE_P2.md): a speaker on every message, memories keyed by person with who told
-her, the stretch writer in shadow (app/ai/memory_writer.py, services/memory_writer.py), the phone trail waiting for
+her, the stretch writer keeping her memories since the switch (app/ai/memory_writer.py, services/memory_writer.py), the phone trail waiting for
 it, erasing a person, and the migration. Real PostgreSQL and Redis (``TEST_DATABASE_URL``, ``TEST_REDIS_URL``);
 scripted models."""
 from __future__ import annotations
@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from app.ai import memory_writer as W
 from app.db.models import (
     ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryCorrection, MemoryEntity, MemoryLetGoRequest,
-    MemoryWrite, SemanticMemory, User,
+    MemoryWrite, SemanticMemory, User, WorkingItem,
 )
 from app.schemas.long_term_memory import TimeReading
 from app.services import memory_writer, people, phone_review
@@ -264,7 +264,7 @@ def test_how_she_knows_someone_is_read_from_what_points_at_them(database) -> Non
 
 
 # --------------------------------------------------------------------------- #
-# 2b: the writer, in shadow
+# 2b / 2c: the writer, saving
 # --------------------------------------------------------------------------- #
 
 
@@ -299,7 +299,7 @@ def _due_all(db, now):
     return memory_writer.due_app(db, now)
 
 
-def test_the_writer_writes_a_quiet_stretch_to_its_trace_only(database, _trace) -> None:
+def test_the_writer_keeps_a_quiet_stretch_about_its_people(database, _trace) -> None:
     with database() as db:
         user, conversation, maya, theo = _theo_and_maya(db)
         facts_before = db.scalar(select(text("count(*)")).select_from(SemanticMemory))
@@ -320,7 +320,7 @@ def test_the_writer_writes_a_quiet_stretch_to_its_trace_only(database, _trace) -
     assert "m1 [Sat 05 Dec 2026, 19:00] Vincent (user):" in text_  # their clock (Europe/Paris)
     assert "- user = Vincent (the user) (you talk with them, wrote here)" in text_
     [record] = _records(_trace)
-    assert record["outcome"] == "written" and record["shadow"] is True
+    assert record["outcome"] == "written" and record["shadow"] is False
     assert str(maya.id) in record["entities"] and str(theo.id) not in record["entities"]
     first, plan = record["memories"]
     assert (first["about_entity"], first["told_by_entity"], first["basis"]) == (str(maya.id), str(user.id), "told")
@@ -330,8 +330,16 @@ def test_the_writer_writes_a_quiet_stretch_to_its_trace_only(database, _trace) -
     with database() as db:
         row = db.scalar(select(MemoryWrite).where(MemoryWrite.conversation_id == conversation.id))
         assert (row.status, row.from_sequence, row.through_sequence, row.result["memories"]) == ("written", 1, 3, 2)
-        # Shadow: nothing written to her memory.
-        assert db.scalar(select(text("count(*)")).select_from(SemanticMemory)) == facts_before
+        assert row.result["kept"]["facts"] == 1 and row.result["kept"]["plans"] == 1
+        # Kept: about Maya, told by the user, citing both messages; the plan as a working item with her in it.
+        assert db.scalar(select(text("count(*)")).select_from(SemanticMemory)) == facts_before + 1
+        fact = db.scalar(select(SemanticMemory).where(SemanticMemory.content == "Maya's mom lives in Toronto."))
+        assert (fact.entity_id, fact.told_by_entity_id, fact.basis) == (maya.id, user.id, "told")
+        assert len(fact.sources) == 2 and all("app" in s_ for s_ in fact.sources)
+        theirs = db.scalar(select(SemanticMemory).where(SemanticMemory.entity_id == theo.id))
+        assert theirs.content == "Theo's mom lives in Lyon."  # the same key, another person: untouched
+        [plan] = db.scalars(select(WorkingItem).where(WorkingItem.kind == "plan")).all()
+        assert plan.user_words == "pottery class thursdays at 7pm"
     assert memory_writer.run_once(now=later, model=_scripted(writing)) is False  # nothing new
 
 

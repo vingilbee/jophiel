@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.db.models import ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryJob, SemanticMemory
 from app.db.session import SessionLocal
-from app.schemas.long_term_memory import MemoryCandidate, MemoryExtraction
+from app.schemas.long_term_memory import MemoryCandidate, MemoryExtraction, TurnCheck
 from app.services import memory_time
 from app.services.heard import heard_text
 
@@ -209,7 +209,9 @@ def _known_facts(db: Session, user_id: uuid.UUID, text: str = "",
 
     rows = list(db.scalars(
         select(SemanticMemory)
-        .where(SemanticMemory.user_id == user_id, SemanticMemory.status == "active")
+        # Let go (services/memory_let_go.py): never checked against, so it never wakes her to ask about it.
+        .where(SemanticMemory.user_id == user_id, SemanticMemory.status == "active",
+               SemanticMemory.let_go_at.is_(None))
         .order_by(SemanticMemory.last_confirmed_at.desc())
         .limit(2000)
     ).all())
@@ -381,8 +383,29 @@ none); leave it empty when it relies on none."""
 
 
 def _prompt() -> str:
-    return (_EXTRACTION_PROMPT + _CLAIMS_PROMPT + _TIME_PROMPT + _PLANS_PROMPT + _CORRECTIONS_PROMPT
-            + _CONFLICTS_PROMPT + _FORGET_PROMPT)
+    """The per-turn pass (PLAN_PEOPLE_P2.md 2c): corrections and disagreements only. What to remember is the memory
+    writer's (services/memory_writer.py), per stretch; "forget that" is her let_go (services/memory_let_go.py)."""
+    corrections = _CORRECTIONS_PROMPT.replace(_CORRECTION_ALSO_STORED, "").replace(
+        "Corrections: also list in `corrections`", "Corrections: list in `corrections`")
+    return _TURN_PROMPT + corrections + _turn_conflicts()
+
+
+_TURN_PROMPT = """You read the latest USER message to their companion against what the companion already knows: \
+KNOWN memories, the latest exchange, and EARLIER messages as context. You store nothing: what to remember is decided \
+later, from the whole conversation. You find only what must take effect at once: corrections and disagreements. \
+When there are none, return empty lists."""
+_CORRECTION_ALSO_STORED = """ Store the corrected fact in `memories` as usual too,
+reusing the KNOWN key for the same thing."""
+
+
+def _turn_conflicts() -> str:
+    """The disagreements part, without what it said about storing memories (nothing is stored here) or settling
+    (the memory writer settles them, from the whole stretch)."""
+    text_ = _CONFLICTS_PROMPT
+    cut = text_.index("A KNOWN line can end with [unresolved: ...]")
+    text_ = text_[:cut].rstrip() + "\n"
+    return text_.replace(" Then leave that memory out of `memories` (never reword it) and out of `corrections`.",
+                         " Then leave it out of `corrections`.")
 
 
 def _extract(user_text: str, assistant_text: str, earlier: list[str] = (), known: list[str] = (), *,
@@ -401,14 +424,16 @@ def _extract(user_text: str, assistant_text: str, earlier: list[str] = (), known
                 "content": f"{context}USER:\n{user_text}\n\nASSISTANT:\n{assistant_text}",
             },
         ],
-        text_format=MemoryExtraction,
+        text_format=TurnCheck,
     )
     parsed = response.output_parsed
     if response.status != "completed" or parsed is None:
         # The existing job retry/failure path records this, without logging private
         # response content. A valid parsed empty extraction still succeeds.
         raise ValueError("Memory extraction did not return a completed structured result")
-    return parsed
+    # Corrections and disagreements only (PLAN_PEOPLE_P2.md 2c): memories, settling and forgetting are no longer
+    # this pass's, whatever it answered.
+    return MemoryExtraction(corrections=list(parsed.corrections), conflicts=list(parsed.conflicts))
 
 
 def _said_after(db: Session, first: uuid.UUID, second: uuid.UUID) -> bool:

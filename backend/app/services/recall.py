@@ -296,6 +296,10 @@ def search(db: Session, req: RecallRequest) -> RecallResult:
         return RecallResult.failed("search_failed", req.kinds)
 
     ranked = _rank(req, s, candidates, named, anchors, direct, strict)
+    if req.purpose != "explicit_search":
+        # Let go (services/memory_let_go.py): never put in front of her on its own; only when the words she's
+        # answering bring it up themselves (named or matched word for word), and then marked.
+        ranked = [c for c in ranked if c.record.let_go is None or {"lexical", "reference"} & set(c.record.matched)]
     chosen, more = _choose(req, s, ranked, direct)
     if req.purpose != "explicit_search":
         _count_access(db, chosen)
@@ -748,6 +752,44 @@ def _about(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
     return out
 
 
+def _told(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
+    """Who told her each fact or episode, when it wasn't the user (PLAN_PEOPLE_P2.md), and whether it was let go and
+    at whose asking (services/memory_let_go.py), in words."""
+    ids = {kind: [uuid.UUID(r.ref.id) for r in records if r.ref.kind == kind] for kind in ("fact", "episode", "item")}
+    if not records or not any(ids.values()):
+        return records
+    from app.db.models import MemoryEntity
+    from app.services import memory_entities
+
+    rows: dict[uuid.UUID, tuple] = {}
+    for model, kind in ((SemanticMemory, "fact"), (EpisodicMemory, "episode")):
+        if ids[kind]:
+            rows.update({r.id: (r.user_id, r.told_by_entity_id, r.basis, r.let_go_by) for r in db.scalars(
+                select(model).where(model.id.in_(ids[kind])))})
+    if ids["item"]:
+        rows.update({r.id: (r.user_id, None, None, r.let_go_by) for r in db.scalars(
+            select(WorkingItem).where(WorkingItem.id.in_(ids["item"]), WorkingItem.let_go_at.is_not(None)))})
+    people = {p for _u, told, _b, let in rows.values() for p in (told, let) if p is not None}
+    names = {e.id: e for e in db.scalars(select(MemoryEntity).where(MemoryEntity.id.in_(people)))} if people else {}
+
+    def said(user_id: uuid.UUID, who: uuid.UUID | None) -> str | None:
+        if who is None or who == user_id:
+            return None if who is None else "the user"
+        entity = names.get(who)
+        return memory_entities.label(entity) if entity is not None else "someone"
+
+    out = []
+    for record in records:
+        row = rows.get(uuid.UUID(record.ref.id)) if record.ref.kind in ids else None
+        if row is not None:
+            user_id, told, basis, let = row
+            teller = said(user_id, told)
+            record = replace(record, told_by=None if teller == "the user" else teller, basis=basis,
+                             let_go=said(user_id, let) if let is not None else None)
+        out.append(record)
+    return out
+
+
 def _owners(db: Session, ids: dict[str, list[uuid.UUID]]) -> set[uuid.UUID]:
     owners: set[uuid.UUID] = set()
     for kind, model in (("fact", SemanticMemory), ("item", WorkingItem), ("episode", EpisodicMemory)):
@@ -762,7 +804,7 @@ def annotate(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
     revised it is history, no longer what the item says (docs/COLUMBINA_MEMORY_CORRECTIONS.md); an item a
     correction revised says so; a fact a message disagreed with says it's unresolved. Never applied twice: it
     reads only what's stored."""
-    records = _held(db, _about(db, _unresolved(db, records)))
+    records = _told(db, _held(db, _about(db, _unresolved(db, records))))
     wording = [int(r.ref.id) for r in records if r.ref.kind == "event" and r.subkind in _ITEM_WORDING]
     items = {uuid.UUID(r.ref.id) for r in records if r.ref.kind == "item"}
     about = dict(db.execute(select(MemoryEvent.id, MemoryEvent.item_id).where(
@@ -1091,6 +1133,9 @@ def _record_line(record: MemoryRecord, now: datetime, zone: ZoneInfo) -> str:
         parts.append("its source is no longer available")
     if record.read_from:
         parts.append("learned while you read " + "; ".join(record.read_from))
+    if record.let_go:
+        parts.append(f"let go: {record.let_go} asked you to let this go: don't bring it up or pass it on (you still "
+                     "know it if they bring it up)")
     why = f"\n  Why you thought so: {record.reason}" if record.reason else ""
     words = f'\n  Their words: "{record.user_words}"' if record.user_words else ""
     return f"{head} · " + " · ".join(parts) + f"\n  {record.content}{words}{why}"
@@ -1198,6 +1243,10 @@ def render_legacy(result: RecallResult) -> str | None:
             from app.services import memory_time
 
             lines[-1] += f" (when: {memory_time.describe(record.time, datetime.now(timezone.utc))})"
+        if record.told_by:
+            lines[-1] += f" ({'you were there, with' if record.basis == 'saw' else 'told by'} {record.told_by})"
+        if record.let_go:
+            lines[-1] += f" (let go: {record.let_go} asked you to; don't bring it up or pass it on)"
     return "\n".join(lines) or None
 
 

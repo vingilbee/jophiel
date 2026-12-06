@@ -226,11 +226,14 @@ def _live(db: Session, user_id: uuid.UUID, conversation: str | None = None) -> l
 
 
 def linked(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_side: bool = True,
-           conversation: str | None = None) -> set[uuid.UUID]:
+           conversation: str | None = None, bases: tuple[str, ...] | None = None) -> set[uuid.UUID]:
     """Everyone this person is (themselves included), by live links followed transitively. ``owner_side=False``
-    (a phone-scoped read): never the owner's row, nor anyone reached only through it."""
+    (a phone-scoped read): never the owner's row, nor anyone reached only through it. ``bases``: only links resting
+    on these (a let-go request reaches an old number only through ``owner`` / ``seen``, never ``claimed``)."""
     edges: dict[uuid.UUID, set[uuid.UUID]] = {}
     for row in _live(db, user_id, conversation):
+        if bases is not None and row.basis not in bases:
+            continue
         edges.setdefault(row.entity_a, set()).add(row.entity_b)
         edges.setdefault(row.entity_b, set()).add(row.entity_a)
     seen = {entity_id}
@@ -396,6 +399,25 @@ def link_lines(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_s
     by_id = {w.id: w for w in _who(db, list(db.scalars(select(MemoryEntity).where(MemoryEntity.id.in_(ids)))))}
     return [f"{by_id[r.entity_a].text()} is {by_id[r.entity_b].text()} ({BASIS_WORDS[r.basis]}: {r.reason})"
             for r in rows]
+
+
+def everyone(db: Session, user_id: uuid.UUID, *, limit: int = 500) -> list[dict]:
+    """Everyone she knows besides the owner, newest first, in words, with how she knows them and how much she keeps
+    about them or from them: the System page, where the owner can erase one (``forget``)."""
+    rows = [e for e in _people(db, user_id) if not e.is_owner][:limit]
+    if not rows:
+        return []
+    ids = [e.id for e in rows]
+    how = known_how(db, user_id, ids)
+    counts: dict[uuid.UUID, int] = {i: 0 for i in ids}
+    for model in (SemanticMemory, EpisodicMemory):
+        for about, told in db.execute(select(model.entity_id, model.told_by_entity_id).where(
+                model.user_id == user_id, model.status == "active",
+                or_(model.entity_id.in_(ids), model.told_by_entity_id.in_(ids)))):
+            for who_ in {about, told} & set(ids):
+                counts[who_] += 1
+    return [{"id": w.id, "text": w.text(), "how": how.get(w.id, "heard"), "phone": w.phone is not None,
+             "memories": counts[w.id]} for w in _who(db, rows)]
 
 
 def inspect(db: Session, user_id: uuid.UUID, *, include_undone: bool = True, limit: int = 200) -> list[dict]:

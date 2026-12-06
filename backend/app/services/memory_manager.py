@@ -1266,7 +1266,7 @@ def view(db: Session, user_id: uuid.UUID, *, user_name: str | None = None, now: 
     current = state(db, user_id)
     focus_ctx = db.get(MemoryContext, current.focus_context_id)
     open_items = list(db.scalars(select(WorkingItem).where(
-        WorkingItem.user_id == user_id,
+        WorkingItem.user_id == user_id, WorkingItem.let_go_at.is_(None),  # let go: not in front of her
         (WorkingItem.closed_at.is_(None))).order_by(WorkingItem.created_at)))
     held = _held(db, user_id)
     if autonomous:
@@ -1366,7 +1366,7 @@ def pending(db: Session, user_id: uuid.UUID, now: datetime | None = None) -> lis
     """What needs a look: overdue or flagged items. A query, never stored (spec 4.4)."""
     now = now or _now()
     return list(db.scalars(select(WorkingItem).where(
-        WorkingItem.user_id == user_id, WorkingItem.closed_at.is_(None),
+        WorkingItem.user_id == user_id, WorkingItem.closed_at.is_(None), WorkingItem.let_go_at.is_(None),
         (WorkingItem.status == "needs_review") | (WorkingItem.due_at <= now)).order_by(WorkingItem.due_at)))
 
 
@@ -1413,6 +1413,7 @@ def _tick_user(db: Session, user_id: uuid.UUID, now: datetime) -> bool:
 
     for entry in db.scalars(select(WorkingItem).where(
             WorkingItem.user_id == user_id, WorkingItem.closed_at.is_(None), WorkingItem.due_at <= now,
+            WorkingItem.let_go_at.is_(None),  # a plan let go is never followed up
             WorkingItem.kind.in_(("intention", "commitment", "hypothesis", "plan")),
             WorkingItem.status != "needs_review").with_for_update()):
         if entry.kind == "commitment" and db.scalar(select(CoordinatorWork.id).where(

@@ -9,9 +9,11 @@
     GET /api/memory/people        people she can tell apart on the phone, a page at a time (limit, offset, q =
                                   a name): her notes on them, shared conversations, what she sent them
                                   (services/phone_people.py)
-    DELETE /api/memory/people/{id}  forget one: keys, memberships, her notes on them, requests for space,
-                                  authorizations; her sent text stays
+    DELETE /api/memory/people/{id}  erase one (a phone person's id, or a people-table id for someone only heard
+                                  of): what they told her and what's about them, keys, memberships, her notes on
+                                  them, requests for space, authorizations; her sent text stays; never the owner
     GET /api/memory/people/{id}/review  everything held about one person: her notes, requests for space, grants
+    GET /api/memory/everyone  everyone she knows besides the owner, with how and how much (erase one above)
     GET /api/memory/person-links  the people she found to be one person (services/people.py), newest first
     POST /api/memory/person-links/{id}/undo  undo one: each side keeps exactly what it had
 """
@@ -27,7 +29,7 @@ from app.db.models import User
 from app.db.session import get_db
 from app.schemas.memory import (
     ManagerStateOut, MemoryContextOut, MemoryCorrectionOut, MemoryEventOut, ObservationAdapterOut, ObservationOut, ObservationsOut,
-    ObservationSourceOut, PersonLinkOut, PersonLinkUndoIn, PhonePeopleOut, PhonePersonOut, PhonePersonReviewOut,
+    KnownPersonOut, ObservationSourceOut, PersonLinkOut, PersonLinkUndoIn, PhonePeopleOut, PhonePersonOut, PhonePersonReviewOut,
     RecallOut, RecallReceiptOut, WorkingItemOut, WorkingMemoryOut,
 )
 from app.services import (
@@ -99,7 +101,12 @@ def people(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
 @router.delete("/people/{person_id}", status_code=status.HTTP_204_NO_CONTENT)
 def forget_person(person_id: uuid.UUID, user: User = Depends(get_current_user),
                   db: Session = Depends(get_db)) -> Response:
-    if not phone_people.delete_person(db, user.id, person_id):
+    try:
+        # A phone person by their id, or anyone in the people table by theirs (someone only heard of too).
+        gone = phone_people.delete_person(db, user.id, person_id) or people_service.forget(db, user.id, person_id)
+    except people_service.PeopleError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from exc
+    if not gone:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -112,6 +119,11 @@ def review_person(person_id: uuid.UUID, user: User = Depends(get_current_user),
     if found is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     return PhonePersonReviewOut.model_validate(found)
+
+
+@router.get("/everyone", response_model=list[KnownPersonOut])
+def everyone(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[KnownPersonOut]:
+    return [KnownPersonOut.model_validate(row) for row in people_service.everyone(db, user.id)]
 
 
 @router.get("/person-links", response_model=list[PersonLinkOut])

@@ -90,6 +90,14 @@ class ForgetRequest(BaseModel):
     user_words: str = Field(min_length=3, max_length=500)  # the request, copied exactly from the USER message
 
 
+class TurnCheck(BaseModel):
+    """The per-turn pass since the memory writer keeps her memories (PLAN_PEOPLE_P2.md 2c): only what must take
+    effect at once, the owner's corrections and what disagrees with what she remembers."""
+
+    corrections: list[CorrectionCandidate] = Field(default_factory=list, max_length=4)
+    conflicts: list[ConflictCandidate] = Field(default_factory=list, max_length=4)
+
+
 class MemoryExtraction(BaseModel):
     memories: list[MemoryCandidate] = Field(default_factory=list, max_length=12)
     corrections: list[CorrectionCandidate] = Field(default_factory=list, max_length=4)

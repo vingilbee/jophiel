@@ -250,5 +250,16 @@ class PersonLinkOut(BaseModel):
     undone_reason: str | None = None
 
 
+class KnownPersonOut(BaseModel):
+    """Someone she knows (services/people.py ``everyone``): erasing them takes what's about them and what they told
+    her."""
+
+    id: uuid.UUID
+    text: str
+    how: str  # talked (writes on the phone) / heard (only talked about)
+    phone: bool
+    memories: int
+
+
 class PersonLinkUndoIn(BaseModel):
     reason: str | None = Field(None, max_length=500)
