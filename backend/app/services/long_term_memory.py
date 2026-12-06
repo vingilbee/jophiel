@@ -467,37 +467,50 @@ def _plan_words(candidate: MemoryCandidate, user_text: str) -> str:
 
 def _keep_plan(db: Session, job: MemoryJob, candidate: MemoryCandidate, key: str, entity, resolver, known_plans: list,
                user_text: str, message_id: uuid.UUID, said_at: datetime, zone: str | None) -> None:
-    """A plan is one working item (its canonical form): the same plan again (its key, or the same wording) is
-    revised, and a new one is added with its words, time and who it involves. Happened or off closes it."""
+    """The per-turn pass's plan (``keep_plan`` with the participants its resolver finds, resolved only once the plan
+    is kept, as before)."""
+    return keep_plan(db, job.user_id, candidate, key, entity, lambda: [resolver.resolve(m) for m in candidate.participants],
+                     known_plans, user_text, message_id, said_at, zone)
+
+
+def keep_plan(db: Session, user_id: uuid.UUID, candidate: MemoryCandidate, key: str, entity, participants: list,
+              known_plans: list, user_text: str, message_id: uuid.UUID | None, said_at: datetime, zone: str | None,
+              *, same=None, words: str | None = None):
+    """A plan is one working item (its canonical form), shared by both writers. The same plan again is revised, never
+    added twice: the one a writer says it updates (``same``), else one with its key or the same wording; a new one
+    is added with its words, time and who it involves. Happened or off closes it. ``words``: its own words, already
+    checked against the message (the stretch writer); else read from the candidate (``_plan_words``)."""
     from app.services import memory_entities, memory_manager
 
-    source = memory_manager.Source("message", message_id)
+    source = memory_manager.Source("message", message_id) if message_id is not None else None
     when = memory_time.ground(candidate.time, user_text=user_text, said_at=said_at, zone=zone, role="future")
     text_ = " ".join(candidate.content.split())
-    same = next((p for p in known_plans if plan_key(p) == key), None) or next(
-        (p for p in known_plans if " ".join(p.text.lower().split()) == text_.lower()), None)
+    if same is None or same.closed_at is not None:
+        same = next((p for p in known_plans if plan_key(p) == key), None) or next(
+            (p for p in known_plans if " ".join(p.text.lower().split()) == text_.lower()), None)
+    said_words = words or _plan_words(candidate, user_text)
     try:
         if same is not None:
             if candidate.plan_status in ("happened", "cancelled"):
-                memory_manager.resolve(db, job.user_id, same.id, status=candidate.plan_status,
+                memory_manager.resolve(db, user_id, same.id, status=candidate.plan_status,
                                        reason="the user said so", source=source)
                 return None
-            memory_manager.revise_plan(db, job.user_id, same, text_=text_, user_words=_plan_words(candidate, user_text),
+            memory_manager.revise_plan(db, user_id, same, text_=text_, user_words=said_words,
                                        time_values=when, source=source, role="restated")
             entry = same
         elif candidate.plan_status != "planned":
             return None  # about a plan never stored: nothing to close
         else:
-            entry = memory_manager.add_plan(db, job.user_id, text_, user_words=_plan_words(candidate, user_text),
+            entry = memory_manager.add_plan(db, user_id, text_, user_words=said_words,
                                             time_values=when, source=source)
             known_plans.append(entry)
     except memory_manager.MemoryError as exc:
-        logger.info("Memory job %s: plan %s not kept: %s", job.id, key, exc.message)
+        logger.info("Memory: plan %s not kept: %s", key, exc.message)
         return None
-    for mention, role in [(candidate.entity, "about"), *((m, "participant") for m in candidate.participants)]:
-        linked = entity if mention is candidate.entity else resolver.resolve(mention)
+    found = participants() if callable(participants) else participants
+    for linked, role in [(entity, "about"), *((p, "participant") for p in found)]:
         if linked is not None:
-            memory_entities.link(db, job.user_id, linked, item_id=entry.id,
+            memory_entities.link(db, user_id, linked, item_id=entry.id,
                                  role="place" if linked.kind == "place" else role)
     return entry
 
@@ -520,11 +533,135 @@ def by_key(db: Session, user_id: uuid.UUID, key: str, entity_id: uuid.UUID | Non
 def _told_by_owner(fact, user_id: uuid.UUID, message_id: uuid.UUID | None) -> None:
     """A memory the owner told her in the app (PLAN_PEOPLE_P2.md): ``said`` when it's about them, else ``told``, and
     the message it came from among its sources."""
-    fact.told_by_entity_id = user_id
-    fact.basis = "said" if (fact.entity_id or user_id) == user_id else "told"
-    if message_id is not None:
-        cited = [s for s in (fact.sources or []) if s != {"app": str(message_id)}]
-        fact.sources = [*cited, {"app": str(message_id)}][-SOURCES_KEPT:]
+    _cite(fact, user_id, told_by=user_id, basis=None, source={"app": str(message_id)} if message_id else None)
+
+
+def _cite(record, user_id: uuid.UUID, *, told_by: uuid.UUID | None, basis: str | None, source: dict | None) -> None:
+    """Who a memory came from (PLAN_PEOPLE_P2.md): ``told_by`` (None: she saw it herself), ``basis`` (None: ``said``
+    when it's about the one who told her, else ``told``), and the message or phone event among its sources."""
+    record.told_by_entity_id = told_by
+    record.basis = basis or ("said" if (record.entity_id or user_id) == told_by else "told")
+    if source:
+        cited = [s for s in (record.sources or []) if s != source]
+        record.sources = [*cited, source][-SOURCES_KEPT:]
+
+
+def keep_episode(db: Session, user_id: uuid.UUID, conversation_id: uuid.UUID | None, candidate: MemoryCandidate,
+                 key: str, entity, participants, user_text: str, said_at: datetime, zone: str | None,
+                 message_id: uuid.UUID | None, *, told_by: uuid.UUID | None, basis: str | None, source: dict | None,
+                 owner_entity) -> EpisodicMemory:
+    """An episode, shared by both writers: when it happened (from the words of the message it comes from), who it's
+    about (the owner's row when no one else) and who was in it, who told her."""
+    from app.services import memory_entities
+
+    when = memory_time.ground(candidate.time, user_text=user_text, said_at=said_at, zone=zone, role="past")
+    episode = EpisodicMemory(
+        id=uuid.uuid4(),
+        user_id=user_id,
+        conversation_id=conversation_id,
+        event_at=when.get("time_start") or said_at,
+        summary=candidate.content.strip(),
+        source_message_ids=[str(message_id)] if message_id else [],
+        embedding=_embedding(candidate.content),
+        importance=candidate.importance,
+        confidence=candidate.confidence,
+        context={"normalized_key": key},
+        entity_id=entity.id if entity is not None else owner_entity(),
+        **when,
+    )
+    _cite(episode, user_id, told_by=told_by, basis=basis, source=source)
+    db.add(episode)
+    db.flush()
+    found = participants() if callable(participants) else participants
+    for linked, role in [(entity, "about"), *((p, "participant") for p in found)]:
+        if linked is not None:
+            memory_entities.link(db, user_id, linked, episode_id=episode.id,
+                                 role="place" if linked.kind == "place" else role)
+    return episode
+
+
+def keep_fact(db: Session, user_id: uuid.UUID, conversation_id: uuid.UUID | None, candidate: MemoryCandidate, key: str,
+              entity, existing: SemanticMemory | None, user_text: str, said_at: datetime, zone: str | None,
+              message_id: uuid.UUID | None, *, told_by: uuid.UUID | None, basis: str | None,
+              source: dict | None = None, split: tuple[str, dict] | None = None,
+              corrects=lambda before, after: False) -> tuple[SemanticMemory, tuple | None]:
+    """A fact (or preference, goal, constraint), shared by both writers: ``existing`` (the same thing for the same
+    person) is revised with its old wording kept, or a new one added. Returns it and, when what it says changed,
+    ``(fact, old content, old revision)`` for the caller's settling and reconciling. ``split``: ``(note key, note)``
+    when it's a claim taken out of an older note, unchanged. ``source``: the message or phone event it's cited from
+    (default: ``message_id`` in the app)."""
+    from app.services import memory_entities, people
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    when = memory_time.ground(candidate.time, user_text=user_text, said_at=said_at, zone=zone, role="any")
+    claim = {"entity_id": entity.id if entity is not None else None,
+             "attribute": (candidate.attribute or "").strip().lower() or None,
+             "value": (candidate.value or "").strip() or None,
+             "qualifier": (candidate.qualifier or "").strip() or None,
+             # Only ever set by the model saying so: leaving it out never makes a past claim current.
+             "historical": True if candidate.historical else None}
+    change = None
+    if existing is None:
+        existing = SemanticMemory(id=uuid.uuid4(), user_id=user_id, normalized_key=key)
+        db.add(existing)
+        note = split[1] if split else None
+        if note is not None:
+            # Taken out of an older note, unchanged: it was said when the note was, and says so.
+            existing.created_at = note["created_at"]
+            existing.metadata_ = {"split_from": {"fact_id": str(note["id"]), "key": split[0],
+                                                 "content": note["content"], "revision": note["revision"],
+                                                 "by_message_id": str(message_id)}}
+        origin = note["source"] if note is not None else message_id
+        role = "origin"
+    else:
+        origin = message_id
+        # What it says changed: its wording, or a detail it already had (value, entity, time). Filling in
+        # what an older note didn't have (its entity, attribute, a time) says nothing new about it.
+        was = {"entity_id": people.subject(existing)}  # the owner's row is "no one named", as before
+        changed = (" ".join(existing.content.split()) != " ".join(candidate.content.split())
+                   or any(was.get(k, getattr(existing, k)) is not None
+                          and was.get(k, getattr(existing, k)) != v
+                          for k, v in claim.items() if v is not None and k != "historical")
+                   or (claim["historical"] and not existing.historical)
+                   or (when and existing.time_words is not None
+                       and any(getattr(existing, k) != v for k, v in when.items() if k != "time_said_at")))
+        if changed:
+            correction = corrects(existing.content, candidate.content)
+            _keep_history(existing, by_message_id=message_id, reason="correction" if correction else "restated")
+            change = (existing, existing.content, existing.revision)
+            # The content version moves only when what it says changes (a restatement is no new premise).
+            existing.revision += 1
+            role = "correction" if correction else "restated"
+        else:
+            role = "support"
+            # Said again: the topic came up, so a recheck of it that failed runs again.
+            from app.services import memory_reconcile
+
+            memory_reconcile.recheck(db, existing.id)
+        existing.evidence_count += 1
+    existing.kind = candidate.kind
+    existing.content = candidate.content.strip()
+    existing.embedding = _embedding(candidate.content)
+    existing.importance = candidate.importance
+    existing.confidence = candidate.confidence
+    existing.status = "active"
+    existing.source_conversation_id = conversation_id
+    existing.source_message_id = origin
+    existing.last_confirmed_at = now
+    for field_, value in claim.items():
+        # What this message doesn't say about it is kept, never cleared.
+        if value is not None:
+            setattr(existing, field_, value)
+    if existing.entity_id is None:
+        existing.entity_id = people.owner_entity(db, user_id).id  # no one named: the owner's
+    _cite(existing, user_id, told_by=told_by, basis=basis,
+          source=source if source is not None else ({"app": str(origin)} if origin is not None else None))
+    for field_, value in when.items():
+        setattr(existing, field_, value)
+    db.flush()
+    if origin is not None:
+        memory_entities.evidence(db, user_id, role=role, message_id=origin, fact_id=existing.id)
+    return existing, change
 
 
 def process_job(db: Session, job_id: uuid.UUID) -> bool:
@@ -654,32 +791,12 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                 if entry is not None and candidate.relies_on:
                     relies.append((entry, candidate.relies_on, entity.id if entity is not None else None))
                 continue
-            vector = _embedding(candidate.content)
             if candidate.kind == "episode":
-                when = memory_time.ground(candidate.time, user_text=turn[0], said_at=said_at, zone=zone, role="past")
-                episode = EpisodicMemory(
-                    id=uuid.uuid4(),
-                    user_id=job.user_id,
-                    conversation_id=job.conversation_id,
-                    event_at=when.get("time_start") or said_at,
-                    summary=candidate.content.strip(),
-                    source_message_ids=[str(source_message_id)] if source_message_id else [],
-                    embedding=vector,
-                    importance=candidate.importance,
-                    confidence=candidate.confidence,
-                    context={"normalized_key": key},
-                    # Who it's about (PLAN_PEOPLE_P2.md): the owner's row when it names no one else.
-                    entity_id=entity.id if entity is not None else people.owner_entity(db, job.user_id).id,
-                    **when,
-                )
-                _told_by_owner(episode, job.user_id, source_message_id)
-                db.add(episode)
-                db.flush()
-                for mention, role in [(candidate.entity, "about"), *((m, "participant") for m in candidate.participants)]:
-                    linked = entity if mention is candidate.entity else resolver.resolve(mention)
-                    if linked is not None:
-                        memory_entities.link(db, job.user_id, linked, episode_id=episode.id,
-                                             role="place" if linked.kind == "place" else role)
+                keep_episode(db, job.user_id, job.conversation_id, candidate, key, entity,
+                             lambda: [resolver.resolve(m) for m in candidate.participants], turn[0], said_at, zone,
+                             source_message_id, told_by=job.user_id, basis=None,
+                             source={"app": str(source_message_id)} if source_message_id else None,
+                             owner_entity=lambda: people.owner_entity(db, job.user_id).id)
                 continue
             existing = by_key(db, job.user_id, key, entity.id if entity is not None else None)
             if (existing is not None and source_message_id is not None and existing.source_message_id
@@ -687,79 +804,21 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                 # A job that ran late never overwrites what the user said after it.
                 logger.info("Memory job %s: %s already holds a later statement", job_id, key)
                 continue
-            when = memory_time.ground(candidate.time, user_text=turn[0], said_at=said_at, zone=zone, role="any")
             note_key = (candidate.split_from or "").strip().lower()
             note = notes.get(note_key)
             split = existing is None and note is not None and note_key != key
-            claim = {"entity_id": entity.id if entity is not None else None,
-                     "attribute": (candidate.attribute or "").strip().lower() or None,
-                     "value": (candidate.value or "").strip() or None,
-                     "qualifier": (candidate.qualifier or "").strip() or None,
-                     # Only ever set by the model saying so: leaving it out never makes a past claim current.
-                     "historical": True if candidate.historical else None}
-            if existing is None:
-                existing = SemanticMemory(id=uuid.uuid4(), user_id=job.user_id, normalized_key=key)
-                db.add(existing)
-                if split:
-                    # Taken out of an older note, unchanged: it was said when the note was, and says so.
-                    existing.created_at = note["created_at"]
-                    existing.metadata_ = {"split_from": {"fact_id": str(note["id"]), "key": note_key,
-                                                         "content": note["content"], "revision": note["revision"],
-                                                         "by_message_id": str(source_message_id)}}
-                    split_notes.setdefault(note_key, []).append(existing.id)
-                origin = note["source"] if split else source_message_id
-                role = "origin"
-            else:
-                origin = source_message_id
-                # What it says changed: its wording, or a detail it already had (value, entity, time). Filling in
-                # what an older note didn't have (its entity, attribute, a time) says nothing new about it.
-                was = {"entity_id": people.subject(existing)}  # the owner's row is "no one named", as before
-                changed = (" ".join(existing.content.split()) != " ".join(candidate.content.split())
-                           or any(was.get(k, getattr(existing, k)) is not None
-                                  and was.get(k, getattr(existing, k)) != v
-                                  for k, v in claim.items() if v is not None and k != "historical")
-                           or (claim["historical"] and not existing.historical)
-                           or (when and existing.time_words is not None
-                               and any(getattr(existing, k) != v for k, v in when.items() if k != "time_said_at")))
-                if changed:
-                    corrects = _corrects(extraction, existing.content, candidate.content)
-                    _keep_history(existing, by_message_id=source_message_id,
-                                  reason="correction" if corrects else "restated")
-                    revised.append((existing, existing.content, existing.revision))
-                    # The content version moves only when what it says changes (a restatement is no new premise).
-                    existing.revision += 1
-                    role = "correction" if corrects else "restated"
-                else:
-                    role = "support"
-                    # Said again: the topic came up, so a recheck of it that failed runs again.
-                    from app.services import memory_reconcile
-
-                    memory_reconcile.recheck(db, existing.id)
-                existing.evidence_count += 1
-            existing.kind = candidate.kind
-            existing.content = candidate.content.strip()
-            existing.embedding = vector
-            existing.importance = candidate.importance
-            existing.confidence = candidate.confidence
-            existing.status = "active"
-            existing.source_conversation_id = job.conversation_id
-            existing.source_message_id = origin
-            existing.last_confirmed_at = now
-            for field, value in claim.items():
-                # What this message doesn't say about it is kept, never cleared.
-                if value is not None:
-                    setattr(existing, field, value)
-            if existing.entity_id is None:
-                existing.entity_id = people.owner_entity(db, job.user_id).id  # no one named: the owner's
-            _told_by_owner(existing, job.user_id, origin)
-            for field, value in when.items():
-                setattr(existing, field, value)
-            db.flush()
-            if origin is not None:
-                memory_entities.evidence(db, job.user_id, role=role, message_id=origin, fact_id=existing.id)
-            learned.append(existing.id)
-            if claim["attribute"] == "name" and entity is not None and claim["value"]:
-                memory_entities.rename(resolver, entity, claim["value"])
+            fact, change = keep_fact(
+                db, job.user_id, job.conversation_id, candidate, key, entity, existing, turn[0], said_at, zone,
+                source_message_id, told_by=job.user_id, basis=None, split=(note_key, note) if split else None,
+                corrects=lambda before, after: _corrects(extraction, before, after))
+            if split:
+                split_notes.setdefault(note_key, []).append(fact.id)
+            if change is not None:
+                revised.append(change)
+            learned.append(fact.id)
+            if ((candidate.attribute or "").strip().lower() == "name" and entity is not None
+                    and (candidate.value or "").strip()):
+                memory_entities.rename(resolver, entity, (candidate.value or "").strip())
         if turn is not None and turn[1].strip():
             # Her reply (unfenced) is part of what they were learned from: if she read a file in it, they say so.
             from app.services import attachment_memory
