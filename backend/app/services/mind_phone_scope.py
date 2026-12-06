@@ -4,8 +4,8 @@ A wake that may write to someone on the phone (the messages that woke her, or a 
 ``mind_turn.Evaluation.phone_scope``) reads that conversation and nothing of the user's: not their chat with her,
 her memory of them, her working memory, their phone's state, other conversations or her other threads. What it reads
 is what the outgoing check reads (``phone_reply_check.material_for``: that conversation's messages, her sends
-there, requests for space covering it, what the user authorized for the person she'd answer, verified), plus her
-notes on that person (``phone_relationships.relationship_lines``: from looking back over chats they were in, about
+there, requests for space covering it, what the user authorized for the person she'd answer, verified, what she remembers that this audience has seen),
+plus her notes on that person (``phone_relationships.relationship_lines``: from looking back over chats they were in, about
 them only). Its plain
 words still go to the user privately, as every wake's do.
 
@@ -63,6 +63,10 @@ def conversation_lines(ev, conversation_id: str, *, now: float) -> list[str]:
             about = ["- What you know of them couldn't be read just now."]
         if about:
             out += ["", "YOU AND THE PERSON YOU'D ANSWER", *about]
+    if m.remembered:
+        # What she remembers that this audience has seen (phone_reply_check.remembered): the same the check reads.
+        out += ["", "WHAT YOU REMEMBER FROM THIS CONVERSATION" + ("" if m.is_group else " OR FROM THEM"),
+                *[f"- {r}" for r in m.remembered]]
     if m.requests:
         out += ["", "WHAT PEOPLE HERE ASKED OF YOU", *[f"- {r}" for r in m.requests]]
     out += ["", "WHAT THE USER AUTHORIZED YOU TO TELL THEM HERE",

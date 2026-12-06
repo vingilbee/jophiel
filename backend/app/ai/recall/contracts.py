@@ -183,6 +183,12 @@ class MemoryRecord:
     # A fact learned while she read a file: which file and pages, in words (services/attachment_memory.py); a file
     # deleted since is said to be. Filled with the evidence.
     read_from: tuple[str, ...] = ()
+    # Who told her (PLAN_PEOPLE_P2.md): a fact or episode someone other than the user told her, in words ("Theo, on
+    # the phone"); ``basis`` "saw" when she was there herself. None: as before (the user told her).
+    told_by: str | None = None
+    basis: str | None = None
+    # Let go (services/memory_let_go.py): who asked her to let it go, in words. Kept, not brought up, not passed on.
+    let_go: str | None = None
 
 
 _SUSPECTED = {"open": "You suspected (not confirmed)", "supported": "You suspected, later confirmed",
@@ -213,6 +219,10 @@ def origin_label(record: MemoryRecord) -> str | None:
         return ("Your own words (you, Jophiel, said this to them: quote it as \"I said\")"
                 if record.subkind == "columbina" else
                 "The user's own words (they wrote this to you: quote it as \"you said\")")
+    if record.ref.kind in ("fact", "episode") and record.basis == "saw" and record.told_by:
+        return f"You were there, with {record.told_by}"
+    if record.ref.kind in ("fact", "episode") and record.told_by:
+        return f"{record.told_by} told you"
     if record.ref.kind == "fact":
         return "The user told you"
     if record.ref.kind == "event":

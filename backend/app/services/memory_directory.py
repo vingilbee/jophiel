@@ -127,12 +127,15 @@ def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: st
         naive_now = now.astimezone(timezone.utc).replace(tzinfo=None)
         facts = list(db.scalars(select(SemanticMemory).where(
             SemanticMemory.user_id == user_id, SemanticMemory.status == "active",
+            SemanticMemory.let_go_at.is_(None),
             or_(SemanticMemory.expires_at.is_(None), SemanticMemory.expires_at > naive_now))))
         episodes = list(db.scalars(select(EpisodicMemory).where(EpisodicMemory.user_id == user_id,
-                                                                EpisodicMemory.status == "active")))
+                                                                EpisodicMemory.status == "active",
+                                                                EpisodicMemory.let_go_at.is_(None))))
         contexts = {c.id: c for c in db.scalars(select(MemoryContext).where(MemoryContext.user_id == user_id))}
         items = [i for i in db.scalars(select(WorkingItem).where(WorkingItem.user_id == user_id,
-                                                                 WorkingItem.closed_at.is_(None)))
+                                                                 WorkingItem.closed_at.is_(None),
+                                                                 WorkingItem.let_go_at.is_(None)))
                  if not (contexts.get(i.context_id) is not None and contexts[i.context_id].status == "closed")]
         not_current = {
             "replaced or forgotten facts": db.query(SemanticMemory).filter(
@@ -141,6 +144,10 @@ def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: st
                 WorkingItem.user_id == user_id, WorkingItem.status.in_(WORKING_ITEM_CLOSED)).count(),
             "older versions of experiences": db.query(EpisodicMemory).filter(
                 EpisodicMemory.user_id == user_id, EpisodicMemory.status != "active").count(),
+            # Let go at someone's asking (services/memory_let_go.py): kept, never listed here.
+            "memories let go when asked": sum(db.query(model).filter(
+                model.user_id == user_id, model.let_go_at.is_not(None)).count()
+                for model in (SemanticMemory, EpisodicMemory, WorkingItem)),
         }
         s = recall._Search(db, recall.RecallRequest(user_id=user_id, query="", purpose="explicit_search", now=now))
         s.contexts.update(contexts)

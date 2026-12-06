@@ -10,6 +10,7 @@ import { PART_BY_ID } from './anatomy'
 import type { PartAnatomy } from './anatomy'
 import { GoalCard } from './GoalCard'
 import { LearningDetails } from './LearningDetails'
+import { PeopleKnown } from './PeopleKnown'
 import { PersonLinks } from './PersonLinks'
 import { PlaceLayouts } from './PlaceLayouts'
 import { PracticeNotes } from './PracticeNotes'
@@ -104,6 +105,7 @@ export function PartPage({ part, status, signals, anchor, onClose }: {
             <Feed part={part.id} anchor={anchor} />
             {part.id === 'learning' && <PracticeNotes kind="talk" />}
             {part.id === 'learning' && <PracticeNotes kind="person" />}
+            {part.id === 'learning' && <PeopleKnown />}
             {part.id === 'learning' && <PersonLinks />}
             {part.id === 'learning' && <PracticeNotes kind="strategy" />}
             {part.id === 'learning' && <PracticeNotes kind="thing" />}

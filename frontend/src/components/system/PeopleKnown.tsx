@@ -1,0 +1,90 @@
+import { useCallback, useEffect, useState } from 'react'
+import { peopleApi } from '../../api/people'
+import type { KnownPerson } from '../../types/people'
+
+/** Everyone she knows besides you. Erasing someone is your privacy switch: what's about them and what they told her
+ *  goes for good (her own sent text stays). Asking her to forget something is different: she lets it go. */
+export function PeopleKnown() {
+  const [people, setPeople] = useState<KnownPerson[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [confirming, setConfirming] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    try {
+      setPeople(await peopleApi.everyone())
+      setError(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load who she knows.')
+    }
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const erase = async (person: KnownPerson) => {
+    setBusy(true)
+    try {
+      await peopleApi.erase(person.id)
+      setConfirming(null)
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'That did not work.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="mb-10">
+      <h2 className="text-sm font-semibold">People she knows</h2>
+      <p className="mt-1 mb-4 text-xs text-[#8C97A3]">
+        Erasing someone removes what she keeps about them and what they told her, for good. It can't be undone.
+      </p>
+      {error && <p className="mb-3 text-[13px] text-[#FF8A80]">{error}</p>}
+      {people === null && !error && <p className="text-[13px] text-[#8C97A3]">Reading…</p>}
+      {people !== null && people.length === 0 && <p className="text-[13px] text-[#8C97A3]">No one yet.</p>}
+      <ul className="flex flex-col gap-2">
+        {(people ?? []).map((person) => (
+          <li key={person.id} className="rounded-md border border-[#1C2228] bg-[#0B0E11] px-3 py-2 text-[13px]">
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="text-[#C9D1D9]">{person.text}</span>
+              {confirming === person.id ? (
+                <span className="flex shrink-0 gap-3 text-[12px]">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="text-[#FF8A80] hover:underline disabled:opacity-50"
+                    onClick={() => void erase(person)}
+                  >
+                    Erase for good
+                  </button>
+                  <button
+                    type="button"
+                    className="text-[#8C97A3] hover:text-[#C9D1D9]"
+                    onClick={() => setConfirming(null)}
+                  >
+                    Cancel
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="shrink-0 text-[12px] text-[#8C97A3] hover:text-[#FF8A80]"
+                  onClick={() => setConfirming(person.id)}
+                >
+                  Erase
+                </button>
+              )}
+            </div>
+            <p className="mt-1 text-[12px] text-[#8C97A3]">
+              {person.how === 'talked' ? 'writes to you on your phone' : 'only talked about'} · {person.memories}{' '}
+              {person.memories === 1 ? 'memory' : 'memories'}
+            </p>
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
+}
