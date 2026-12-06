@@ -349,6 +349,14 @@ def test_the_outgoing_check_reads_what_this_audience_has_seen(database) -> None:
         direct = phone_reply_check.remembered(db, user.id, "c_dm", phone, is_group=False)
         group = phone_reply_check.remembered(db, user.id, "c_group", phone, is_group=True)
         assert sorted(direct) == ["Theo is job hunting.", "Theo plays bass."]
+        # Someone only claiming to be Theo reads nothing of his.
+        impostor = _person(db, user, "Theo?")
+        fake = PhonePerson(user_id=user.id, display_name="Theo?", entity_id=impostor.id, first_seen_at=NOW,
+                           last_seen_at=NOW)
+        db.add(fake)
+        people.link(db, user.id, impostor.id, theo.id, basis="claimed", reason="says it's him")
+        db.flush()
+        assert phone_reply_check.remembered(db, user.id, "c_new", fake, is_group=False) == []
         assert group == []  # what Theo told her elsewhere is news to a group
         material = phone_reply_check.Material(audience="Theo (a direct chat)", is_group=False, recipient="Theo",
                                               remembered=direct)

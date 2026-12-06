@@ -309,15 +309,19 @@ REMEMBERED_SHOWN = 20
 def remembered(db, user_id: uuid.UUID, conversation_id: str, recipient: PhonePerson | None, *,
                is_group: bool) -> list[str]:
     """What she remembers that this audience has seen (PLAN_PEOPLE_P2.md 2c): memories whose source is this
-    conversation, and, in a direct chat, what the person she'd answer (or someone linked to them, never the owner's
-    side) told her elsewhere: telling someone what they told her is no news to them, and in a group it would be.
+    conversation, and, in a direct chat, what the person she'd answer (or someone linked to them by the owner's word
+    or by what she saw, never a claim and never the owner's side) told her elsewhere: telling someone what they told her is no news to them, and in a group it would be.
     Never what the user told her, and never anything let go."""
     from sqlalchemy import or_
 
     from app.db.models import EpisodicMemory, SemanticMemory
     from app.services import people
 
-    tellers = (people.linked(db, user_id, recipient.entity_id, owner_side=False, conversation=conversation_id)
+    from app.services.memory_let_go import LINK_BASES
+
+    # Linked rows only through the owner's word or what she saw: someone claiming to be Theo never reads Theo's.
+    tellers = (people.linked(db, user_id, recipient.entity_id, owner_side=False, conversation=conversation_id,
+                             bases=LINK_BASES)
                if recipient is not None and recipient.entity_id is not None and not is_group else set())
     tellers.discard(user_id)
     out: list[str] = []
