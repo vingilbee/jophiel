@@ -177,6 +177,20 @@ the owner, the phone's the phone person's entity; filled from surface / place on
 person's notes with everyone linked (a phone read never the owner's side). `people.forget` takes a person whole
 (facts, notes, phone records, links); `phone_people.delete_person` goes through it. `memory_reset` keeps the owner's
 and phone people's rows. System page Learning part: links, undo (`/api/memory/person-links`).
+Memory per person, 2a / 2b / 2d (2026-12-05, `PLAN_PEOPLE_P2.md`): migration `c2e7a4f9d1b6`. A speaker per message
+(`chat_messages.speaker_entity_id`: the owner's row on their messages, `models._message_speaker`); `semantic_memories`
+unique per `(user_id, entity_id, normalized_key)` (lookups by key take the person: `long_term_memory.by_key`);
+`episodic_memories.entity_id`; on facts and episodes `told_by_entity_id`, `basis` (`said` / `told` / `saw`) and
+`sources` (a list of `{"app": id}` / `{"phone": conversation, "event": id}`; backfilled as told by the owner, game
+episodes `saw`); let-go columns on facts, episodes and working items, and `memory_let_go_requests` (nothing sets them
+until 2c). How she knows someone is derived, no column (`people.known_how`). The stretch writer
+(`services/memory_writer.py`, contract `app/ai/memory_writer.py`, `memory-writer` worker) runs **in shadow**: its trace
+`var/memory_writer.jsonl` only; the per-turn extractor still keeps her memories. Claims are `memory_writes` (lease,
+backoff, then `failed` on the System page; every existing conversation marked `backlog`); when it writes is
+`memory_writer.due`, a placeholder (the reviewer's quiet / max settings). Phone stretches from the trail, each memory
+read against `PHONE_POLICY` (fails closed); trail entries go only once the review and the writer are both done
+(`phone_review.prune`, tombstones). `people.forget` also takes what that person told her (facts, episodes), their
+let-go requests and their trace lines. The switch (2c) waits on the owner's decision after the dry1 / dry2 test.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

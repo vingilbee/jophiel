@@ -502,6 +502,31 @@ def _keep_plan(db: Session, job: MemoryJob, candidate: MemoryCandidate, key: str
     return entry
 
 
+SOURCES_KEPT = 20  # messages a memory cites (``sources``), newest kept
+
+
+def by_key(db: Session, user_id: uuid.UUID, key: str, entity_id: uuid.UUID | None) -> SemanticMemory | None:
+    """The stored memory under ``key`` for this person (keys are per person, PLAN_PEOPLE_P2.md: Theo's and Maya's
+    ``relationship:mom_location`` are two). ``entity_id`` None: the owner. When the key has only one memory (all the
+    per-turn extractor ever made) it is that one, whoever it's about, as it was before keys were per person."""
+    rows = list(db.scalars(select(SemanticMemory).where(
+        SemanticMemory.user_id == user_id, SemanticMemory.normalized_key == key)))
+    if len(rows) <= 1:
+        return rows[0] if rows else None
+    wanted = entity_id or user_id
+    return next((r for r in rows if (r.entity_id or user_id) == wanted), None)
+
+
+def _told_by_owner(fact, user_id: uuid.UUID, message_id: uuid.UUID | None) -> None:
+    """A memory the owner told her in the app (PLAN_PEOPLE_P2.md): ``said`` when it's about them, else ``told``, and
+    the message it came from among its sources."""
+    fact.told_by_entity_id = user_id
+    fact.basis = "said" if (fact.entity_id or user_id) == user_id else "told"
+    if message_id is not None:
+        cited = [s for s in (fact.sources or []) if s != {"app": str(message_id)}]
+        fact.sources = [*cited, {"app": str(message_id)}][-SOURCES_KEPT:]
+
+
 def process_job(db: Session, job_id: uuid.UUID) -> bool:
     """Atomically claim and process one job, reclaiming expired leases safely."""
     now = datetime.now(timezone.utc)
@@ -590,8 +615,9 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
             db, job=job, message_id=source_message_id, user_text=turn[0], shown=shown_by_key,
             conflicts=extraction.conflicts) if extraction.conflicts and turn is not None else set()
         revised: list[tuple[SemanticMemory, str, int]] = []  # (fact, its old wording, its old revision)
-        relies: list[tuple] = []  # (a plan, the fact keys it relies on)
+        relies: list[tuple] = []  # (a plan, the fact keys it relies on, who it's about)
         forget_keys: list[str] = []
+        forget_ids: list[uuid.UUID] = []
         updated_keys = {c.normalized_key.strip().lower() for c in candidates if c.operation == "upsert"}
         split_notes: dict[str, list[uuid.UUID]] = {}
         learned: list[uuid.UUID] = []  # the facts this exchange kept (linked to her file reads in it, if any)
@@ -602,13 +628,10 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                  for m in shown if m.attribute is None and m.status == "active"}
         for candidate in candidates:
             key = candidate.normalized_key.strip().lower()
-            existing = db.scalar(
-                select(SemanticMemory).where(
-                    SemanticMemory.user_id == job.user_id,
-                    SemanticMemory.normalized_key == key,
-                )
-            )
             if candidate.operation == "forget":
+                # Whose: a shown entity it names, else the owner (never a new entity for a forget).
+                named = by_ref.get((candidate.entity.ref or "").strip().lower()) if candidate.entity else None
+                existing = by_key(db, job.user_id, key, named.id if named is not None else None)
                 if existing is not None and turn is not None and _named_in(existing.content, turn[0]):
                     # Hidden now; removed with the request (services/memory_forget.py). Only a fact the message
                     # names: a broad wish never takes a fact it doesn't mention.
@@ -617,6 +640,7 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                     existing.revision += 1
                     memory_conflicts.settle(db, existing, "forgotten", message_id=source_message_id)
                     forget_keys.append(key)
+                    forget_ids.append(existing.id)
                 continue
             if key in disputed:
                 logger.info("Memory job %s: %s is disputed by this message; left as it was", job_id, key)
@@ -628,7 +652,7 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                 entry = _keep_plan(db, job, candidate, key, entity, resolver, plans, turn[0], source_message_id,
                                    said_at, zone)
                 if entry is not None and candidate.relies_on:
-                    relies.append((entry, candidate.relies_on))
+                    relies.append((entry, candidate.relies_on, entity.id if entity is not None else None))
                 continue
             vector = _embedding(candidate.content)
             if candidate.kind == "episode":
@@ -644,8 +668,11 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                     importance=candidate.importance,
                     confidence=candidate.confidence,
                     context={"normalized_key": key},
+                    # Who it's about (PLAN_PEOPLE_P2.md): the owner's row when it names no one else.
+                    entity_id=entity.id if entity is not None else people.owner_entity(db, job.user_id).id,
                     **when,
                 )
+                _told_by_owner(episode, job.user_id, source_message_id)
                 db.add(episode)
                 db.flush()
                 for mention, role in [(candidate.entity, "about"), *((m, "participant") for m in candidate.participants)]:
@@ -654,6 +681,7 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                         memory_entities.link(db, job.user_id, linked, episode_id=episode.id,
                                              role="place" if linked.kind == "place" else role)
                 continue
+            existing = by_key(db, job.user_id, key, entity.id if entity is not None else None)
             if (existing is not None and source_message_id is not None and existing.source_message_id
                     and _said_after(db, existing.source_message_id, source_message_id)):
                 # A job that ran late never overwrites what the user said after it.
@@ -723,6 +751,7 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                     setattr(existing, field, value)
             if existing.entity_id is None:
                 existing.entity_id = people.owner_entity(db, job.user_id).id  # no one named: the owner's
+            _told_by_owner(existing, job.user_id, origin)
             for field, value in when.items():
                 setattr(existing, field, value)
             db.flush()
@@ -759,7 +788,7 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
                 memory_conflicts.settle(db, fact, "known_confirmed", message_id=source_message_id)
         if (extraction.forget or forget_keys) and turn is not None:
             memory_forget.queue(db, job=job, message_id=source_message_id, user_text=turn[0],
-                                requests=extraction.forget, keys=forget_keys)
+                                requests=extraction.forget, keys=forget_keys, fact_ids=forget_ids)
         if extraction.corrections and turn is not None:
             # Same transaction as the facts: a consolidated correction is never left without its handoff
             # to the memory manager (services/memory_corrections.py applies it).
@@ -772,10 +801,11 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
             # recheck queued below for the same change never holds a plan made knowing it.
             from app.services import memory_dependencies
 
-            for entry, keys in relies:
-                facts = list(db.scalars(select(SemanticMemory.id).where(
-                    SemanticMemory.user_id == job.user_id, SemanticMemory.status == "active",
-                    SemanticMemory.normalized_key.in_([k.strip().lower() for k in keys]))))
+            for entry, keys, about in relies:
+                # One fact per key: the plan's person's when two people share the key (PLAN_PEOPLE_P2.md).
+                facts = list(dict.fromkeys(
+                    f.id for f in (by_key(db, job.user_id, k.strip().lower(), about) for k in keys)
+                    if f is not None and f.status == "active"))
                 memory_dependencies.link_refs(db, job.user_id, entry.id, facts, role="required")
         if revised and source_message_id is not None:
             # Whatever reworded a fact, its working items are reconciled with it (services/memory_reconcile.py),

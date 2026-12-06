@@ -271,6 +271,7 @@ class ChatMessage(Base, TimestampMixin):
         CheckConstraint("conversation_sequence >= 1", name="ck_chat_messages_conversation_sequence"),
         # Interrupted replies, for observation recovery (services/observation_adapters._sweep_heard).
         Index("ix_chat_messages_heard", "created_at", postgresql_where=text("heard_chars IS NOT NULL")),
+        Index("ix_chat_messages_speaker", "speaker_entity_id", postgresql_where=text("speaker_entity_id IS NOT NULL")),
         # Transcript search (stage 5, services/transcript_search.py): what was said, as far as it was heard.
         Index("ix_chat_messages_search", "search_tsv", postgresql_using="gin"),
     )
@@ -328,6 +329,10 @@ class ChatMessage(Base, TimestampMixin):
     seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Her messages: when she actually said it aloud on a live voice session (then it isn't pushed to the phone).
     spoken_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Who said it (PLAN_PEOPLE_P2.md, migration c2e7a4f9d1b6): the owner's row in the people table for ``role =
+    # user``; null for hers. Filled on insert (``_message_speaker``) when the writer didn't say.
+    speaker_entity_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("memory_entities.id", ondelete="SET NULL", name="fk_chat_messages_speaker"), nullable=True)
 
     conversation: Mapped["Conversation"] = relationship(back_populates="messages")
 
@@ -763,6 +768,40 @@ def _time_checks(table: str) -> tuple:
 
 
 MEMORY_ENTITY_KINDS = ("person", "pet", "place", "organization", "activity", "thing", "other")
+# How she came to know a memory (PLAN_PEOPLE_P2.md): ``said`` (the person it's about told her), ``told`` (someone
+# else told her), ``saw`` (she was there, or it passed between them).
+MEMORY_BASES = ("said", "told", "saw")
+
+
+class LetGoMixin:
+    """Letting go (PLAN_PEOPLE_P2.md: "forget that" is letting go, never deletion): kept, not brought up, not passed
+    on. When, by whom (a row of the people table), and the message or phone event it was asked in
+    (``{"app": id}`` / ``{"phone": conversation, "event": id}``)."""
+
+    let_go_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    let_go_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    let_go_source: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+
+
+class ToldMixin(LetGoMixin):
+    """Who a memory came from (PLAN_PEOPLE_P2.md): ``told_by_entity_id`` (null: she saw it herself), ``basis``
+    (``MEMORY_BASES``), ``sources`` (every message it cites: ``{"app": message id}`` or ``{"phone": conversation,
+    "event": event id}``; never text)."""
+
+    told_by_entity_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    basis: Mapped[str] = mapped_column(String(8), nullable=False)
+    sources: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+
+
+def _told_checks(table: str) -> tuple:
+    return (
+        CheckConstraint("basis IN ({})".format(", ".join(f"'{b}'" for b in MEMORY_BASES)), name=f"ck_{table}_basis"),
+        ForeignKeyConstraint(["told_by_entity_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="SET NULL (told_by_entity_id)", name=f"fk_{table}_told_by"),
+        ForeignKeyConstraint(["let_go_by", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="SET NULL (let_go_by)", name=f"fk_{table}_let_go_by"),
+        Index(f"ix_{table}_told_by", "told_by_entity_id", postgresql_where=text("told_by_entity_id IS NOT NULL")),
+    )
 
 
 class MemoryEntity(Base):
@@ -811,7 +850,7 @@ class MemoryEntity(Base):
     )
 
 
-class SemanticMemory(Base, TimestampMixin, TimeFieldsMixin):
+class SemanticMemory(Base, TimestampMixin, TimeFieldsMixin, ToldMixin):
     """A durable user fact or generalized belief consolidated from experience.
 
     ``embedding`` is deliberately JSONB for the first version: memory sets are
@@ -822,7 +861,9 @@ class SemanticMemory(Base, TimestampMixin, TimeFieldsMixin):
 
     __tablename__ = "semantic_memories"
     __table_args__ = (
-        UniqueConstraint("user_id", "normalized_key", name="uq_semantic_memory_user_key"),
+        # Keyed by person (PLAN_PEOPLE_P2.md, migration c2e7a4f9d1b6): Theo's and Maya's mom are two memories.
+        UniqueConstraint("user_id", "entity_id", "normalized_key", name="uq_semantic_memory_person_key",
+                         postgresql_nulls_not_distinct=True),
         CheckConstraint("importance BETWEEN 0 AND 1", name="ck_semantic_memory_importance"),
         CheckConstraint("confidence BETWEEN 0 AND 1", name="ck_semantic_memory_confidence"),
         CheckConstraint("status IN ('active', 'superseded', 'deleted')", name="ck_semantic_memory_status"),
@@ -833,6 +874,7 @@ class SemanticMemory(Base, TimestampMixin, TimeFieldsMixin):
         Index("ix_semantic_memories_entity", "entity_id", postgresql_where=text("entity_id IS NOT NULL")),
         CheckConstraint("attribute IS NULL OR btrim(attribute) <> ''", name="ck_semantic_memory_attribute"),
         *_time_checks("semantic_memory"),
+        *_told_checks("semantic_memories"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -884,7 +926,7 @@ class SemanticMemory(Base, TimestampMixin, TimeFieldsMixin):
     user: Mapped["User"] = relationship(back_populates="semantic_memories")
 
 
-class EpisodicMemory(Base, TimestampMixin, TimeFieldsMixin):
+class EpisodicMemory(Base, TimestampMixin, TimeFieldsMixin, ToldMixin):
     """A time- and context-bound experience retained with its provenance. ``event_at`` is when it happened as
     far as code knows (a game stretch's end; for a told episode, the start of its time reading, else when it
     was told); the ``time_*`` fields keep what the user said about when."""
@@ -897,6 +939,10 @@ class EpisodicMemory(Base, TimestampMixin, TimeFieldsMixin):
         CheckConstraint("status IN ('active', 'consolidated', 'superseded', 'deleted')", name="ck_episodic_memory_status"),
         UniqueConstraint("id", "user_id", name="uq_episodic_memories_id_user"),
         *_time_checks("episodic_memory"),
+        *_told_checks("episodic_memories"),
+        ForeignKeyConstraint(["entity_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="SET NULL (entity_id)", name="fk_episodic_memories_entity"),
+        Index("ix_episodic_memories_entity", "entity_id", postgresql_where=text("entity_id IS NOT NULL")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -920,6 +966,8 @@ class EpisodicMemory(Base, TimestampMixin, TimeFieldsMixin):
     access_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     consolidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     metadata_: Mapped[dict | None] = mapped_column("metadata", JSONB, nullable=True)
+    # Who it's about (PLAN_PEOPLE_P2.md): the owner's row when no one else. Filled on insert (``_memory_person``).
+    entity_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
 
     user: Mapped["User"] = relationship(back_populates="episodic_memories")
 
@@ -1815,7 +1863,7 @@ class MemoryContext(Base):
     )
 
 
-class WorkingItem(Base, TimeFieldsMixin):
+class WorkingItem(Base, TimeFieldsMixin, LetGoMixin):
     """Unfinished business: a goal (with sub-goals), a commitment owed by one party to the other, her own
     intention, a question waiting for an answer, or, from her own thinking, a hypothesis or a decision.
     Stands on its own: its text, status, context and times are complete without its evidence links. Time
@@ -1903,6 +1951,9 @@ class WorkingItem(Base, TimeFieldsMixin):
         Index("ix_working_items_context_kind_status", "context_id", "kind", "status"),
         Index("ix_working_items_parent", "parent_id", postgresql_where=sa_text("parent_id IS NOT NULL")),
         Index("ix_working_items_due", "due_at", postgresql_where=sa_text("due_at IS NOT NULL AND closed_at IS NULL")),
+        # A let-go plan prompts no follow-up (PLAN_PEOPLE_P2.md).
+        ForeignKeyConstraint(["let_go_by", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="SET NULL (let_go_by)", name="fk_working_items_let_go_by"),
     )
 
 
@@ -2110,12 +2161,143 @@ def ensure_owner_row(connection, user_id: uuid.UUID) -> None:
     ).on_conflict_do_nothing())
 
 
+def _told_default(connection, target, *, saw: bool = False) -> None:
+    """Who told her, when the writer didn't say (PLAN_PEOPLE_P2.md): the owner, about themselves (``said``) or about
+    someone else (``told``); ``saw`` with no teller for what she was there for."""
+    if target.basis is not None:
+        return
+    if saw:
+        target.told_by_entity_id, target.basis = None, "saw"
+        return
+    ensure_owner_row(connection, target.user_id)
+    target.told_by_entity_id = target.user_id
+    target.basis = "said" if target.entity_id == target.user_id else "told"
+
+
 @event.listens_for(SemanticMemory, "before_insert")
 def _fact_person(mapper, connection, target) -> None:
-    """A fact that names no one is the owner's (PLAN_PEOPLE_P1.md §2): it points at their row, never at nothing."""
-    if target.entity_id is None and target.user_id is not None:
+    """A fact that names no one is the owner's (PLAN_PEOPLE_P1.md §2): it points at their row, never at nothing.
+    Who told her and where from, when the writer didn't say (PLAN_PEOPLE_P2.md): the owner, from its message."""
+    if target.user_id is None:
+        return
+    if target.entity_id is None:
         ensure_owner_row(connection, target.user_id)
         target.entity_id = target.user_id
+    _told_default(connection, target)
+    if not target.sources and target.source_message_id is not None:
+        target.sources = [{"app": str(target.source_message_id)}]
+
+
+@event.listens_for(EpisodicMemory, "before_insert")
+def _memory_person(mapper, connection, target) -> None:
+    """An episode is about someone: the owner's row when no one else (PLAN_PEOPLE_P2.md). A game episode is what she
+    saw herself; any other was told by the owner, from its messages, when the writer didn't say."""
+    if target.user_id is None:
+        return
+    if target.entity_id is None:
+        ensure_owner_row(connection, target.user_id)
+        target.entity_id = target.user_id
+    _told_default(connection, target, saw=(target.context or {}).get("source") == "game")
+    if not target.sources and target.source_message_ids:
+        target.sources = [{"app": str(m)} for m in target.source_message_ids]
+
+
+@event.listens_for(ChatMessage, "before_insert")
+def _message_speaker(mapper, connection, target) -> None:
+    """A user message in the app is the owner's (PLAN_PEOPLE_P2.md): it names their row; hers names no one."""
+    from sqlalchemy import select as sa_select
+
+    if target.role != "user" or target.conversation_id is None:
+        return
+    user_id = connection.execute(sa_select(Conversation.user_id).where(
+        Conversation.id == target.conversation_id)).scalar()
+    if user_id is None:
+        return  # the insert itself fails on the missing conversation
+    if target.speaker_entity_id is None or target.speaker_entity_id == user_id:
+        ensure_owner_row(connection, user_id)
+        target.speaker_entity_id = user_id
+
+
+LET_GO_REQUEST_STATUSES = ("pending", "matched")
+
+
+class MemoryLetGoRequest(Base):
+    """Someone asked her to let something go (PLAN_PEOPLE_P2.md): who asked (a row of the people table), their
+    words, where (``{"app": message id}`` / ``{"phone": conversation, "event": event id}``), what she understood it
+    to cover. ``pending`` until it's matched to what it covers (``matched``: the memory ids), so a request made
+    before what it's about was written down is still honoured when it is. Erased with the person who asked."""
+
+    __tablename__ = "memory_let_go_requests"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    asked_by: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    words: Mapped[str] = mapped_column(Text, nullable=False)
+    about: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(String(8), nullable=False, default="pending", server_default="pending")
+    matched: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    matched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(f"status IN ({_in(LET_GO_REQUEST_STATUSES)})", name="ck_memory_let_go_requests_status"),
+        CheckConstraint("btrim(words) <> '' AND btrim(about) <> ''", name="ck_memory_let_go_requests_text"),
+        ForeignKeyConstraint(["asked_by", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="CASCADE", name="fk_memory_let_go_requests_asked_by"),
+        Index("ix_memory_let_go_requests_user", "user_id", "status"),
+    )
+
+
+# pending -> running -> written / nothing (no one but her spoke) / failed (attempts spent, error kept); backlog: what
+# was there before the writer existed (migration c2e7a4f9d1b6), never written.
+MEMORY_WRITE_STATUSES = ("pending", "running", "written", "nothing", "failed", "backlog")
+MEMORY_WRITE_FINISHED = ("written", "nothing", "failed", "backlog")
+
+
+class MemoryWrite(Base):
+    """One stretch of a conversation claimed by her memory writer (services/memory_writer.py, PLAN_PEOPLE_P2.md 2b):
+    an app conversation's messages ``from_sequence`` → ``through_sequence``, or a phone conversation's trail entries
+    ``from_seq`` → ``through_seq`` (``events``: their ids, never text). Claimed by inserting it (unique per
+    conversation and ``through``); retried with a lease and backoff like a memory job, never lost: ``failed`` keeps
+    its error, shown on the System page. ``result``: counts of what was written (the memories are in the trace)."""
+
+    __tablename__ = "memory_writes"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), nullable=True)
+    phone_conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    from_sequence: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    through_sequence: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    from_seq: Mapped[float | None] = mapped_column(Float, nullable=True)
+    through_seq: Mapped[float | None] = mapped_column(Float, nullable=True)
+    events: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", server_default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
+                                                      nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(f"status IN ({_in(MEMORY_WRITE_STATUSES)})", name="ck_memory_writes_status"),
+        CheckConstraint(
+            "(conversation_id IS NOT NULL AND phone_conversation_id IS NULL AND from_sequence IS NOT NULL "
+            "AND through_sequence IS NOT NULL AND from_sequence <= through_sequence) "
+            "OR (conversation_id IS NULL AND phone_conversation_id IS NOT NULL AND from_seq IS NOT NULL "
+            "AND through_seq IS NOT NULL AND from_seq <= through_seq)", name="ck_memory_writes_where"),
+        Index("uq_memory_writes_app", "conversation_id", "through_sequence", unique=True,
+              postgresql_where=text("conversation_id IS NOT NULL")),
+        Index("uq_memory_writes_phone", "user_id", "phone_conversation_id", "through_seq", unique=True,
+              postgresql_where=text("phone_conversation_id IS NOT NULL")),
+        Index("ix_memory_writes_due", "status", "next_attempt_at"),
+    )
 
 
 # --------------------------------------------------------------------------- #

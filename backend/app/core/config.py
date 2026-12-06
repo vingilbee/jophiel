@@ -578,6 +578,14 @@ class Settings(BaseSettings):
     conversation_review_quiet_seconds: float = Field(default=20 * 60, ge=60)
     conversation_review_max_messages: int = Field(default=40, ge=4)
     conversation_review_check_model: str | None = None
+    # Her memory writer (services/memory_writer.py, PLAN_PEOPLE_P2.md): what she keeps of a stretch of a conversation,
+    # about each person in it. When it writes reads the reviewer's quiet / max-messages settings for now (a placeholder,
+    # memory_writer.due). Phone stretches pass a check model (None: conversation_review_check_model, then
+    # memory_thought_model, else subagent_model).
+    memory_writer_model: str = "gpt-6-luna"
+    memory_writer_reasoning_effort: str | None = "medium"
+    memory_writer_max_tokens: int = Field(default=16000, ge=1024)
+    memory_writer_check_model: str | None = None
     # Chats on the phone (services/phone_review.py): the messages wait on a trail in Redis for their review, at most
     # this long; never in the database.
     phone_review_trail_seconds: int = Field(default=6 * 3600, ge=600)

@@ -18,7 +18,8 @@ def from_assessment(db, assessment, revision, episode):
     if row is None:
         row = EpisodicMemory(id=episode_id, user_id=assessment.user_id,
                              conversation_id=assessment.conversation_id, event_at=assessment.anchor_at,
-                             importance=0.5, confidence=0.5, summary=episode["summary"])
+                             importance=0.5, confidence=0.5, summary=episode["summary"],
+                             basis="saw", told_by_entity_id=None)  # she was there (PLAN_PEOPLE_P2.md)
         db.add(row)
     row.summary, row.status = episode["summary"], "active"
     row.embedding = _embedding(row.summary)

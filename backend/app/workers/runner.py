@@ -126,6 +126,10 @@ def run(stop: threading.Event | None = None) -> None:
                              "macrovision:conversation-review:wakeups", 60.0))
         # The same for chats on their phone (services/phone_review.py): the people she meets there.
         worker_specs.append(("phone-review", learning.phone_review_once, "macrovision:phone-review:wakeups", 60.0))
+        # Her memory writer (services/memory_writer.py, PLAN_PEOPLE_P2.md): what she keeps of a stretch of a
+        # conversation (the app's, or a chat on the phone), per person. In shadow: its trace only. One model call per
+        # stretch, retried with backoff; nothing to do most minutes, so it polls slowly.
+        worker_specs.append(("memory-writer", learning.memory_writer_once, "macrovision:memory-writer:wakeups", 60.0))
         # Her strategy (services/strategy.py): the place review hands a stretch of play on; its own model call.
         worker_specs.append(("strategy", learning.strategy_once, "macrovision:strategy:wakeups", 5.0))
         # Her picture of a place (services/place_memory.py): updated from her screenshots a few seconds after they come

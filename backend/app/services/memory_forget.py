@@ -116,9 +116,11 @@ def _now() -> datetime:
 
 
 def queue(db: Session, *, job: MemoryJob, message_id: uuid.UUID, user_text: str, requests: list[ForgetRequest],
-          keys: list[str]) -> uuid.UUID | None:
+          keys: list[str], fact_ids: list[uuid.UUID] = ()) -> uuid.UUID | None:
     """In the consolidation job's transaction. ``keys``: facts the extractor marked ``forget`` (already hidden by
-    the caller). Returns the request's id, or None when nothing grounded was asked."""
+    the caller); ``fact_ids``: those same facts, by id (a key is per person since PLAN_PEOPLE_P2.md, so two people
+    can share one: only the facts hidden here are named). Returns the request's id, or None when nothing grounded
+    was asked."""
     said = memory_corrections._norm(user_text)
     grounded = [r for r in requests if memory_corrections._contains(said, memory_corrections._norm(r.user_words))]
     dropped = len(requests) - len(grounded)
@@ -128,7 +130,7 @@ def queue(db: Session, *, job: MemoryJob, message_id: uuid.UUID, user_text: str,
     if not grounded and not keys:
         return None
     request = {"about": [r.about for r in grounded], "user_words": [r.user_words for r in grounded] or [user_text[:500]],
-               "keys": sorted(set(keys))}
+               "keys": sorted(set(keys)), "fact_ids": sorted({str(i) for i in fact_ids})}
     forget_id = db.execute(insert(MemoryForget).values(
         id=uuid.uuid4(), user_id=job.user_id, source_message_id=message_id, conversation_id=job.conversation_id,
         memory_job_id=job.id, request=request,
@@ -183,6 +185,7 @@ def candidates(db: Session, row: MemoryForget, about_messages: set[uuid.UUID] | 
     request = row.request or {}
     words = set().union(*(_bases(w) for w in request.get("user_words", []))) if request.get("user_words") else set()
     keys = set(request.get("keys", []))
+    named_ids = set(request["fact_ids"]) if "fact_ids" in request else None  # older requests name keys only
     asked = row.source_message_id
     from_asking = _origin_items(db, row.user_id, asked)
     about = set(about_messages or ())
@@ -200,10 +203,11 @@ def candidates(db: Session, row: MemoryForget, about_messages: set[uuid.UUID] | 
             extra.append(entry | {"via": "source"})
 
     for fact in db.scalars(select(SemanticMemory).where(SemanticMemory.user_id == row.user_id)):
+        named = str(fact.id) in named_ids if named_ids is not None else fact.normalized_key in keys
         made_by_asking = fact.source_message_id == asked and not (fact.metadata_ or {}).get("history")
-        if made_by_asking and fact.normalized_key not in keys:
+        if made_by_asking and not named:
             continue  # what the asking message itself made (an older fact it touched is still in reach)
-        take("fact", fact.id, fact.content, named=fact.normalized_key in keys,
+        take("fact", fact.id, fact.content, named=named,
              sourced=fact.source_message_id in about, standing=fact.kind == "constraint")
     for episode in db.scalars(select(EpisodicMemory).where(EpisodicMemory.user_id == row.user_id)):
         sources = list(episode.source_message_ids or [])
@@ -470,6 +474,8 @@ def process(db: Session, forget_id: uuid.UUID, *,
 
 
 def _named_fact_ids(db: Session, user_id: uuid.UUID, request: dict) -> set[str]:
+    if "fact_ids" in request:
+        return set(request["fact_ids"])
     keys = request.get("keys") or []
     if not keys:
         return set()
