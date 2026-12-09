@@ -349,6 +349,10 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
             from app.ai.tools.memory.people import build_link_tools
 
             direct_tools.extend(build_link_tools(context.user_id, phone_scope=scope))
+            # Someone there asking her to forget what they told her (PLAN_PEOPLE_P2.md 2c): let go, theirs only.
+            from app.ai.tools.memory.let_go import build_let_go_tools
+
+            direct_tools.extend(build_let_go_tools(context.user_id, phone_scope=scope))
         # Her own reply to someone there (affinity B3): only to an exchange this wake is bound to, the messages that
         # woke her or a follow-up she scheduled come due; every send checked (services/phone_replies.py).
         targets = getattr(context.mind, "reply_targets", None) or []
@@ -370,6 +374,12 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         direct_tools.extend(build_memory_tools(context.user_id, message_id=context.source_message_id,
                                                background=context.game_event is not None,
                                                wake=context.wake is not None, evaluation=context.mind))
+        # "Forget that" (PLAN_PEOPLE_P2.md 2c): letting go, only on a reply to the user's own message.
+        if (context.source_message_id is not None and context.wake is None and context.game_event is None
+                and context.nudge is None and not context.third_party):
+            from app.ai.tools.memory.let_go import build_let_go_tools
+
+            direct_tools.extend(build_let_go_tools(context.user_id, message_id=context.source_message_id))
     # Her read tools over what she remembers: their results come straight back into this same loop.
     if context.recall_turn is not None:
         direct_tools.extend(build_recall_tools(context.recall_turn))

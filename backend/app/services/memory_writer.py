@@ -1,7 +1,9 @@
 """Her memory writer, the service side (PLAN_PEOPLE_P2.md 2b and 2d; the contract is app/ai/memory_writer.py).
 
-**In shadow** until the owner decides on the test (2c): it writes only to its trace (``var/memory_writer.jsonl``),
-never to her memory; the per-turn extractor (services/long_term_memory.py) keeps her memories as before.
+**Her memory's writer** since the switch (2c, the owner's decision after the dry1 / dry2 test, 2026-12-05): what it
+writes is kept (``save``) through the one save path the per-turn pass also has (services/long_term_memory.py
+``keep_fact`` / ``keep_episode`` / ``keep_plan``), in the same transaction that marks its stretch written. The per-turn
+pass keeps only the owner's corrections and disagreements with what she knows, at once.
 
 - **Any stretch.** The writer takes a conversation and a range: an app conversation's messages ``from_sequence`` →
   ``through_sequence``, or a phone conversation's trail entries (their event ids). It doesn't know why a stretch ends
@@ -23,6 +25,9 @@ never to her memory; the per-turn extractor (services/long_term_memory.py) keeps
   time and zone), and on a phone stretch each memory read against ``PHONE_POLICY`` by a check model (fails closed).
 - **The phone trail waits for it** (services/phone_review.py ``prune``): entries go only once the review and the
   writer have both finished with them; a failed write retries from what's kept.
+- **Saved** under the user's memory lock, corrections read once more first; a plan said again revises the one it
+  updates (never a second copy); a disagreement leaves its fact as it was, kept unresolved; what a pending request
+  to let go covers is kept as let go (services/memory_let_go.py).
 - **Trace**: every memory in full (also on real phone chats: the owner's choice, Q15), who it's about and who told
   her as people ids, every source; erasing a person wipes their lines (``erase_trace``).
 """
@@ -568,6 +573,214 @@ def _memory_record(k: W.Kept, stretch: W.Stretch, new_people: dict) -> dict:
     }
 
 
+# --------------------------------------------------------------------------- #
+# Saving (PLAN_PEOPLE_P2.md 2c): through the one save path both writers use (services/long_term_memory.py)
+# --------------------------------------------------------------------------- #
+
+
+def _candidate(k: W.Kept, *, phone: bool):
+    """The writer's memory as the save path takes it. On a phone stretch a plan is kept as a dated fact about them:
+    open plans are her working memory with the owner (follow-ups, what's due), never someone else's on the phone."""
+    from app.schemas.long_term_memory import MemoryCandidate
+
+    m = k.memory
+    return MemoryCandidate(
+        kind="fact" if (m.kind == "plan" and phone) else m.kind, normalized_key=m.key.strip().lower()[:255],
+        content=" ".join(m.content.split())[:1000], importance=m.importance, confidence=m.confidence,
+        attribute=m.attribute, value=m.value, qualifier=m.qualifier, historical=bool(m.historical), time=m.time,
+        user_words=k.words, plan_status=m.plan_status)
+
+
+def _cite_all(record, sources: list[dict]) -> None:
+    """Every message the memory cites, among its sources (newest kept)."""
+    from app.services.long_term_memory import SOURCES_KEPT
+
+    have = list(record.sources or [])
+    for source in sources:
+        if source not in have:
+            have.append(source)
+    record.sources = have[-SOURCES_KEPT:]
+
+
+def _conflict(db: Session, row: MemoryWrite, fact: SemanticMemory, stated: str, message: W.Message) -> bool:
+    """A disagreement kept unresolved (services/memory_conflicts.py): memory never picks a side; her mind is woken
+    once in that conversation. App stretches only (a conflict row cites the owner's app message)."""
+    from sqlalchemy.dialects.postgresql import insert
+
+    from app.db.models import MemoryConflict
+
+    if fact.status != "active" or "app" not in message.source:
+        return False
+    message_id = uuid.UUID(message.source["app"])
+    if fact.source_message_id == message_id:
+        return False  # the same message can't disagree with itself
+    db.execute(insert(MemoryConflict).values(
+        id=uuid.uuid4(), user_id=row.user_id, fact_id=fact.id, fact_revision=fact.revision,
+        known_content=fact.content, stated=" ".join(stated.split())[:300], user_words=" ".join(message.text.split())[:500],
+        source_message_id=message_id, conversation_id=row.conversation_id, memory_job_id=None,
+    ).on_conflict_do_nothing(constraint="uq_memory_conflicts_once"))
+    return True
+
+
+def save(db: Session, row: MemoryWrite, stretch: W.Stretch, checked: W.Checked, kept: list[W.Kept]) -> dict:
+    """Keep what the writer wrote, in the caller's transaction (under the user's memory lock): facts, episodes and
+    plans through the shared save path, each about its person and told by who sent the message its words come from;
+    disagreements kept unresolved before anything is reworded; what a pending request to let go covers kept as let
+    go; requests found in the stretch recorded and matched; disagreements its messages settle closed. Each memory in
+    its own savepoint: one that can't be kept never takes the others. Returns what was kept, by id."""
+    from app.schemas.long_term_memory import EntityMention
+    from app.services import long_term_memory as L
+    from app.services import memory_conflicts, memory_entities, memory_let_go, memory_reconcile
+    from app.services import people as people_service
+
+    user_id = row.user_id
+    refs, known, persons = stretch.refs(), {k.ref: k for k in stretch.known}, stretch.by_person()
+    requests = {r.ref: r for r in stretch.requests}
+    rows = {p.ref: e for p in stretch.people if not p.owner
+            for e in [db.get(MemoryEntity, uuid.UUID(p.entity_id))] if e is not None and e.user_id == user_id}
+    app_ids = [uuid.UUID(m.source["app"]) for m in stretch.messages if "app" in m.source]
+    resolver = memory_entities.Resolver(db, user_id, dict(rows), " ".join(m.text for m in stretch.messages),
+                                        app_ids[0] if app_ids else None)
+    made: dict[str, MemoryEntity | None] = {}
+    out: dict = {"facts": [], "episodes": [], "plans": [], "let_go": [], "conflicts": [], "settled": [],
+                 "requests": [], "skipped": []}
+
+    def person(ref: str) -> tuple[MemoryEntity | None, bool]:
+        """Who a ref is: (None, True) the owner; (row, True) someone; (None, False) no one it can be kept about."""
+        if ref == W.OWNER_REF:
+            return None, True
+        if ref in rows:
+            return rows[ref], True
+        if ref in checked.new_people:
+            if ref not in made:
+                n = checked.new_people[ref]
+                made[ref] = resolver.resolve(EntityMention(kind="person", name=n.name, relation=n.relation))
+            return made[ref], made[ref] is not None
+        return None, False
+
+    def teller(ref: str | None) -> uuid.UUID | None:
+        if ref is None:
+            return None
+        return user_id if ref == W.OWNER_REF else uuid.UUID(persons[ref].entity_id)
+
+    def record_of(ref: str):
+        k = known.get(ref)
+        if k is None:
+            return None
+        model = {"plan": WorkingItem, "episode": EpisodicMemory}.get(k.kind, SemanticMemory)
+        found = db.get(model, uuid.UUID(k.record_id))
+        return found if found is not None and found.user_id == user_id else None
+
+    # Disagreements first: a fact a message here disagrees with is left as it was (never reworded in this write).
+    held: set[uuid.UUID] = set()
+    for c in checked.conflicts:
+        fact = record_of(c["known"]) if c["known"] else None
+        if isinstance(fact, SemanticMemory) and row.conversation_id is not None \
+                and _conflict(db, row, fact, c["stated"], refs[c["refs"][-1]]):
+            held.add(fact.id)
+            out["conflicts"].append(str(fact.id))
+    known_plans = L._known_plans(db, user_id) if not stretch.phone else []
+    revised: list[tuple] = []
+    kept_records: list[tuple[W.Kept, object]] = []
+    for k in kept:
+        label = f"{k.about} {k.memory.key}"
+        entity, ok = person(k.about)
+        if not ok:
+            out["skipped"].append(f"{label}: no one it can be about")
+            continue
+        message = refs[k.grounded_on]
+        message_id = uuid.UUID(message.source["app"]) if "app" in message.source else None
+        candidate = _candidate(k, phone=stretch.phone)
+        key = candidate.normalized_key
+        target = record_of(k.updates) if k.updates else None
+        involved = [e for e in (person(p)[0] for p in k.memory.participants if p not in (k.about, W.OWNER_REF))
+                    if e is not None]
+        try:
+            with db.begin_nested():
+                if candidate.kind == "plan":
+                    record = L.keep_plan(db, user_id, candidate, key, entity, involved, known_plans, message.text,
+                                         message_id, message.at, message.zone,
+                                         same=target if isinstance(target, WorkingItem) else None, words=k.words)
+                    if record is None:
+                        out["skipped"].append(f"{label}: not a plan it could keep or close")
+                        continue
+                    out["plans"].append(str(record.id))
+                elif candidate.kind == "episode":
+                    record = L.keep_episode(
+                        db, user_id, row.conversation_id, candidate, key, entity, involved, message.text, message.at,
+                        message.zone, message_id, told_by=teller(k.told_by), basis=k.basis, source=message.source,
+                        owner_entity=lambda: people_service.owner_entity(db, user_id).id)
+                    _cite_all(record, [refs[r].source for r in k.refs])
+                    out["episodes"].append(str(record.id))
+                else:
+                    whose = entity.id if entity is not None else user_id
+                    existing = target if isinstance(target, SemanticMemory) and target.status == "active" else None
+                    if existing is None:  # the same thing for the same person (never someone else's under the key)
+                        existing = db.scalar(select(SemanticMemory).where(
+                            SemanticMemory.user_id == user_id, SemanticMemory.entity_id == whose,
+                            SemanticMemory.normalized_key == key))
+                    if existing is not None and existing.id in held:
+                        out["skipped"].append(f"{label}: a message here disagrees with it; left as it was")
+                        continue
+                    if existing is not None and (existing.let_go_at is not None or existing.status != "active"):
+                        out["skipped"].append(f"{label}: what it would change was let go or is gone")
+                        continue
+                    record, change = L.keep_fact(
+                        db, user_id, row.conversation_id, candidate, existing.normalized_key if existing else key,
+                        entity, existing, message.text, message.at, message.zone, message_id,
+                        told_by=teller(k.told_by), basis=k.basis, source=message.source,
+                        corrects=lambda _before, _after, m=k.memory: bool(m.corrects))
+                    _cite_all(record, [refs[r].source for r in k.refs])
+                    if change is not None:
+                        revised.append((change, message_id))
+                    out["facts"].append(str(record.id))
+                if k.covered_by in requests:
+                    asked = db.get(MemoryLetGoRequest, uuid.UUID(requests[k.covered_by].request_id))
+                    if asked is not None and memory_let_go.allowed(db, user_id, asked.asked_by, record):
+                        memory_let_go.mark(record, by=asked.asked_by, source=asked.source)
+                        memory_let_go.matched(asked, [record])
+                        out["let_go"].append(str(record.id))
+                db.flush()
+                kept_records.append((k, record))
+        except Exception as exc:  # noqa: BLE001 - one memory that can't be kept never takes the others
+            log.warning("memory writer: %s not kept: %s", label, exc)
+            out["skipped"].append(f"{label}: {type(exc).__name__}")
+    # A disagreement inside the stretch ("Lisbon" early, "Porto" later): kept unresolved against what was kept from
+    # its earlier words, if anything was.
+    for c in checked.conflicts:
+        if c["known"] or row.conversation_id is None:
+            continue
+        earlier, later = set(c["refs"][:-1]), refs[c["refs"][-1]]
+        for k, record in kept_records:
+            if isinstance(record, SemanticMemory) and k.about == c["about"] and earlier & set(k.refs) \
+                    and _conflict(db, row, record, c["stated"], later):
+                out["conflicts"].append(str(record.id))
+                break
+    for (fact, old_content, old_revision), message_id in revised:
+        # The revision answers any disagreement with the version it replaced; what relies on it is rechecked.
+        memory_conflicts.settle(db, fact, "fact_changed", message_id=message_id)
+        if message_id is not None:
+            memory_reconcile.queue(db, fact=fact, old_content=old_content, old_revision=old_revision,
+                                   message_id=message_id, job_id=None)
+    changed = {fact.id for (fact, _c, _r), _m in revised}
+    for ref in checked.settled:
+        fact = record_of(ref)
+        if isinstance(fact, SemanticMemory) and fact.id not in changed and fact.id not in held \
+                and fact.status == "active":
+            memory_conflicts.settle(db, fact, "known_confirmed", message_id=app_ids[-1] if app_ids else None)
+            out["settled"].append(str(fact.id))
+    for asked in checked.let_go:
+        # A request in the stretch she didn't act on in the moment (or did: the same source is one row).
+        who = teller(asked["asked_by"])
+        covers = [r for r in (record_of(c) for c in asked["covers"]) if r is not None]
+        request, let = memory_let_go.request(db, user_id, asked_by=who, words=asked["words"], about=asked["about"],
+                                             source=refs[asked["said_in"]].source, covers=covers or None)
+        out["requests"].append(str(request.id))
+        out["let_go"] += [str(r.id) for r in let]
+    db.flush()
+    return out
+
+
 def _entities(stretch: W.Stretch) -> list[str]:
     return sorted({p.entity_id for p in stretch.people})
 
@@ -583,7 +796,7 @@ def write(db: Session, write_id: uuid.UUID, *, model=_model, policy=_policy, now
         return {}
     row, token = leased
     record: dict = {"at": now.isoformat(), "user_id": str(row.user_id), "write_id": str(row.id),
-                    "attempt": row.attempts, "shadow": True}
+                    "attempt": row.attempts, "shadow": False}
     if row.conversation_id is not None:
         record.update(where={"app": str(row.conversation_id)}, range=[row.from_sequence, row.through_sequence])
     else:
@@ -611,15 +824,28 @@ def write(db: Session, write_id: uuid.UUID, *, model=_model, policy=_policy, now
                 db, row.user_id, stretch.messages[0].at, [uuid.UUID(m.source["app"]) for m in stretch.messages])
             checked = W.check(writing, stretch, corrections=again)
             kept, refused = (_passing(checked.kept, policy) if stretch.phone else (checked.kept, []))
+            # Saved under the user's memory lock, the owner's corrections read once more: one applied while the
+            # model or the policy check ran is honoured, and none can land between this read and the commit.
+            db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"memory:{row.user_id}"))))
+            if not stretch.phone:
+                fresh = corrections(db, row.user_id, stretch.messages[0].at,
+                                    [uuid.UUID(m.source["app"]) for m in stretch.messages])
+                late = [k for k in kept if W._corrected(k.memory, fresh)]
+                checked.dropped += [f"{k.about} {k.memory.key}: a correction made while it wrote" for k in late]
+                kept = [k for k in kept if k not in late]
             memories = [_memory_record(k, stretch, checked.new_people) for k in kept]
+            saved = save(db, row, stretch, checked, kept)
             record.update(
                 memories=memories, new_people={r: n.model_dump() for r, n in checked.new_people.items()},
                 let_go=checked.let_go, conflicts=checked.conflicts, settled=[
                     {"ref": s, "record_id": next(k.record_id for k in stretch.known if k.ref == s)}
                     for s in checked.settled],
-                same_person=checked.links, dropped=checked.dropped, adjusted=checked.adjusted, policy=refused)
+                same_person=checked.links, dropped=checked.dropped, adjusted=checked.adjusted, policy=refused,
+                saved=saved)
             result = {"memories": len(memories), "let_go": len(checked.let_go), "conflicts": len(checked.conflicts),
-                      "dropped": len(checked.dropped), "refused": len(refused)}
+                      "dropped": len(checked.dropped), "refused": len(refused),
+                      "kept": {k: len(v) for k, v in saved.items() if k != "skipped"},
+                      "skipped": len(saved["skipped"])}
     except Exception as exc:  # noqa: BLE001 - retried, then failed and shown
         db.rollback()
         error = f"{type(exc).__name__}: {str(exc)[:500]}"

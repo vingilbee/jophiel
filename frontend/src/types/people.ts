@@ -23,3 +23,14 @@ export interface PersonLink {
   undone_at: string | null
   undone_reason: string | null
 }
+
+/** Someone she knows besides you (backend people.everyone). */
+export interface KnownPerson {
+  id: string
+  text: string
+  /** talked: writes to you on the phone; heard: only talked about. */
+  how: 'talked' | 'heard'
+  phone: boolean
+  /** What she keeps about them or that they told her. */
+  memories: number
+}
