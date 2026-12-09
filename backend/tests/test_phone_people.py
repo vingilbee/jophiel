@@ -298,7 +298,7 @@ def test_a_reply_sent_through_the_phone_is_recorded_and_settled(channel, monkeyp
 
     monkeypatch.setattr(phone_reply_check, "_judge", lambda system, user: {"send": True})
     report(channel, RINA_DM)
-    action, *_ = tools.build_phone_tools(channel.user, channel.conversation, request="tell Rina hi")
+    action, *_ = tools.build_phone_tools(channel.user, channel.conversation, )
     with channel.client.websocket_connect("/api/chat/ws", headers=headers(channel.token)) as ws:
         receive(ws, "history")
         wait_for_phone(channel.user)

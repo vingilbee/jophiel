@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     CaptureGap, ChatMessage, Conversation, CoordinatorWork, DecisionAttempt, DecisionExecution, DesktopSession,
     GameExperience, MemoryEvent, MemoryJob, MindThought, Observation,
-    ObservationSource, PhoneActivity, PhoneContactBoundary, PhoneConversation,
+    ObservationSource, PhoneActivity, PhoneConversation,
     PhoneOutbound, PhonePerson, PushDelivery, SemanticMemory, WorkingItem,
 )
 from app.services.heard import heard_text
@@ -394,17 +394,21 @@ def _phone(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
         PhoneConversation.conversation_id.in_([o.conversation_id for o in sent if o.conversation_id] or [""])))}
     people = db.scalars(select(PhonePerson).where(PhonePerson.user_id == user_id)
                         .order_by(PhonePerson.last_seen_at.desc()).limit(LIMIT)).all()
-    space = db.scalars(select(PhoneContactBoundary).where(PhoneContactBoundary.user_id == user_id,
-                                                          PhoneContactBoundary.lifted_at.is_(None))
-                       .order_by(PhoneContactBoundary.created_at.desc()).limit(LIMIT)).all()
-    person_ids = {o.person_id for o in sent} | {b.person_id for b in space}
+    # Requests for space are memories now (PLAN_PEOPLE_P3.md): about the person, always shown with them.
+    space = db.scalars(select(SemanticMemory).where(
+        SemanticMemory.user_id == user_id, SemanticMemory.always_shown.is_(True), SemanticMemory.status == "active",
+        SemanticMemory.let_go_at.is_(None)).order_by(SemanticMemory.created_at.desc()).limit(LIMIT)).all()
+    by_entity = {p.entity_id: p for p in db.scalars(select(PhonePerson).where(
+        PhonePerson.entity_id.in_([m.entity_id for m in space if m.entity_id] or [uuid.uuid4()])))}
+    person_ids = {o.person_id for o in sent}
     known = {p.id: p for p in people}
     known.update({p.id: p for p in db.scalars(select(PhonePerson).where(
         PhonePerson.id.in_([i for i in person_ids if i is not None and i not in known] or [uuid.uuid4()])))})
     from app.services import phone_review
-    conv_titles = {c.id: c.title for c in db.scalars(select(PhoneConversation).where(
-        PhoneConversation.id.in_([b.conversation_id for b in space]
-                                 or [uuid.uuid4()])))}
+    said_in = {m.id: next((src.get("phone") for src in m.sources or [] if src.get("phone")), None) for m in space}
+    conv_titles = {c.conversation_id: c.title for c in db.scalars(select(PhoneConversation).where(
+        PhoneConversation.user_id == user_id,
+        PhoneConversation.conversation_id.in_([c for c in said_in.values() if c] or [""])))}
     actions = db.scalars(select(PhoneActivity).join(Conversation, Conversation.id == PhoneActivity.conversation_id)
                          .where(Conversation.user_id == user_id)
                          .order_by(PhoneActivity.created_at.desc()).limit(LIMIT)).all()
@@ -424,9 +428,9 @@ def _phone(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
                     "at": _iso(p.last_seen_at),
                     "notes": [_clip(line, 400) for line in phone_review.note_lines(db, user_id, p.id)]}
                    for p in people],
-        "space": [{"id": str(b.id), "at": _iso(b.created_at), "person": _person_name(known.get(b.person_id)),
-                   "conversation": conv_titles.get(b.conversation_id), "scope": b.scope, "topic": _clip(b.topic, 160),
-                   "words": _clip(b.words, 300)} for b in space],
+        "space": [{"id": str(m.id), "at": _iso(m.created_at), "person": _person_name(by_entity.get(m.entity_id)),
+                   "conversation": conv_titles.get(said_in.get(m.id)), "scope": "memory", "topic": None,
+                   "words": _clip(m.content, 300)} for m in space],
         "actions": [{"id": str(a.id), "at": _iso(a.created_at), "text": _clip(a.content, 300)} for a in actions],
         "pushes": [{"id": str(r.id), "at": _iso(r.finished_at or r.queued_at), "kind": r.kind, "status": r.status,
                     "attempts": r.attempts, "error": _clip(r.last_error, 200)} for r in pushes],

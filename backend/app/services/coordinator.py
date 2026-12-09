@@ -688,10 +688,12 @@ def schedule_wake(db, *, user_id: uuid.UUID, conversation_id: uuid.UUID, about: 
     return row
 
 
-def promise_wake(db, ev, entry, *, reason: str | None = None) -> CoordinatorWork:
+def promise_wake(db, ev, entry, *, reason: str | None = None, phone_follow_up: dict | None = None) -> CoordinatorWork:
     """The durable wake a timed promise of hers needs, at its due time, in the evaluation's conversation: one per
     promise (an existing live one for the item is moved, never doubled). ``ev``: the evaluation that kept or changed
-    it (``mind_turn.Evaluation``). The caller commits, with the promise, so they are kept together."""
+    it (``mind_turn.Evaluation``). ``phone_follow_up``: a promise to someone on the phone comes due as a follow-up
+    with them in their conversation (services/person_promises.py), so the words that keep it can reach them. The
+    caller commits, with the promise, so they are kept together."""
     if entry.due_at is None:
         raise ValueError("it has no time")
     if ev is None or ev.conversation_id is None:
@@ -701,7 +703,7 @@ def promise_wake(db, ev, entry, *, reason: str | None = None) -> CoordinatorWork
         item_id=entry.id, origin=f"turn:{ev.request_id}", zone=ev.zone, channel=ev.channel,
         channel_identity_id=ev.channel_identity_id, asked_by="user",
         origin_message=ev.trigger_message_id if not ev.is_wake else None, reason=reason,
-        third_party=ev.third_party)
+        third_party=ev.third_party, phone_follow_up=phone_follow_up)
 
 
 MAX_REARMS = 6  # how often a promise's wake comes back after attempts that weren't delivered: then it waits for her

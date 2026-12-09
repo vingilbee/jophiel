@@ -40,12 +40,14 @@ async def _run(fn: Callable[..., str], user_id: uuid.UUID, kind: str) -> str:
 
 
 def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = None,
-                       background: bool = False, wake: bool = False, evaluation=None) -> list[BaseTool]:
+                       background: bool = False, wake: bool = False, evaluation=None,
+                       phone_scope: str | None = None) -> list[BaseTool]:
     """Memory tools for one evaluation. ``message_id``: the user's message being answered (the evidence
     for what these keep). ``background``: a game-event turn: only her own intentions. ``wake``: her mind woke
     without a user message: a promise of hers she keeps in this evaluation can be marked fulfilled. ``evaluation``:
     the evaluation of her mind (``mind_turn.Evaluation``): a promise of hers marked fulfilled is noted on it and
-    closed only with her delivered words (workers/chat.py); a timed promise's wake is kept in its conversation."""
+    closed only with her delivered words (workers/chat.py); a timed promise's wake is kept in its conversation.
+    ``phone_scope``: a wake that can write to someone on the phone (its conversation: where a link is kept)."""
     source = Source("message", message_id) if message_id is not None else None
 
     def relying(db, entry, relies_on: list[str] | None) -> str:
@@ -119,7 +121,24 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
             out["ended"] = work.status
         return out
 
-    def timed(db, entry, *, moving: bool) -> str:
+    def whom(db, person: str | None) -> tuple[uuid.UUID | None, dict | None]:
+        """Who a new item is with (PLAN_PEOPLE_P3.md): the person she names, else the one she'd answer on a phone
+        wake, else the owner (None). With the phone follow-up that reaches them, when it's the one she'd answer."""
+        from app.services import people, person_promises
+
+        here, follow_up = person_promises.with_whom(db, evaluation)
+        if not (person or "").strip():
+            return here, follow_up
+        found = people.resolve(db, user_id, person)
+        if len(found) != 1:
+            raise MemoryError("invalid", f'no one you know is called "{person}"' if not found else
+                              f'{len(found)} people match "{person}": ' + "; ".join(w.text() for w in found[:5]))
+        entity = found[0].id
+        if entity == user_id:
+            return None, None
+        return entity, follow_up if entity == here else None
+
+    def timed(db, entry, *, moving: bool, follow_up: dict | None = None) -> str:
         """A timed promise of hers gets its durable wake in the same transaction; a time without one is said."""
         from app.ai.mind import when as W
         from app.services import coordinator
@@ -127,7 +146,8 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
         if entry.due_at is None or entry.owner != "columbina":
             return ""
         try:
-            row = coordinator.promise_wake(db, evaluation, entry, reason="the promise's time changed" if moving else None)
+            row = coordinator.promise_wake(db, evaluation, entry, reason="the promise's time changed" if moving else None,
+                                           phone_follow_up=follow_up)
         except ValueError as exc:
             return f" No wake could be kept for its time ({exc}): don't tell them you'll come back on your own."
         if evaluation is not None:
@@ -196,12 +216,15 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
     async def note_commitment(what: str, who_owes: Literal["columbina", "user"] = "columbina",
                               at: str | None = None, in_seconds: int | None = None, when: str | None = None,
                               awaits: str | None = None, done_when: str | None = None,
-                              relies_on: list[str] | None = None) -> str:
-        """Keep a promise in your memory, once: something you agreed to do for the user ("I'll remind you about
-        the dentist at 3"), or something the user promised you ("I'll show you the base tomorrow"). Not for your
-        own plans to yourself: those are intentions. Not for remembering what the user told you ("remember that
+                              relies_on: list[str] | None = None, person: str | None = None) -> str:
+        """Keep a promise in your memory, once: something you agreed to do for someone ("I'll remind you about
+        the dentist at 3"), or something they promised you ("I'll show you the base tomorrow"). Not for your
+        own plans to yourself: those are intentions. Not for remembering what they told you ("remember that
         Leo hates cilantro"): that's kept on its own. A promise already kept that they clarify or move: change
         it with change_promise, never a second one.
+
+        person: who it's with, when it isn't who you're talking with now (a name, or a handle you were shown).
+        A promise to someone on the phone is kept only by words that reach them in their chat.
 
         When it's owed, only what was said:
           at: an exact time ("YYYY-MM-DD HH:MM" their local time, "HH:MM" today, or with a UTC offset), or
@@ -214,11 +237,14 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
         """
         def do(db) -> str:
             due = when_of(at, in_seconds)
+            person_id, follow_up = whom(db, person)
             entry = memory_manager.note_commitment(db, user_id, what, owner=who_owes, due_at=due, source=source,
-                                                   done_when=done_when, trigger=condition(db, when, awaits))
+                                                   done_when=done_when, trigger=condition(db, when, awaits),
+                                                   person_id=person_id)
             if evaluation is not None and who_owes == "columbina":
                 evaluation.promises.append(entry.id)
-            return (f'Kept: promise [{memory_manager.ref(entry)}] "{entry.text}".' + timed(db, entry, moving=False)
+            return (f'Kept: promise [{memory_manager.ref(entry)}] "{entry.text}".'
+                    + timed(db, entry, moving=False, follow_up=follow_up)
                     + relying(db, entry, relies_on) + also_open(db, entry))
         return await _run(do, user_id, "commitment")
 
@@ -250,12 +276,14 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
         return await _run(do, user_id, "commitment")
 
     @tool
-    async def note_intention(what: str, relies_on: list[str] | None = None) -> str:
+    async def note_intention(what: str, relies_on: list[str] | None = None, person: str | None = None) -> str:
         """Keep something you mean to do yourself, not promised to anyone ("look into that cave
         later", "ask how the interview went"). It lapses on its own after a while if you don't.
-        relies_on: the ids in brackets of facts (fact:...) it only makes sense while they hold."""
+        relies_on: the ids in brackets of facts (fact:...) it only makes sense while they hold.
+        person: who it's with, when it isn't who you're talking with now (a name, or a handle you were shown)."""
         def do(db) -> str:
-            entry = memory_manager.note_intention(db, user_id, what, source=source)
+            entry = memory_manager.note_intention(db, user_id, what, source=source,
+                                                  person_id=whom(db, person)[0])
             return f'Kept: intention [{memory_manager.ref(entry)}] "{entry.text}".' + relying(db, entry, relies_on)
         return await _run(do, user_id, "intention")
 
@@ -271,7 +299,7 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
         def do(db) -> str:
             entry = memory_manager.add_item(db, user_id, kind="question", text_=question, owner=asked_by,
                                             epistemic="reported" if asked_by == "user" else "inferred",
-                                            source=source)
+                                            source=source, person_id=whom(db, None)[0])
             if asked_by == "columbina" and asking_now and evaluation is not None:
                 # Asked in what she says now: it waits on their answer once those words are delivered, and isn't
                 # handed back to her as a follow-up. One saved for later stays eligible for one (open_questions).
@@ -304,4 +332,4 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
     from app.ai.tools.memory.people import build_link_tools
 
     return [set_goal, update_item, note_commitment, change_promise, note_intention, note_question, switch_context,
-            *build_link_tools(user_id, message_id=message_id)]
+            *build_link_tools(user_id, message_id=message_id, phone_scope=phone_scope)]

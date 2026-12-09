@@ -121,10 +121,9 @@ class Evaluation:
 
     @property
     def phone_scope(self) -> str | None:
-        """The phone conversation (the phone's opaque id) this wake may write to, when it may write to one: the
-        evaluation is then kept to it (docs/PHONE_AFFINITY_PRIVACY_PLAN.md step 3): its inputs are that
-        conversation, the people in it and her relationship with them, never the user's chat, memory or another
-        conversation, so nothing of theirs can reach what she drafts there."""
+        """The phone conversation (the phone's opaque id) this wake may write to, when it may write to one. Her
+        moment is that conversation and the person she'd answer (services/mind_phone_scope.py); her memory is open
+        as anywhere (PLAN_PEOPLE_P3.md: information open, control closed); accounts and devices stay closed."""
         if self.phone_follow_up is not None:
             return self.phone_follow_up["conversation_id"]
         targets = self.reply_targets
@@ -166,8 +165,6 @@ class Evaluation:
 
     def state(self) -> str | None:
         """What is under way and what she set to come back to (read fresh; never from process memory)."""
-        if self.phone_scope is not None:
-            return None  # her other threads are the user's: not beside someone else's conversation
         try:
             with SessionLocal() as db:
                 return _state(db, self)
@@ -341,6 +338,10 @@ def _situation(db, ev: Evaluation, now: datetime) -> str:
     notifications = _notifications(ev, now)
     if notifications:
         lines += ["", *notifications]
+    if not ev.is_wake:
+        # Recall by who comes up (PLAN_PEOPLE_P3.md): someone they name, with what she remembers of them.
+        from app.services import who_comes_up
+        lines += who_comes_up.section(db, ev.user_id, ev.message)
     lines.append("")
     lines.append("EVENT")
     if not ev.is_wake:
@@ -597,17 +598,14 @@ def prepare_wake(*, job: ChatJob, info: dict[str, Any], user_name: str | None = 
                     reason=info.get("reason") or "work_result", trigger_message_id=latest,
                     channel=payload.get("channel", "web"), voice=False, zone=payload.get("zone"),
                     channel_identity_id=payload.get("channel_identity_id"), user_name=user_name, wake=info)
-    if ev.phone_scope is not None:
-        # Kept to one phone conversation: memory isn't searched and the user's lessons aren't read (nothing of
-        # theirs beside someone else's words); what she needs of that conversation is in "Now".
-        ev.conversation_sequence = _safely(lambda: _sequence(ev.conversation_id), None)
-        ev.memory_status, ev.lessons_note = "not_searched", "kept to one phone conversation"
-        _capture(ev, job.attempts)
-        ev.timings["prepare_ms"] = round((time.monotonic() - ev.started) * 1000)
-        return ev
     r, inp = info.get("result") or {}, info.get("input") or {}
     about = " ".join(filter(None, (inp.get("about"), inp.get("think_about"), r.get("question"),
                                    r.get("conclusion"))))[:600]
+    if ev.phone_scope is not None:
+        # Someone on the phone (PLAN_PEOPLE_P3.md): memory is searched with what was said there, so who comes up
+        # (named there, or the person she'd answer) is recalled as anywhere.
+        from app.services import mind_phone_scope
+        about = " ".join(filter(None, (about, _safely(lambda: mind_phone_scope.said_there(ev), ""))))[-2000:]
     _gather(ev, about, job.attempts, ev.started)
     return ev
 

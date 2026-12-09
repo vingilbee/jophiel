@@ -200,10 +200,25 @@ pass (`long_term_memory._extract`, `TurnCheck`) keeps only the owner's correctio
 "Forget that" is letting go (`services/memory_let_go.py`, her `let_go` tool on reply turns and on phone-scoped wakes,
 their words checked against their own message): kept, out of per-turn recall unless their words bring it up (then
 marked), out of working memory, follow-ups, KNOWN and `what_i_know`; the owner's request covers anything, someone
-else's only what they told her (links on `owner` / `seen` only), plans only the owner's. A phone audience hears back
-only what it has seen (`phone_reply_check.remembered`: this conversation's, and in a direct chat what the recipient told
-her; read by the outgoing check and her phone moment). System page Learning part: people she knows, erase one
-(`GET /api/memory/everyone`, `DELETE /api/memory/people/{id}` takes someone only heard of too, never the owner).
+else's only what they told her (links on `owner` / `seen` only), plans only the owner's. System page Learning part:
+people she knows, erase one (`GET /api/memory/everyone`, `DELETE /api/memory/people/{id}` takes someone only heard of
+too, never the owner).
+Her mind knows who she's with (2026-12-09, `PLAN_PEOPLE_P3.md`): migration `d9f3b6a1e4c7` (`working_items.person_id`,
+backfilled to the owner and filled on insert; `semantic_memories.always_shown`; unlifted requests for space become
+memories of that person; `phone_disclosures` and `phone_contact_boundaries` dropped, not reversible in data). Information
+is open, control is closed: a phone wake has her recall, working memory, notes and memory tools (`let_go`, links,
+`note_commitment`…; not `think_it_over`), never accounts, devices or phone hands. The only check left on a message to
+someone else is codes (`services/phone_reply_check.py`: one-time codes, reset / sign-in links, PINs; her draft alone,
+a model with a written policy, fails closed); `phone_authority.py`, grants and `remembered` are gone, and the phone
+reviewer and memory writer keep what's about the owner too. A request for space is a memory she keeps
+(`note_request_for_space`, `always_shown`: shown whenever she's with them); no code blocks a follow-up. Promises per
+person (`services/person_promises.py`): `note_commitment` / `note_intention` / `come_back_to` take a person (on a phone
+wake, the one she'd answer, bound to that conversation); one to someone on the phone is kept only by a reply the phone
+took there (`reply_notification`'s `on_sent`, the promise check), never by her words to the owner. Who comes up
+(`services/who_comes_up.py`): the person she's with plus anyone a message names, their memories and notes in her
+moment. Her prompts name people (`app/ai/naming.py`): "the user" reads as the owner by name ("your owner" without one)
+in the prompt and her tools' descriptions; app chat "You're speaking with {owner}", phone "This is {owner}'s phone.
+You're writing to {person}…". System page: each person's memories (`GET /api/memory/people/{id}/memories`).
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -426,14 +441,14 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   phone_actions.py (one-shot actions on the phone: socket or push, lines in the chat) +
                        #   phone_people.py (people she meets on the phone: persons, conversations, default affinity,
                        #   her replies and their echoes, read_person) +
-                       #   phone_relationships.py (B2: her readings of exchanges, shadow relationship proposals,
-                       #   requests for space, authorized details, the learner's view of a phone exchange, review) +
-                       #   phone_reply_check.py (B2: a check model reads her reply to someone else against a policy and only that
-                       #   conversation's material before it goes out; fails closed; owner-asked messages too) +
-                       #   phone_authority.py (privacy plan 1-2: grants verified against the user's own message; every phone
-                       #   read or action on an owner turn bound to what their message asked, before the first call) +
-                       #   mind_phone_scope.py (privacy plan 3-4: a wake that can write to someone reads only that conversation,
-                       #   the person's relationship record and boundaries; nothing of the user's) +
+                       #   phone_relationships.py (reading a conversation, requests for space kept as memories
+                       #   (always shown with them), a person's record and review) +
+                       #   phone_reply_check.py (P3: the codes check: a model reads her draft alone for one-time codes,
+                       #   reset / sign-in links and PINs before it goes to anyone; fails closed) +
+                       #   mind_phone_scope.py (a wake that can write to someone: that conversation, who she's with and
+                       #   what she knows of them, who comes up; bound to that one conversation) +
+                       #   person_promises.py (P3: who a promise is with; one to someone on the phone kept by a reply
+                       #   there) + who_comes_up.py (P3: the person she's with and anyone named, their memories) +
                        #   phone_replies.py (B3: her own replies there: the messages that woke her bound at the tick,
                        #   follow-ups by stable ids, the checked send rechecked at the send point, claimed once) +
                        #   mind_desktop.py (her hands' actions on her desktop as a source of her background mind: a
@@ -610,17 +625,16 @@ Each line is the rule you need while coding. The detail lives in the module docs
 
 **Product rules**
 - **Always on (2026-10-28, the user's decision):** no feature flags for her own parts. Flags remain only for outside setup or behaviour choices.
-- **People on the phone (B2, 2026-11-22; 2026-11-30):** what she knows of someone comes only from looking back over
-  chats they were in (`services/phone_review.py`); requests for space are active at once. Her mind writes replies to others
-  herself; a check model (`services/phone_reply_check.py`) reads each against a written policy and only that
-  conversation's material before it goes out (and messages the user asks her to send, with their request). No
-  content rule in code.
-- **Phone privacy (2026-11-23):** someone who can put words on the user's
-  screen never gains control of their phone. A grant stands only on the user's own recorded message (verified, and
-  its source checked on every read); on owner turns there is no operation check (removed 2026-11-24, the user's
-  decision: her judgement of what they asked; messages to other people still pass the outgoing check); a wake that can write to someone (and the phone moment before it) holds one
-  conversation and nothing of the user's; a request for space stops her follow-ups; tools' model runs never stream
-  (`agent.invoke_private`, `chat._her_words`). Checks log to `var/phone_checks.jsonl`.
+- **People on the phone (B2, 2026-11-22; rewritten 2026-12-09, P3):** what she knows of someone comes from looking
+  back over chats they were in (`services/phone_review.py`, the memory writer) and from everything else she remembers:
+  information is open. Her mind writes replies to others herself; the only check before one goes out is codes
+  (`services/phone_reply_check.py`: her draft alone, fails closed). A request for space is a memory of hers, never a
+  block in code. No content rule in code.
+- **Phone control (2026-11-23; rewritten 2026-12-09, P3):** nobody uses the owner's phone through her. Someone who
+  can put words on their screen never gains control of it: a wake that can write to someone has no accounts, devices
+  or phone hands, and replies only in the conversation it's bound to; on owner turns there is no operation check (the
+  user's decision, 2026-11-24); tools' model runs never stream (`agent.invoke_private`, `chat._her_words`). Checks log
+  to `var/phone_checks.jsonl`.
 - **Her own replies on the phone (B3, 2026-11-22):** no backend flag; the phone's Messages switch must be reported
   on (unknown = paused). Only to an exchange the wake is bound to (the message that woke her, or a follow-up's
   same person and conversation), through `services/phone_replies.py` only; never on a plain own turn.

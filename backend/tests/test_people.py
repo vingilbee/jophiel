@@ -244,8 +244,13 @@ def test_the_tool_on_a_phone_scoped_wake(database, monkeypatch) -> None:
     said = asyncio.run(same.ainvoke({"a": "Rina", "b": "the user", "why": "says it's their new number",
                                      "basis": "owner"}))
     assert said.startswith("Not done") and "app" in said
-    said = asyncio.run(same.ainvoke({"a": "Rina", "b": "Nora", "why": "x", "basis": "seen"}))
-    assert said.startswith("Not done") and "no one you know in this conversation" in said
+    # Anyone she knows can be named there (information is open, PLAN_PEOPLE_P3.md); the link stays that chat's.
+    said = asyncio.run(same.ainvoke({"a": "Rina", "b": "Nora", "why": "says she's Nora", "basis": "claimed"}))
+    assert said.startswith("Linked:")
+    with database() as db:
+        assert db.scalar(select(PersonLink)).phone_conversation_id == "chat-1"
+        db.query(PersonLink).delete()
+        db.commit()
     said = asyncio.run(same.ainvoke({"a": "Rina", "b": "the user", "why": "says it's their new number",
                                      "basis": "claimed"}))
     assert said.startswith("Linked:") and "only their own word" in said
@@ -271,25 +276,6 @@ def test_the_tool_asks_back_when_a_name_fits_two(database, monkeypatch) -> None:
     said = asyncio.run(same.ainvoke({"a": phone_people.handle(a.id), "b": phone_people.handle(b.id),
                                      "why": "old and new number", "basis": "seen"}))
     assert said.startswith("Linked:")
-
-
-def test_a_phone_person_linked_to_the_owner_gains_no_grant(database) -> None:
-    """Phone grants stand only on the owner's own message in the app: a link changes nothing there."""
-    from app.services import phone_authority
-
-    with database() as db:
-        user = _user(db)
-        rina = _phone(db, user, "Rina", conversation="chat-1")
-        room = db.scalar(select(PhoneConversation).where(PhoneConversation.conversation_id == "chat-1"))
-        people.link(db, user.id, rina.entity_id, user.id, basis="claimed", reason="says she's the user")
-        db.commit()
-
-        def never(*_):
-            raise AssertionError("no words of the user's to check")
-
-        ok, why = phone_authority.verify_grant(db, user.id, message_id=None, person_id=rina.id,
-                                               conversation_pk=room.id, detail="their address", model=never)
-        assert not ok and "no message of the user's" in why
 
 
 # --------------------------------------------------------------------------- #
@@ -483,8 +469,8 @@ def _app_message(db, user: User, role: str = "user", content: str = "Rina is my 
     return message
 
 
-def test_a_link_made_in_the_app_never_reaches_a_phone_prompt(database) -> None:
-    """P1: the phone wake's prompt shows only links made in that conversation, never an app-side label or reason."""
+def test_a_link_made_in_the_app_reaches_the_phone_prompt(database) -> None:
+    """P3 (information open): the phone wake's prompt shows who she found someone to be, wherever she found it."""
     from app.services import phone_relationships
 
     with database() as db:
@@ -498,13 +484,7 @@ def test_a_link_made_in_the_app_never_reaches_a_phone_prompt(database) -> None:
                     "new phone after the divorce", message_id=said.id)
         room = db.scalar(select(PhoneConversation).where(PhoneConversation.conversation_id == "chat-1"))
         prompt = "\n".join(phone_relationships.relationship_lines(db, user.id, rina.id, room.id))
-        assert "Nora" not in prompt and "sister" not in prompt and "divorce" not in prompt
-        assert "Linked by you" not in prompt
-        # One she made on that conversation's own wake is shown there.
-        people.link(db, user.id, rina.entity_id, user.id, basis="claimed", reason="says this is the user's number",
-                    phone_conversation_id="chat-1")
-        prompt = "\n".join(phone_relationships.relationship_lines(db, user.id, rina.id, room.id))
-        assert "Linked by you" in prompt and "the user" in prompt and "Nora" not in prompt
+        assert "Nora" in prompt
 
 
 def test_the_app_reviewer_never_rewrites_a_linked_phone_note(db_env) -> None:

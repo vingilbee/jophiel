@@ -252,7 +252,7 @@ def test_standing_prompt_first_and_the_moment_right_before_the_message():
     assert [type(m).__name__ for m in messages] == ["SystemMessage", "HumanMessage", "AIMessage",
                                                     "SystemMessage", "HumanMessage"]
     standing, moment = messages[0].content, messages[3].content
-    assert "You are Jophiel" in standing and "You are speaking with Sam." in standing
+    assert "You are Jophiel" in standing and "You're speaking with Sam." in standing
     for volatile in ("Tuesday 14:02", "Eyes: closed", "a goal"):
         assert volatile not in standing and volatile in moment
     assert isinstance(messages[-1], HumanMessage) and messages[-1].content == "second"

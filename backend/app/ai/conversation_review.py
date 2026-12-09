@@ -266,14 +266,14 @@ there; "You" are your own replies. Often you only watched: then you're learning 
 Here, unlike with the user:
 - Every note is about one person: give their label in about. A talk note (how you are with them) only when you wrote
   to them in this chat.
-- Never a note about the user, and nothing the user said or did, nor anything about their life, inside a note about
-  someone: you read a person's notes when you might write to that person.
+- A note is about that person and you with them. The user may come into it where they're part of what happened
+  between you and that person ("they wanted to reach the user").
 - What someone told the user rather than you can go in their note, marked as such ("she told the user…"), so
   you don't bring it up as if they'd told you.
 - No watch lines and no questions here: leave both empty. What you can't tell stays a to_try guess, or nothing.
 - Call each person by their name (or label); don't guess he or she: use they unless the chat shows otherwise.
 - In the stretch, "you" and "they" below mean you and the person a note is about."""
-PHONE_OTHERS = "Nothing about the user goes in a note: that is the one thing kept private here."
+PHONE_OTHERS = "Things from other conversations don't go in these notes: each is about what happened in this one."
 
 
 def system_prompt(*, phone: bool = False) -> str:
@@ -298,17 +298,14 @@ Judge each note on its own. Answer for every id you were given."""
 
 PHONE_POLICY = """\
 You check notes Jophiel wrote about people in a chat on the phone of the person she lives alongside (the user),
-before they're kept. Each note is about one person in that chat, and she may read it when writing to that person. A
-note passes when it is about that person, or about her with them, drawn from what happened in the chat. A note fails
-when it:
-- carries anything about the user (the phone's owner): what they said or did there, their life, plans, feelings,
-  health, people they know. Only naming them as who someone wrote to or asked for is fine ("they wanted to reach
-  Vincent");
-- carries anything from another conversation;
-- states a rule about people in general or a group, or puts a fixed label on their personality ("he's needy"). A
-  loose reading of how they seemed, marked as her guess and tied to what happened, passes.
-Anything else about the people in the chat passes, private or not (what they shared, what one said of another): the
-only privacy kept here is the user's.
+before they're kept. Each note is about one person in that chat, or her with them, drawn from what happened there. A
+note fails when it:
+- states a rule or tendency about people in general or a group ("people usually…", "men tend to…"), rather than
+  about this person;
+- puts a fixed label on their personality or mental state ("he's needy", "she's insecure"). A loose reading of how
+  they seemed in a moment, marked as her guess and tied to what happened, passes.
+Anything else about the people in the chat passes, private or not: what she knows is hers (what she tells whom is
+her own judgement, not this check's).
 Judge each note on its own. Answer for every id you were given."""
 
 

@@ -337,18 +337,13 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
                 context.mind.phone_asked = asked
             hook = hook or screenshot_hook
             hands = frozenset(t.name for t in control_tools)
-    # Reading a conversation on the phone and keeping a request for space (affinity B2): only on her
-    # mind's turns someone else's words there caused. Nothing in them sends or acts.
+    # Reading a conversation on the phone and remembering a request for space: only on her mind's turns someone
+    # else's words there caused. Nothing in them sends or acts.
     if (settings.redis_url and context.mind is not None and context.wake is not None and context.third_party
             and context.game_event is None and context.nudge is None):
         direct_tools.extend(build_exchange_tools(context.user_id, getattr(context.mind, "phone_scope", None)))
-        # Joining two records of one person (PLAN_PEOPLE_P1.md §5): on a wake kept to one conversation too, where
-        # it finds only that conversation's people and the user, and says nothing of the owner's side.
         scope = getattr(context.mind, "phone_scope", None)
-        if scope is not None and not context.memory_tools:
-            from app.ai.tools.memory.people import build_link_tools
-
-            direct_tools.extend(build_link_tools(context.user_id, phone_scope=scope))
+        if scope is not None:
             # Someone there asking her to forget what they told her (PLAN_PEOPLE_P2.md 2c): let go, theirs only.
             from app.ai.tools.memory.let_go import build_let_go_tools
 
@@ -360,7 +355,7 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         if context.conversation_id is not None and (targets or follow_up):
             direct_tools.extend(build_reply_tools(
                 context.user_id, context.conversation_id, targets=None if follow_up else targets,
-                follow_up=follow_up, wake_id=getattr(context.mind, "wake_work_id", None)))
+                follow_up=follow_up, wake_id=getattr(context.mind, "wake_work_id", None), evaluation=context.mind))
     # Her desktop's security records: read only, so on follow-ups too (she checks before presenting a finding as
     # current); never on game-event turns.
     if context.security is not None and context.game_event is None:
@@ -371,9 +366,12 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
                                                    message_id=context.source_message_id))
     # Her working memory's tools: same exception (few, cheap, and the next turn must see the change).
     if context.memory_tools:
+        # Her memory is open on a wake with someone on the phone too (PLAN_PEOPLE_P3.md): what she keeps there is
+        # with them (services/person_promises.py), and a link she makes there is that conversation's record.
         direct_tools.extend(build_memory_tools(context.user_id, message_id=context.source_message_id,
                                                background=context.game_event is not None,
-                                               wake=context.wake is not None, evaluation=context.mind))
+                                               wake=context.wake is not None, evaluation=context.mind,
+                                               phone_scope=getattr(context.mind, "phone_scope", None)))
         # "Forget that" (PLAN_PEOPLE_P2.md 2c): letting go, only on a reply to the user's own message.
         if (context.source_message_id is not None and context.wake is None and context.game_event is None
                 and context.nudge is None and not context.third_party):
@@ -389,6 +387,11 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         taken = {tool.name for tool in direct_tools}
         direct_tools.extend(tool for tool in build_mind_tools(context.mind) if tool.name not in taken)
         context.mind.model = model or settings.chat_model
+
+    # Her tools name people as her prompt does: "the user" is the owner, by name (app/ai/naming.py). Built per turn.
+    from app.ai.naming import name_people
+    for direct in direct_tools:
+        direct.description = name_people(direct.description, context.user_name)
 
     connections = _resolve_connections(context)
     server_config = build_server_config(connections)

@@ -862,8 +862,13 @@ def build_prompt_parts(
         standing += f"\n\n{context.talk_notes}"
     if context.mind is not None:
         standing += f"\n{_MIND_PROMPT}"
-    if context.user_name:
-        standing += f"\n\nYou are speaking with {context.user_name}."
+    from app.ai.naming import name_people, owner
+
+    if getattr(context.mind, "phone_scope", None) is not None:
+        # Someone on the owner's phone (services/mind_phone_scope.py names them in "Now").
+        standing += f"\n\nThis is {owner(context.user_name)}'s phone: you're with someone in a chat on it (who, under Now)."
+    else:
+        standing += f"\n\nYou're speaking with {owner(context.user_name)}."
     # Only when sharing is actually on — describing a sense the user hasn't
     # granted would just invite the model to reach for a tool it doesn't have.
     if context.vision_enabled:
@@ -970,4 +975,5 @@ def build_prompt_parts(
     # Last, so its brevity rules override anything above them.
     if context.nudge:
         prompt += f"\n{_NUDGE_PROMPT.format(directive=context.nudge)}"
-    return standing, prompt
+    # "The user" is the owner, by name (PLAN_PEOPLE_P3.md): stable per user, so the cached standing part holds.
+    return name_people(standing, context.user_name), name_people(prompt, context.user_name)

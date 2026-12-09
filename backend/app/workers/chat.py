@@ -240,13 +240,16 @@ async def _generate(job: ChatJob) -> None:
     if game is None or game.idle:
         picture = None
     if mind.phone_scope is not None:
-        # A wake kept to one conversation on their phone (services/mind_phone_scope.py): she reads that conversation
-        # and nothing of the user's (their chat with her, memory, working memory, senses, files, games, desktop).
+        # A wake that can write to someone on their phone (services/mind_phone_scope.py, PLAN_PEOPLE_P3.md):
+        # information is open, control is not. Her memory stays (recall, working memory, her memory tools); the
+        # owner's app chat isn't pasted in (she reaches it by search), and their notes on talking with the owner
+        # stay with the owner. Accounts and devices stay closed: no Gmail or Drive, screen, files, desktop, games,
+        # phone hands (app/ai/chat.py gives no device tool to a turn someone else's words caused).
         from app.services import mind_phone_scope
         wake_text = mind_phone_scope.wake_text(mind)
-        history, game, desktop, desktop_usable, security, files, working_memory = [], None, None, False, None, (), None
+        history, game, desktop, desktop_usable, security, files = [], None, None, False, None, ()
         desktop_commands = False
-        picture, mind_state, phone, recall_turn, phone_recent, places = None, None, None, None, None, None
+        picture, phone, phone_recent, places = None, None, None, None
         talk_notes = talk_watch = None
         payload = {**payload, "awareness": "", "image_ids": [], "asset_ids": [], "vision_enabled": False}
         gmail_token = drive_token = None
@@ -268,20 +271,20 @@ async def _generate(job: ChatJob) -> None:
         awareness=mind_turn.fresh_awareness(payload.get("awareness", ""), wake=follow_up,
                                             reported_at=payload.get("awareness_at")),
         now=now,
-        long_term_memory=None if mind.phone_scope is not None else mind.long_term_memory,
+        long_term_memory=mind.long_term_memory,
         personality=personality_page,
         working_memory=working_memory,
-        recall=None if mind.phone_scope is not None else mind.recall_rendered,
+        recall=mind.recall_rendered,
         recall_turn=recall_turn,
-        cached_memory=None if mind.phone_scope is not None else mind.cached_memory,
-        turn_boundary=None if mind.phone_scope is not None else mind.boundary(),
+        cached_memory=mind.cached_memory,
+        turn_boundary=mind.boundary(),
         mind_state=mind_state,
         mind=mind,
         wake=wake_text,
         third_party=mind.third_party,
         phone_look=(phone_look.screen_for(info) if follow_up and info and not mind.third_party
                     and mind.phone_scope is None else None),
-        memory_tools=mind.phone_scope is None,
+        memory_tools=True,
         source_message_id=job.user_message_id,
         vision_enabled=bool(payload.get("vision_enabled", False)),
         screen_image_id=payload.get("screen_image_id"),
@@ -478,6 +481,10 @@ async def _generate(job: ChatJob) -> None:
         kept: dict = {}
         if outcome == "completed" and reply.strip():
             candidates = _keep_candidates(mind, info if follow_up else None)
+            if candidates:
+                # Her words here reach the owner: a promise to someone else is kept only by words that reach them
+                # (services/person_promises.py).
+                candidates = await asyncio.to_thread(_owners_only, job.user_id, candidates)
             if candidates:
                 promises = await asyncio.to_thread(promise_check.candidates, job.user_id, candidates)
                 kept, mind.not_kept = await asyncio.to_thread(promise_check.check, promises, reply)
@@ -746,6 +753,13 @@ def _keep_candidates(mind, info: dict | None) -> list[uuid.UUID]:
     if (info or {}).get("kind") == "wake" and inp.get("item") and not mind.deferred and not mind.dropped:
         out.append(uuid.UUID(inp["item"]))
     return list(dict.fromkeys(out))
+
+
+def _owners_only(user_id: uuid.UUID, item_ids: list[uuid.UUID]) -> list[uuid.UUID]:
+    from app.services import person_promises
+
+    with SessionLocal() as db:
+        return person_promises.to_owner(db, user_id, item_ids)
 
 
 def _carried_out(db, mind, message_id: uuid.UUID, info: dict | None, *, kept: dict, channel: str,

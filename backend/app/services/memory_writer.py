@@ -22,7 +22,8 @@ pass keeps only the owner's corrections and disagreements with what she knows, a
   shown, each message's time and zone.
 - **Checked** in code (``app/ai/memory_writer.check``), corrections re-read after the model ran (one applied while it
   ran is honoured), times grounded on the cited message they come from (``memory_time.ground`` with that message's
-  time and zone), and on a phone stretch each memory read against ``PHONE_POLICY`` by a check model (fails closed).
+  time and zone). No privacy check on a phone stretch (PLAN_PEOPLE_P3.md: information is open; what she tells whom
+  is her judgement).
 - **The phone trail waits for it** (services/phone_review.py ``prune``): entries go only once the review and the
   writer have both finished with them; a failed write retries from what's kept.
 - **Saved** under the user's memory lock, corrections read once more first; a plan said again revises the one it
@@ -494,42 +495,6 @@ def _model(text: str, *, phone: bool) -> W.Writing:
                           [SystemMessage(W.system_prompt(phone=phone)), HumanMessage(content=text)])
 
 
-def _policy(memories: list[dict]) -> W.Verdicts:
-    from app.services.long_term_memory import _client
-    settings = get_settings()
-    response = _client().responses.parse(
-        model=(settings.memory_writer_check_model or settings.conversation_review_check_model
-               or settings.memory_thought_model or settings.subagent_model),
-        input=[{"role": "system", "content": W.PHONE_POLICY},
-               {"role": "user", "content": json.dumps({"memories": memories}, ensure_ascii=False)}],
-        text_format=W.Verdicts)
-    if response.output_parsed is None:
-        raise ValueError("no verdicts")
-    return response.output_parsed
-
-
-def _passing(kept: list[W.Kept], policy) -> tuple[list[W.Kept], list[dict]]:
-    """A phone stretch's memories through the policy check; fails closed (none kept when it can't answer)."""
-    if not kept:
-        return kept, []
-    asked = [{"id": str(i), "about": k.about, "kind": k.memory.kind, "text": k.memory.content}
-             for i, k in enumerate(kept)]
-    try:
-        verdicts = {v.id: v for v in policy(asked).verdicts}
-    except Exception as exc:  # noqa: BLE001 - fails closed
-        log.exception("memory writer: the policy check failed")
-        return [], [{"memory": k.memory.key, "keep": False, "why": f"policy check failed ({type(exc).__name__})"}
-                    for k in kept]
-    out, refused = [], []
-    for i, k in enumerate(kept):
-        v = verdicts.get(str(i))
-        if v is not None and v.keep:
-            out.append(k)
-        else:
-            refused.append({"memory": k.memory.key, "keep": False, "why": v.why if v else "no verdict"})
-    return out, refused
-
-
 # --------------------------------------------------------------------------- #
 # Writing a stretch
 # --------------------------------------------------------------------------- #
@@ -785,7 +750,7 @@ def _entities(stretch: W.Stretch) -> list[str]:
     return sorted({p.entity_id for p in stretch.people})
 
 
-def write(db: Session, write_id: uuid.UUID, *, model=_model, policy=_policy, now: datetime | None = None) -> dict:
+def write(db: Session, write_id: uuid.UUID, *, model=_model, policy=None, now: datetime | None = None) -> dict:
     """One attempt at a claimed stretch. Returns its trace record. Never raises: a failure is retried with backoff,
     then ``failed`` with its error kept."""
     from app.services import phone_review
@@ -823,7 +788,7 @@ def write(db: Session, write_id: uuid.UUID, *, model=_model, policy=_policy, now
             again = stretch.corrections if stretch.phone else corrections(
                 db, row.user_id, stretch.messages[0].at, [uuid.UUID(m.source["app"]) for m in stretch.messages])
             checked = W.check(writing, stretch, corrections=again)
-            kept, refused = (_passing(checked.kept, policy) if stretch.phone else (checked.kept, []))
+            kept, refused = checked.kept, []  # no privacy check on a phone stretch (PLAN_PEOPLE_P3.md)
             # Saved under the user's memory lock, the owner's corrections read once more: one applied while the
             # model or the policy check ran is honoured, and none can land between this read and the commit.
             db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"memory:{row.user_id}"))))
@@ -875,7 +840,7 @@ class _Gone(Exception):
     """What a phone stretch was made of isn't there any more: no retry can bring it back."""
 
 
-def run_once(*, now: datetime | None = None, due=due, model=_model, policy=_policy) -> bool:
+def run_once(*, now: datetime | None = None, due=due, model=_model, policy=None) -> bool:
     """Write one stretch: a claimed one waiting for its next attempt first, else the first ``due`` one claimed now.
     True when one was attempted here."""
     now = now or _now()

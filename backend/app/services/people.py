@@ -11,10 +11,10 @@ live links (transitively) when a person is read, so an undo leaves each side exa
 whose word it rests on (``basis``: ``owner``, ``seen``, ``claimed``), shown wherever it's read. Linking someone to
 the owner has no stricter rule here; the owner's word counts only from their own message in the app.
 
-**Phone-scoped reads** (``owner_side=False``): a wake that can write to someone on the phone reads nothing of the
-owner's (services/mind_phone_scope.py): ``linked`` stops at the owner's row, ``resolve`` looks only at the people
-in that conversation. A link to the owner never makes anyone's words count as the owner's (phone grants stand
-only on the owner's own message: services/phone_authority.py).
+**Phone-scoped reads** (``owner_side=False``, ``phone_scope``) remain for the readers that ask for them (a phone
+note's reviewer never reads the owner's side). Her phone wakes read people openly (PLAN_PEOPLE_P3.md: information
+open); a link she makes there stays that conversation's record. A link to the owner never makes anyone's words count
+as the owner's: nobody uses the owner's phone through her (control closed).
 
 **Forgetting** (``forget``): one call takes a person: their row, their facts, notes and phone records, and their
 links (a person they were linked to stays). Since phase 2 (PLAN_PEOPLE_P2.md) it takes everything that came from
@@ -42,7 +42,7 @@ from app.db.models import (
 
 BASES = ("owner", "seen", "claimed")
 ENTITY_PREFIX = "entity:"
-OWNER_WORDS = {"the user", "user", "the owner", "owner"}
+OWNER_WORDS = {"the user", "user", "the owner", "owner", "your owner"}
 SHOWN = 8  # matches listed when a name fits several
 
 
@@ -420,6 +420,34 @@ def everyone(db: Session, user_id: uuid.UUID, *, limit: int = 500) -> list[dict]
              "memories": counts[w.id]} for w in _who(db, rows)]
 
 
+def memories_of(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, limit: int = 300) -> list[dict] | None:
+    """Every memory about this person or that they told her, newest first, for the owner to read (PLAN_PEOPLE_P3.md,
+    Q4/Q13: the owner reads everything). Let go ones included, marked. None when there's no such person."""
+    entity = db.scalar(select(MemoryEntity).where(MemoryEntity.id == entity_id, MemoryEntity.user_id == user_id))
+    if entity is None:
+        return None
+    rows: list[dict] = []
+    tellers: set[uuid.UUID] = set()
+    for kind, model, text_of in (("fact", SemanticMemory, lambda r: r.content),
+                                 ("episode", EpisodicMemory, lambda r: r.summary)):
+        for r in db.scalars(select(model).where(
+                model.user_id == user_id, model.status == "active",
+                or_(model.entity_id == entity_id, model.told_by_entity_id == entity_id))
+                .order_by(model.created_at.desc()).limit(limit)):
+            tellers |= {r.entity_id, r.told_by_entity_id} - {None}
+            rows.append({"id": r.id, "kind": kind, "text": text_of(r), "about": r.entity_id,
+                         "told_by": r.told_by_entity_id, "basis": r.basis,
+                         "always_shown": bool(getattr(r, "always_shown", False)),
+                         "let_go": r.let_go_at is not None, "created_at": r.created_at})
+    names = {w.id: w.text() for w in _who(db, list(db.scalars(select(MemoryEntity).where(
+        MemoryEntity.id.in_(list(tellers))))))} if tellers else {}
+    for row in rows:
+        row["about"] = names.get(row["about"]) if row["about"] else None
+        row["told_by"] = names.get(row["told_by"]) if row["told_by"] else None
+    rows.sort(key=lambda r: r["created_at"], reverse=True)
+    return rows[:limit]
+
+
 def inspect(db: Session, user_id: uuid.UUID, *, include_undone: bool = True, limit: int = 200) -> list[dict]:
     """Every link, newest first, with both people in words: the System page."""
     query = select(PersonLink).where(PersonLink.user_id == user_id)
@@ -476,8 +504,8 @@ def note_rows(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID], kinds
 def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
     """Erase one person, in the caller's transaction: everything about them or that came from them (facts and
     episodes about them or told by them, their requests to let something go, by cascade), their notes, their phone
-    records (keys, memberships, requests for space, what the user authorized for them; her sent text stays without
-    them), their links, their row, and their lines in the memory writer's trace. Anyone they were linked to stays as
+    records (keys, memberships; her sent text stays without them), what's still open with them (promises,
+    questions: closed, their wakes dropped; the rows stay, without them: other records point at them), their links, their row, and their lines in the memory writer's trace. Anyone they were linked to stays as
     they were. Works on someone only heard of as on a phone person. Never the owner."""
     from app.services import memory_writer, phone_review
 
@@ -493,6 +521,7 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
         db.execute(delete(model).where(model.user_id == user_id, or_(model.entity_id == entity_id,
                                                                      model.told_by_entity_id == entity_id)))
     db.execute(delete(PracticeNote).where(PracticeNote.user_id == user_id, PracticeNote.person_id == entity_id))
+    _close_items(db, user_id, entity_id)
     db.execute(delete(PersonLink).where(PersonLink.user_id == user_id,
                                         or_(PersonLink.entity_a == entity_id, PersonLink.entity_b == entity_id)))
     db.flush()
@@ -500,3 +529,24 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
     db.flush()
     memory_writer.erase_trace(user_id, entity_id)
     return True
+
+
+# What closes an open item of someone forgotten, per kind (the last closed status: given up, never "done").
+_FORGOTTEN_STATUS = {"goal": "abandoned", "commitment": "cancelled", "intention": "dropped", "question": "dropped"}
+
+
+def _close_items(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> None:
+    """Open working items with someone being forgotten (PLAN_PEOPLE_P3.md: a promise to Theo is Theo's): closed,
+    their wakes dropped. The rows stay (evidence and events point at them); the person column empties with the
+    row (``ON DELETE SET NULL``)."""
+    from app.db.models import WORKING_ITEM_STATUSES, WorkingItem
+    from app.services import coordinator
+
+    now = datetime.now(timezone.utc)
+    for item in db.scalars(select(WorkingItem).where(WorkingItem.user_id == user_id,
+                                                     WorkingItem.person_id == entity_id,
+                                                     WorkingItem.closed_at.is_(None)).with_for_update()):
+        closed = WORKING_ITEM_STATUSES.get(item.kind, ((), ("dropped",)))[1]
+        item.status = _FORGOTTEN_STATUS.get(item.kind) if _FORGOTTEN_STATUS.get(item.kind) in closed else closed[-1]
+        item.status_reason, item.closed_at = "the person it was with was forgotten", now
+        coordinator.close_item_wakes(db, user_id, item.id)

@@ -603,56 +603,6 @@ class PhoneConversationMember(Base):
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class PhoneContactBoundary(Base):
-    """A request for space a person clearly expressed (affinity B2): active at once, kept apart from shadow
-    proposals and the rewritable note. ``scope``: ``everywhere`` or ``here`` (the conversation it was said in);
-    ``topic``: what to leave alone, when they named one (other topics stay open). B3 checks it before any follow-up
-    of her own."""
-
-    __tablename__ = "phone_contact_boundaries"
-    __table_args__ = (
-        UniqueConstraint("person_id", "event_key", name="uq_phone_contact_boundaries_event"),
-        CheckConstraint("scope IN ('everywhere', 'here')", name="ck_phone_contact_boundaries_scope"),
-    )
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
-    person_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("phone_people.id", ondelete="CASCADE"), index=True, nullable=False)
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("phone_conversations.id", ondelete="CASCADE"), nullable=False)
-    scope: Mapped[str] = mapped_column(String(12), nullable=False)
-    topic: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    words: Mapped[str] = mapped_column(String(300), nullable=False)  # their exact words
-    event_key: Mapped[str] = mapped_column(String(64), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    lifted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class PhoneDisclosure(Base):
-    """A detail the user explicitly authorized her to tell one person in one conversation (affinity B2): "tell Rina
-    I'll be at the library at seven" covers Rina's direct chat only; a group needs its own authorization."""
-
-    __tablename__ = "phone_disclosures"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
-    person_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("phone_people.id", ondelete="CASCADE"), index=True, nullable=False)
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("phone_conversations.id", ondelete="CASCADE"), nullable=False)
-    detail: Mapped[str] = mapped_column(String(500), nullable=False)
-    source_message_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # Checked against the user's own message (services/phone_authority.py): None = recorded before that check
-    # existed (verified when first read), False = it doesn't grant this (authorizes nothing).
-    verified: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    verification: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
 class PhoneOutbound(Base):
     """Every ``reply_notification`` sent (the user's ask, or hers from B3), by action id: what she said to whom.
     ``conversation_id`` is the phone's opaque conversation id (it still identifies the audience when the person
@@ -922,6 +872,9 @@ class SemanticMemory(Base, TimestampMixin, TimeFieldsMixin, ToldMixin):
     qualifier: Mapped[str | None] = mapped_column(Text, nullable=True)  # "as a child", "at work"
     # It tells how things were, not how they are ("lived in Lisbon for six years"): true, but not current.
     historical: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    # Shown whenever she's with the person it's about, not left to recall (PLAN_PEOPLE_P3.md, migration
+    # d9f3b6a1e4c7): a request for space, in their own words (services/phone_relationships.py).
+    always_shown: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
 
     user: Mapped["User"] = relationship(back_populates="semantic_memories")
 
@@ -1912,12 +1865,20 @@ class WorkingItem(Base, TimeFieldsMixin, LetGoMixin):
     # open, with why). A question of hers: {"message_id", "at"}, the message she meant to ask it in, until the
     # questions reader marks it asked or lets it go back (services/open_questions.py). Migration f2a6d9c3b8e1.
     keeping: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # Who it's with (PLAN_PEOPLE_P3.md, migration d9f3b6a1e4c7): the other party of a promise, whose question, plan
+    # or goal it is; a row of the people table. The owner's row when no one else (``_item_person``). ``owner`` /
+    # ``owed_to`` still say which side ("user" is that person, "columbina" her).
+    person_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
     __table_args__ = (
+        ForeignKeyConstraint(["person_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="SET NULL (person_id)", name="fk_working_items_person"),
+        Index("ix_working_items_person", "person_id",
+              postgresql_where=sa_text("person_id IS NOT NULL AND closed_at IS NULL")),
         ForeignKeyConstraint(["premise_conflict_id", "user_id"], ["memory_conflicts.id", "memory_conflicts.user_id"],
                              ondelete="SET NULL (premise_conflict_id)", name="fk_working_items_premise_conflict"),
         Index("ix_working_items_premise_conflict", "premise_conflict_id",
@@ -2186,6 +2147,14 @@ def _fact_person(mapper, connection, target) -> None:
     _told_default(connection, target)
     if not target.sources and target.source_message_id is not None:
         target.sources = [{"app": str(target.source_message_id)}]
+
+
+@event.listens_for(WorkingItem, "before_insert")
+def _item_person(mapper, connection, target) -> None:
+    """An item that names no one is the owner's (PLAN_PEOPLE_P3.md): it points at their row."""
+    if target.user_id is not None and target.person_id is None:
+        ensure_owner_row(connection, target.user_id)
+        target.person_id = target.user_id
 
 
 @event.listens_for(EpisodicMemory, "before_insert")

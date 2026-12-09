@@ -18,8 +18,7 @@ is stored here.
   or a score.
 - **"How do you feel about Rina?"** (``read_person``): what she knows of that person (her notes from looking back
   over their chats, services/phone_review.py), on the user's reply turns.
-- **B2** (services/phone_relationships.py): requests for space (shown by ``read_person``: they are active),
-  authorizations.
+- **B2** (services/phone_relationships.py): requests for space, memories of that person shown by ``read_person``.
 - **Inspection** (``inspect`` / ``delete_person``): ``/api/memory/people``. Deleting a person forgets them
   (services/people.py ``forget``): keys, memberships, her notes on them, their row in the people table and its
   links; her sent text stays (``person_id`` dropped).
@@ -521,11 +520,9 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
                 PhoneOutbound.user_id == user_id, PhoneOutbound.person_id == person.id,
                 PhoneOutbound.status.in_(("sent", "unknown"))).order_by(PhoneOutbound.created_at.desc())
                 .limit(SENT_SHOWN)).all()
-            # Requests for space (affinity B2) are active state: shown here.
-            from app.db.models import PhoneContactBoundary
-            space = db.scalars(select(PhoneContactBoundary).where(
-                PhoneContactBoundary.person_id == person.id, PhoneContactBoundary.lifted_at.is_(None))
-                .order_by(PhoneContactBoundary.created_at)).all()
+            # What they asked of her (requests for space): memories always shown with them.
+            from app.services import phone_relationships
+            space = phone_relationships.shown_always(db, user_id, people.linked(db, user_id, person.entity_id))
     except SQLAlchemyError:
         log.warning("phone_people: a person could not be read", exc_info=True)
         return "Couldn't read what you know about them just now. Don't say nothing is recorded."
@@ -544,9 +541,7 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
     else:
         lines.append("You have no notes on them yet: you haven't looked back over a chat with them.")
     if space:
-        lines.append("What they've asked of you (holds now): " + "; ".join(
-            f'"{b.words}"' + (f" (about {b.topic})" if b.topic else "")
-            + (" everywhere" if b.scope == "everywhere" else " in the conversation they said it in") for b in space))
+        lines.append("What they've asked of you: " + "; ".join(_clean(m.content, 300) for m in space))
     if sent:
         lines.append("What you've sent them through a reply button (newest first):")
         lines.extend(f"- {_span_ago(row.created_at, now)}: '{_clean(row.text, 200)}'"

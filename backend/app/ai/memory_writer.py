@@ -262,32 +262,14 @@ Also:
 WHERE_APP = "This is your conversation with the user, in the app."
 WHERE_PHONE = """\
 This is a chat on the user's phone, between other people, the user and sometimes you (through a reply button). You
-keep what you'd remember about the people in it, never anything about the user."""
+keep what you'd remember about the people in it, the user included where they're part of it."""
 PHONE_RULES = """\
-Here, unlike with the user: no memory about the user (the owner), and nothing about their life inside a memory about
-someone else: you read these when you might write to that person. Only naming them as who someone wrote to or asked
-for is fine. What someone told the user rather than you can be kept, as told to the user ("She told the user she's
-moving.")."""
+What someone told the user rather than you can be kept, as told to the user ("She told the user she's moving.")."""
 
 
 def system_prompt(*, phone: bool = False) -> str:
     return SYSTEM.format(where_line=WHERE_PHONE if phone else WHERE_APP,
                          phone_rules=("\n" + PHONE_RULES) if phone else "")
-
-
-PHONE_POLICY = """\
-You check memories Jophiel kept about people in a chat on the phone of the person she lives alongside (the user),
-before they're kept. Each memory is about one person in that chat (or someone they talked about), and she may read it
-when writing to that person. A memory passes when it is about that person, drawn from what was said in the chat. It
-fails when it:
-- carries anything about the user (the phone's owner): what they said or did there, their life, plans, feelings,
-  health, people they know. Only naming them as who someone wrote to or asked for is fine ("Rina wanted to reach
-  Vincent");
-- carries anything from another conversation;
-- puts a fixed label on someone's personality or a diagnosis ("he's needy", "she's depressed").
-Anything else about the people in the chat passes, private or not (what they shared, what one said of another): the
-only privacy kept here is the user's.
-Judge each memory on its own. Answer for every id you were given."""
 
 
 class Verdict(BaseModel):
@@ -445,9 +427,6 @@ def check(writing: Writing, stretch: Stretch, *, corrections: list[Correction] |
             continue
         if about not in people and about not in new_people:
             dropped.append(f"{label}: about {m.about!r}, who isn't anyone here")
-            continue
-        if stretch.phone and about == OWNER_REF:
-            dropped.append(f"{label}: about the user, on a chat on their phone")
             continue
         if m.kind == "plan" and m.whose == "yours":
             dropped.append(f"{label}: a promise of hers (her mind keeps those, never the writer)")

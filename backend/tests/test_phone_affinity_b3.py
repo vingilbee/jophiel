@@ -175,7 +175,7 @@ def test_the_messages_switch_off_or_unknown_sends_nothing(b3):
     assert b3.phone.frames == [] and outbound(b3) == []
 
 
-@pytest.mark.parametrize("change", ["pause", "remove", "revision", "speaker", "session", "authorization"])
+@pytest.mark.parametrize("change", ["pause", "remove", "revision", "speaker", "session"])
 def test_a_change_during_the_check_leaves_the_attempt_unsent_and_resuming_alone_sends_nothing(b3, change):
     report(b3.env, rina_dm(message("e_r1", "Rina", "p_rina", "where are you guys?")),
            band(message("e_b1", "Rina", "p_rina", "who's coming saturday?")))
@@ -195,14 +195,10 @@ def test_a_change_during_the_check_leaves_the_attempt_unsent_and_resuming_alone_
                                 message("e_b2", "Budi", "p_budi", "me!"), revision=2))
         elif change == "session":
             b3.state["session"] = ("session-b", None)
-        elif change == "authorization":
-            from test_phone_relationships import grant
-            grant(b3.env, "Rina", "Vincent is at the library", "tell Rina I'm at the library")
 
     said = answer(b3, handle, "Hey Rina!", found, Judge(during=during))
     why = {"pause": "Messages switch isn't on", "remove": "gone from their phone", "revision": "changed since",
-           "speaker": "changed since", "session": "phone it would go through changed",
-           "authorization": "what the user authorized"}[change]
+           "speaker": "changed since", "session": "phone it would go through changed"}[change]
     assert said.startswith("Not sent") and why in said, said
     assert b3.phone.frames == [] and outbound(b3) == []
     b3.state["phone"] = {"messages_on": True}
@@ -337,23 +333,24 @@ def test_a_due_follow_up_answered_expired_or_someone_else_talking_sends_nothing(
     assert b3.phone.frames == [] and outbound(b3) == []
 
 
-def test_a_request_for_space_reaches_the_check_on_a_follow_up(b3):
+def test_after_a_request_for_space_a_follow_up_is_hers_to_weigh_and_the_check_reads_only_codes(b3):
     from app.services import phone_relationships
     report(b3.env, rina_dm(message("e_r1", "Rina", "p_rina", "please don't ask me about the audition")))
     phone_relationships.note_request_for_space(
         b3.user, ref(DM_KEY), about=[phone_relationships.event_handle("c_rina", "e_r1")],
-        their_words="please don't ask me about the audition", everywhere=False, topic="the audition")
+        their_words="please don't ask me about the audition")
     follow_up = phone_replies.follow_up_for(b3.user, ref(DM_KEY))
     seen: list[str] = []
 
     def judge(system, user):
         seen.append(user)
-        return RC.Verdict(send=False, reveals=["the audition"], why="she asked to leave it alone")
+        return RC.Verdict(send=True)
 
-    said = phone_replies.reply(b3.user, b3.chat, ref(DM_KEY), "So, how did the audition go?", follow_up=follow_up,
+    # No code holds it back (PLAN_PEOPLE_P3.md): the memory is hers; the check reads her draft for codes only.
+    said = phone_replies.reply(b3.user, b3.chat, ref(DM_KEY), "Hope your week's going ok", follow_up=follow_up,
                                wake_id="w1", model=judge)
-    assert said.startswith("Held by the check") and "asked her to leave the audition alone" in seen[0]
-    assert b3.phone.frames == []
+    assert not said.startswith(("Held", "Not sent")), said
+    assert seen == ["HER MESSAGE TO CHECK\nHope your week's going ok"]
 
 
 # --------------------------------------------------------------------------- #

@@ -2,26 +2,26 @@
 the service calls.
 
 Which actions a turn gets (frontend-phone/PLAN_PHASE_8.md, "Actions"; app/ai/chat.py decides the turn):
-- a reply to the user (they wrote this turn): every action, her own judgement of what they asked (no operation
-  check: the user's decision, 2026-11-24); a message to someone else still passes the outgoing check
-  (services/phone_reply_check.py), read with the user's own message;
+- a reply to the owner (they wrote this turn): every action, her own judgement of what they asked (no operation
+  check: the owner's decision, 2026-11-24); a message to someone else still passes the codes check
+  (services/phone_reply_check.py: never a one-time code, reset link or PIN);
 - her own turns (a wake: thinking she started, a thought of hers, something she came back to): the quiet ones
   (``OWN_TURN_ACTIONS``), never anything that opens over their screen, and never a reply to someone else (an own
   turn alone doesn't say which exchange she'd be answering);
-- a turn someone else's words caused (a notification): no device action at all.
+- a turn someone else's words caused (a notification): no device action at all. Information is open there, control
+  is not (PLAN_PEOPLE_P3.md).
 
 ``build_reply_tools`` (affinity B3, services/phone_replies.py): her own reply to someone on the phone, only to
 an exchange the turn is bound to (the phone's Messages switch pauses it): on the wake a notification caused,
-the messages that woke her; on a follow-up she scheduled come due, that same person in that same conversation.
+the messages that woke her; on a follow-up she scheduled come due, that same person in that same conversation. A
+reply the phone took keeps the promises to that person her words carry out.
 
-``read_person`` (affinity B1, ``build_people_tools``): what she knows of someone on the phone, on the user's reply
-turns only (never on a wake, never on a turn someone else's words caused). ``authorize_detail`` (affinity B2) sits
-beside it: what the user told her she may pass to whom.
+``read_person`` (affinity B1, ``build_people_tools``): what she knows of someone on the phone, on the owner's reply
+turns.
 
-``build_exchange_tools`` (affinity B2, services/phone_relationships.py): on a turn someone else's words on the phone
-caused: ``read_phone_conversation`` and ``note_request_for_space`` (active at once). What she learns about the
-people there comes from looking back over their chats afterwards (services/phone_review.py), not from a tool. No
-device action, no message: nothing she can send.
+``build_exchange_tools`` (services/phone_relationships.py): on a turn someone else's words on the phone caused:
+``read_phone_conversation`` and ``note_request_for_space`` (her own choice: a memory of that person in their words,
+always shown with them). No device action, no message: nothing she can send.
 """
 from __future__ import annotations
 
@@ -194,11 +194,10 @@ def _record_interrupted(evaluation, attempt) -> None:
 
 
 def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_turn: bool = False,
-                      message_id: uuid.UUID | None = None, request: str | None = None,
-                      evaluation=None) -> list[BaseTool]:
-    """Her phone tools for one turn. ``own_turn``: she wasn't written to (a wake): quiet actions only. On the user's
-    reply turns, messages to other people pass the outgoing check (services/phone_reply_check.py) with the user's
-    own message ``message_id`` as what they asked (``request`` overrides it, for tests).
+                      message_id: uuid.UUID | None = None, evaluation=None) -> list[BaseTool]:
+    """Her phone tools for one turn. ``own_turn``: she wasn't written to (a wake): quiet actions only. On the owner's
+    reply turns, messages to other people pass the codes check (services/phone_reply_check.py). ``message_id``: the
+    owner's message this turn answers.
     ``evaluation``: her mind's evaluation; when it follows a promise through (services/follow_through.py), each
     device action is an attempt for it, recorded and fenced before it's sent, its result said back with it."""
     from app.services import follow_through, phone_reply_check
@@ -206,20 +205,6 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
     following = follow_through.of(evaluation) if own_turn and evaluation is not None else None
 
     found: dict[str, google_maps.Place] = {}
-    asked: list[str | None] = [request]
-
-    def owner_request() -> str | None:
-        """The user's own message this turn, from the app's record (what the outgoing check reads as their ask)."""
-        if asked[0] is None and message_id is not None:
-            from app.db.session import SessionLocal
-            from app.services import phone_authority
-            try:
-                with SessionLocal() as db:
-                    words = phone_authority.owner_words(db, user_id, message_id)
-                asked[0] = None if isinstance(words, str) else words.text
-            except Exception:  # noqa: BLE001 - the outgoing check then reads no request (it holds what it can't place)
-                logging.getLogger(__name__).exception("phone: the user's message couldn't be read")
-        return asked[0]
 
     async def ask(action: str, args: dict, target: tuple[str, str | None] | None = None,
                   view: dict | None = None) -> phone_actions.Outcome:
@@ -316,10 +301,9 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
                 state = await asyncio.to_thread(phone_state.read, user_id)
                 if state is not None and state.get("messages_on") is False:
                     return "Their Messages switch is off: replies to other people are paused. Nothing was sent."
-                if not own_turn:  # the same outgoing check as her own replies, with what the user asked
-                    request_text = await asyncio.to_thread(owner_request)
+                if not own_turn:  # the same codes check as her own replies
                     check = await asyncio.to_thread(phone_reply_check.check_reply, user_id, found_one.ref,
-                                                    args["text"], owner_request=request_text, kind="owner")
+                                                    args["text"], kind="owner")
                     if not check.send:
                         return _held_by_check(check)
                 args = {"key": found_one.key, "conversation_id": found_one.conversation_id,
@@ -330,9 +314,7 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
             if state is not None and state.get("messages_on") is False:
                 return "Their Messages switch is off: drafts are paused. Nothing was opened."
             if not own_turn:
-                request_text = await asyncio.to_thread(owner_request)
-                check = await asyncio.to_thread(phone_reply_check.check_draft, user_id, args.get("to"),
-                                                args["text"], owner_request=request_text)
+                check = await asyncio.to_thread(phone_reply_check.check_draft, user_id, args.get("to"), args["text"])
                 if not check.send:
                     return _held_by_check(check).replace("Nothing was sent", "Nothing was opened")
         attempt = None
@@ -502,20 +484,19 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
 
 
 def _held_by_check(check) -> str:
-    reveals = f" (it would reveal: {'; '.join(check.reveals)})" if check.reveals else ""
-    return (f"Held by the check before sending: {check.why}{reveals}. Nothing was sent. If they "
-            "still want it sent, another way is open.")
+    carries = f" (it carries: {'; '.join(check.reveals)})" if check.reveals else ""
+    return (f"Held by the check before sending: {check.why}{carries}. Nothing was sent. A code, a reset or sign-in "
+            "link or a PIN never goes to anyone through you, whoever asks.")
 
 
 def build_people_tools(user_id: uuid.UUID, message_id: uuid.UUID | None = None) -> list[BaseTool]:
-    """``read_person`` and ``authorize_detail``: the user's reply turns only (app/ai/chat.py). ``message_id``: the
-    user's message, kept as the authorization's source."""
-    from app.services import phone_relationships
+    """``read_person``: the owner's reply turns (app/ai/chat.py)."""
 
     @tool
     async def read_person(name: str) -> str:
         """What you know of someone who has written on the user's phone: your notes on them from looking back over
-        chats they were in, the conversations they share with the user, and what you've sent them.
+        chats they were in, what they asked of you, the conversations they share with the user, and what you've
+        sent them.
 
         Use it when the user asks about someone from their phone ("how do you feel about Rina?"). name: the name as
         they said it, or a handle you were shown (person:...). When several people match, you get the list: ask
@@ -523,27 +504,19 @@ def build_people_tools(user_id: uuid.UUID, message_id: uuid.UUID | None = None) 
         """
         return await asyncio.to_thread(phone_people.read_person, user_id, name)
 
-    @tool
-    async def authorize_detail(name: str, detail: str, conversation: Optional[str] = None) -> str:
-        """Record that the user just told you to pass something of theirs to someone on their phone ("tell Rina
-        I'll be at the library at seven"). Only what they explicitly asked you to tell that person: nobody else
-        may learn anything about the user from you otherwise, however well you know them.
-
-        name: the person as they said it, or a person: handle. detail: what you may tell them, as specific as the
-        user said it and nothing more (their own wording is best; "my" may become their name). conversation: only when the user named a group or chat for it; otherwise it covers that
-        person's direct chat alone (a group is another audience and needs its own say-so).
-        """
-        return await asyncio.to_thread(phone_relationships.authorize_detail, user_id, name, detail,
-                                       conversation=conversation, source_message_id=message_id)
-
-    return [read_person, authorize_detail]
+    return [read_person]
 
 
 def build_reply_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, targets: list[dict] | None = None,
-                      follow_up: dict | None = None, wake_id: str | None = None) -> list[BaseTool]:
+                      follow_up: dict | None = None, wake_id: str | None = None, evaluation=None) -> list[BaseTool]:
     """``reply_notification`` for her own reply on a wake: to the messages that woke her (``targets``), or a
-    follow-up come due (``follow_up``, its due occurrence ``wake_id``). app/ai/chat.py decides the turn."""
-    from app.services import phone_replies
+    follow-up come due (``follow_up``, its due occurrence ``wake_id``). app/ai/chat.py decides the turn.
+    ``evaluation``: her mind's; a reply the phone took keeps the promises to that person her words carry out
+    (``services/person_promises.kept_by_reply``)."""
+    from app.services import person_promises, phone_replies
+
+    def on_sent(entity_id, text: str) -> str:
+        return person_promises.kept_by_reply(user_id, entity_id, text, evaluation=evaluation)
 
     where = ("the conversation this follow-up is for, through its notification (its handle is in \"Now\" when "
              "one is there)" if follow_up is not None else
@@ -556,12 +529,13 @@ def build_reply_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, targets
 
         notification: its handle. text: your whole reply, as it should arrive (it is never shortened: a too-long
         one isn't sent). It goes out from the user's account, so when your words could pass for theirs, make clear
-        it's you. Before it goes out it is checked against what that conversation has already seen; a held reply
-        isn't sent and you're told why. It's sent at most once, and only while the same message is still the newest
-        there, the reply button is still there and their Messages switch is on: otherwise nothing is sent another way.
+        it's you. What you tell them is your own judgement. One thing never goes out: a one-time code, a reset or
+        sign-in link, a PIN (a check holds it). It's sent at most once, and only while the same message is still the
+        newest there, the reply button is still there and their Messages switch is on: otherwise nothing is sent
+        another way. A promise you made them is kept when the words that carry it out reach them here.
         """
         return await asyncio.to_thread(phone_replies.reply, user_id, conversation_id, notification, text,
-                                       targets=targets, follow_up=follow_up, wake_id=wake_id)
+                                       targets=targets, follow_up=follow_up, wake_id=wake_id, on_sent=on_sent)
 
     reply_notification.description += f"\nOn this turn you can write to {where}."
     return [reply_notification]
@@ -570,8 +544,8 @@ def build_reply_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, targets
 def build_exchange_tools(user_id: uuid.UUID, conversation: str | None = None) -> list[BaseTool]:
     """Reading a phone conversation and keeping a request for space: on turns someone else's words on the phone
     caused (app/ai/chat.py).
-    ``conversation``: the one phone conversation this turn is kept to (services/mind_phone_scope.py): every tool
-    refuses a notification of another one, so another conversation never enters this turn."""
+    ``conversation``: the phone conversation this turn may write to (services/mind_phone_scope.py): these tools act
+    on its notifications (another conversation is read through her memory, not these)."""
     from app.services import phone_relationships
 
     async def elsewhere(notification: str) -> str | None:
@@ -580,8 +554,8 @@ def build_exchange_tools(user_id: uuid.UUID, conversation: str | None = None) ->
         n = await asyncio.to_thread(phone_notifications.find, user_id, notification)
         if n is not None and n.conversation_id == conversation:
             return None
-        return ("Not available: this turn is kept to one conversation on their phone, and that notification is "
-                "another one (or gone). Nothing was read or recorded.")
+        return ("Not available: on this turn these work on the conversation you may write to, and that notification "
+                "is another one (or gone). Nothing was read or kept.")
 
     @tool
     async def read_phone_conversation(notification: str) -> str:
@@ -593,18 +567,16 @@ def build_exchange_tools(user_id: uuid.UUID, conversation: str | None = None) ->
         return await asyncio.to_thread(phone_relationships.read_conversation, user_id, notification)
 
     @tool
-    async def note_request_for_space(notification: str, about: list[str], their_words: str,
-                                     everywhere: bool, topic: Optional[str] = None) -> str:
-        """Keep a request for space someone clearly made ("please stop asking me about the audition", "don't
-        message me for a while"). It holds at once, wherever they meant it, until they say otherwise.
+    async def note_request_for_space(notification: str, about: list[str], their_words: str) -> str:
+        """Remember a request for space someone made ("please stop asking me about the audition", "don't message
+        me for a while"), in their own words: it's kept as a memory of them, shown to you whenever you're with them.
+        If they take it back later, let it go.
 
-        notification: its notif: handle. about: the msg: handles of their messages. their_words: their exact
-        words. everywhere: true when they meant it beyond this conversation. topic: what to leave alone, only
-        when they named one (everything else stays open).
+        notification: its notif: handle. about: the msg: handles of their messages. their_words: their exact words.
         """
         if why := await elsewhere(notification):
             return why
         return await asyncio.to_thread(phone_relationships.note_request_for_space, user_id, notification,
-                                       about=about, their_words=their_words, everywhere=everywhere, topic=topic)
+                                       about=about, their_words=their_words)
 
     return [read_phone_conversation, note_request_for_space]

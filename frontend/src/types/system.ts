@@ -222,6 +222,7 @@ export interface PhoneFeed {
   checks: { at: string | null; check: string | null; kind: string | null; ok: boolean | null; what: string | null; why: string | null; reveals: string[] }[]
   /** Her notes on each, from looking back over the chats they were in (backend services/phone_review.py). */
   people: { id: string; name: string | null; contact: boolean | null; status: string; at: string | null; notes: string[] }[]
+  /** Requests for space, kept as memories of that person (always shown with them). */
   space: { id: string; at: string | null; person: string | null; conversation: string | null; scope: string; topic: string | null; words: string | null }[]
   actions: { id: string; at: string | null; text: string | null }[]
   pushes: { id: string; at: string | null; kind: string; status: string; attempts: number; error: string | null }[]
