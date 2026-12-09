@@ -96,7 +96,7 @@ def test_the_phone_reviewer_is_told_whose_chat_it_is_and_what_never_goes_in_a_no
 # The trail, the review and what she reads
 # --------------------------------------------------------------------------- #
 
-def test_every_chat_she_sees_waits_on_a_trail_then_is_reviewed_once_and_taken_away(trail):
+def test_every_chat_she_sees_waits_on_a_trail_then_is_reviewed_once(trail):
     report(trail, band(message("e_b1", "Rina", "p_rina", "I'll bring snacks"),
                        message("e_b2", "Budi", "p_budi", "I'll drive us there")))
     report(trail, band(message("e_b1", "Rina", "p_rina", "I'll bring snacks"),
@@ -111,8 +111,9 @@ def test_every_chat_she_sees_waits_on_a_trail_then_is_reviewed_once_and_taken_aw
     assert phone_review.run_once(now=later(), judge=judge, policy=keep_all) is True
     assert "Rina (p1): I'll bring snacks" in seen["text"] and "Budi (p2): I'll drive us there" in seen["text"]
     assert "The user: great, see you saturday" in seen["text"] and 'group chat "Band"' in seen["text"]
-    assert not trail.bus.exists(phone_review._trail_key(trail.user, "c_band"))  # taken whole
-    assert phone_review.run_once(now=later(), judge=judge, policy=keep_all) is False
+    # Reviewed, but kept for her memory writer (PLAN_PEOPLE_P2.md 2d): let go once both are done with it.
+    assert len(phone_review.entries(trail.bus, trail.user, "c_band")) == 3
+    assert phone_review.run_once(now=later(), judge=judge, policy=keep_all) is False  # reviewed once
     with trail.db() as db:
         rina = db.scalar(select(PhonePerson.id).where(PhonePerson.display_name == "Rina"))
         notes = db.scalars(select(PracticeNote).where(PracticeNote.surface == "phone_person")).all()

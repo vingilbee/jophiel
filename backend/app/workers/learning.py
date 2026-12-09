@@ -57,6 +57,12 @@ def phone_review_once() -> bool:
     return phone_review.run_once()
 
 
+def memory_writer_once() -> bool:
+    from app.services import memory_writer
+
+    return memory_writer.run_once()
+
+
 def strategy_once() -> bool:
     from app.services import strategy
 
@@ -69,4 +75,5 @@ def place_memory_once() -> bool:
     return place_memory.run_once()
 
 
-__all__ = ["run_once", "trajectory_once", "practice_once", "strategy_once", "place_memory_once"]
+__all__ = ["run_once", "trajectory_once", "practice_once", "strategy_once", "place_memory_once",
+           "memory_writer_once"]

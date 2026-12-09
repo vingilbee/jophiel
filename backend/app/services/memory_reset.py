@@ -17,7 +17,7 @@ from app.db.models import (
     TrajectoryChunk, TrajectoryStream,
     AgentEventJob, CaptureBlob, CaptureGap, Conversation, DecisionAttempt, DecisionExecution, DesktopSession, EpisodicMemory, GameChallenge, GameExperience, GameLearnedSkill,
     GameLesson, GameProposal, GameReflectionJob, GameSkillAttempt, LearningMemory, MemoryConflict, MemoryContext,
-    MemoryCorrection, MemoryEntity, MemoryEntityLink, PersonLink, MemoryEvent, MemoryForget, MemoryForgottenSource, MemoryUpkeepPair,
+    MemoryCorrection, MemoryEntity, MemoryEntityLink, MemoryLetGoRequest, PersonLink, MemoryEvent, MemoryForget, MemoryForgottenSource, MemoryUpkeepPair,
     MemoryEvidence, MemoryJob, MemoryManagerState, Observation, ObservationBinding, ObservationProcessing,
     ObservationSource, MemoryEventEmbedding, RecallReceipt, RecallReconstruction, RecallReconstructionSource,
     RecallReference, SemanticMemory, WorkingItem, PhonePerson,
@@ -40,8 +40,10 @@ SCOPES: dict[str, tuple[type, ...]] = {
     # Entities (who memories are about) go after the facts and episodes that point at them.
     # The owner's own row and phone people's rows stay (the account and the phone records need them); their links
     # go (services/people.py).
+    # Requests to let something go go with the memories (PLAN_PEOPLE_P2.md). The memory writer's claims stay: they
+    # say which stretches were already written (they go with their conversations).
     "memory": (MemoryCorrection, MemoryConflict, MemoryForgottenSource, MemoryForget, MemoryUpkeepPair, SemanticMemory, EpisodicMemory,
-               MemoryEntityLink, PersonLink, MemoryEntity, LearningMemory, MemoryJob),
+               MemoryEntityLink, PersonLink, MemoryLetGoRequest, MemoryEntity, LearningMemory, MemoryJob),
     # Learned moves before attempts: they point at the attempt they came from.
     "game": (AgentEventJob, GameReflectionJob, GameExperience, GameLesson, GameProposal, GameChallenge,
              GameLearnedSkill, GameSkillAttempt),

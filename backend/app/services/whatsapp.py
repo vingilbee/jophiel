@@ -414,6 +414,7 @@ def dispatch_due_batch(db: Session) -> ChatJob | None:
         conversation_id=conversation.id, turn_id=turn_id, role="user",
         content=content, status="completed", source_channel="whatsapp",
         external_message_id=(inbound[0].provider_message_id if len(inbound) == 1 else None),
+        speaker_entity_id=conversation.user_id,  # the owner, on their linked WhatsApp (PLAN_PEOPLE_P2.md)
     )
     db.add(message)
     conversation.updated_at = now
