@@ -35,6 +35,7 @@ class Phone:
     def __init__(self, result: str = "done"):
         self.frames: list[dict] = []
         self.result = result
+        self.during = None  # what happens while the phone has it (an echo before its receipt)
         self.lock = threading.Lock()
 
     def __call__(self, user_id, conversation_id, action, args, *, target=None, view=None, asked_by="user",
@@ -42,9 +43,11 @@ class Phone:
         with self.lock:
             self.frames.append({**args, "action": action, "asked_by": asked_by, "action_id": action_id,
                                 "claimed": claimed, "session": target[0] if target else None})
-        phone_people.settle_outbound(action_id, self.result)
+        if self.during:
+            self.during(action_id)
+        first = phone_people.settle_outbound(action_id, self.result)
         text = "Reply sent" if self.result == "done" else "Reply sent, no answer yet. It may or may not have happened."
-        return phone_actions.Outcome(self.result, action_id, text)
+        return phone_actions.Outcome(self.result, action_id, text, first_sent=first)
 
 
 class Judge:
@@ -488,3 +491,43 @@ def test_two_messages_tied_for_newest_answer_the_person_but_bind_no_exchange(b3)
         said = answer(b3, handle, "I'm here!", found)
         assert said.startswith("Not sent") and "different exchange" in said
     assert b3.phone.frames == [] and outbound(b3) == []
+
+
+def test_an_early_echo_then_the_on_time_receipt_judge_the_reply_once(b3, monkeypatch):
+    """Fourth review: the phone posts her reply and its echo comes back before the on-time done. The echo first
+    knows it was sent and reads what it carried out; the receipt that follows reads nothing again, so a promise the
+    first reading left open isn't closed by a second one on the same evidence. One judge call per reply."""
+    from app.db.models import PhonePerson, WorkingItem
+    from app.services import memory_manager, person_promises
+    from app.services.promise_check import Reading, Verdict
+
+    report(b3.env, rina_dm(message("e_r1", "Rina", "p_rina", "can you send me the setlist?")))
+    found = targets(b3)
+    with b3.env.db() as db:
+        rina = db.scalar(select(PhonePerson).where(PhonePerson.display_name == "Rina"))
+        item = memory_manager.note_commitment(db, b3.user, "send Rina the setlist", person_id=rina.entity_id)
+        item.phone_conversation_id = "c_rina"
+        item_id = item.id
+        db.commit()
+    seen: list[dict] = []
+
+    def judge(task: dict) -> Reading:  # the words don't carry it out: the promise stays open
+        seen.append(task)
+        return Reading(promises=[Verdict(item=p["id"], kept=False) for p in task["promises"]])
+
+    completion = person_promises.kept_by_late_receipt
+    monkeypatch.setattr(person_promises, "kept_by_late_receipt",
+                        lambda action_id: completion(action_id, judge=judge, background=False))
+    b3.phone.during = lambda action_id: report(b3.env, rina_dm(
+        message("e_r1", "Rina", "p_rina", "can you send me the setlist?"), owner("e_echo", "here it comes"),
+        revision=2))
+    said = phone_replies.reply(
+        b3.user, b3.chat, ref(DM_KEY), "here it comes", targets=found, model=Judge(),
+        on_sent=lambda conversation, recipient, text: person_promises.kept_by_reply(
+            b3.user, conversation, recipient, text, judge=judge))
+    assert said == "Reply sent"
+    assert len(seen) == 1 and [p["owed"] for p in seen[0]["promises"]] == ["send Rina the setlist"]
+    [row] = outbound(b3)
+    assert row.status == "sent" and row.echo_event_id == "e_echo"
+    with b3.env.db() as db:
+        assert db.get(WorkingItem, item_id).closed_at is None

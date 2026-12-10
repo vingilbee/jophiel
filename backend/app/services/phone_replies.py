@@ -179,8 +179,9 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
          on_sent: Callable[[str, uuid.UUID | None, str], str] | None = None) -> str:
     """Send her ``text`` to ``target`` once for ``attempt_key``, if it passes every check. Returns what happened,
     in words her mind reads. ``on_sent(conversation id, recipient, text)``: when the phone took it (its answer says
-    done), what her words carried out (promises to that recipient bound to that conversation), said back after the outcome. A done that
-    comes late is read the same way (services/phone_actions.py ``_record_late``)."""
+    done and that answer first settled it as sent), what her words carried out (promises to that recipient bound to that
+    conversation), said back after the outcome. A done that comes late is read the same way (services/phone_actions.py
+    ``_record_late``); an echo that showed it sent first has already read it (``phone_people.ingest``): once per reply."""
     draft = " ".join((text or "").split())
     if not draft:
         return _held("there's no reply text")
@@ -226,7 +227,7 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
         user_id, chat_conversation_id, "reply_notification",
         {"key": target.key, "conversation_id": target.conversation_id, "revision": target.revision, "text": draft},
         target=again, view={"who": who, "text": draft}, asked_by="her", action_id=claim, claimed=True)
-    if on_sent is not None and outcome.status == "done":
+    if on_sent is not None and outcome.status == "done" and outcome.first_sent:
         try:
             # Only the promises bound to this conversation: the one the phone delivered it in.
             note = on_sent(target.conversation_id, fresh.recipient_person_id, draft)
