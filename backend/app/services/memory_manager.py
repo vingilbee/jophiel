@@ -299,9 +299,10 @@ def add_item(db: Session, user_id: uuid.UUID, *, kind: str, text_: str, owner: s
              context_id: uuid.UUID | None = None, parent_id: uuid.UUID | None = None, owed_to: str | None = None,
              done_when: str | None = None, due_at: datetime | None = None,
              source: Source | None = None, reason: str | None = None, user_words: str | None = None,
-             time_values: dict | None = None) -> WorkingItem:
+             time_values: dict | None = None, person_id: uuid.UUID | None = None) -> WorkingItem:
     """``reason``: why she concluded it, for what comes from her own thinking. ``time_values``: the ``time_*``
-    fields of a checked time reading (services/memory_time.ground)."""
+    fields of a checked time reading (services/memory_time.ground). ``person_id``: who it's with (the people
+    table; None: the owner)."""
     words = " ".join((text_ or "").split())
     if not words:
         raise MemoryError("invalid", "say what it is")
@@ -325,7 +326,7 @@ def add_item(db: Session, user_id: uuid.UUID, *, kind: str, text_: str, owner: s
                         owner=owner, owed_to=owed_to, text=words, done_when=done_when or None,
                         status=_open_status(kind), epistemic=epistemic, due_at=due_at,
                         reason=(reason or "").strip() or None, user_words=(user_words or "").strip() or None,
-                        **(time_values or {}))
+                        person_id=person_id, **(time_values or {}))
     db.add(entry)
     db.flush()
     _touch(context, now)
@@ -359,7 +360,7 @@ def open_promises(db: Session, user_id: uuid.UUID, *, owner: str = "columbina", 
 def note_commitment(db: Session, user_id: uuid.UUID, text_: str, *, owner: str = "columbina",
                     due_at: datetime | None = None, context_id: uuid.UUID | None = None,
                     source: Source | None = None, done_when: str | None = None,
-                    trigger: dict | None = None) -> WorkingItem:
+                    trigger: dict | None = None, person_id: uuid.UUID | None = None) -> WorkingItem:
     """Something one party owes the other. A promise to herself is an intention, not this. One promise records
     what is owed (``text_``), when (``due_at``) or on what condition (``trigger``: ``_trigger``), and what counts
     as done (``done_when``). A timed promise of hers also needs its durable wake (the tools schedule it with the
@@ -371,7 +372,7 @@ def note_commitment(db: Session, user_id: uuid.UUID, text_: str, *, owner: str =
                                            "for something you still have to do")
     owed_to = "user" if owner == "columbina" else "columbina"
     entry = add_item(db, user_id, kind="commitment", text_=text_, owner=owner, owed_to=owed_to, epistemic="reported",
-                     due_at=due_at, context_id=context_id, source=source, done_when=done_when)
+                     due_at=due_at, context_id=context_id, source=source, done_when=done_when, person_id=person_id)
     entry.trigger = _trigger(trigger)
     _met_already(entry, trigger)
     return entry
@@ -440,10 +441,12 @@ def fact_copy(text_: str) -> bool:
 
 
 def note_intention(db: Session, user_id: uuid.UUID, text_: str, *, context_id: uuid.UUID | None = None,
-                   epistemic: str = "inferred", source: Source | None = None) -> WorkingItem:
-    """Her own plan: nobody is let down if it lapses (it does, after MEMORY_INTENTION_HOURS)."""
+                   epistemic: str = "inferred", source: Source | None = None,
+                   person_id: uuid.UUID | None = None) -> WorkingItem:
+    """Her own plan: nobody is let down if it lapses (it does, after MEMORY_INTENTION_HOURS). ``person_id``: who
+    it's about (asking Theo how the audition went is Theo's)."""
     return add_item(db, user_id, kind="intention", text_=text_, owner="columbina", epistemic=epistemic,
-                    context_id=context_id, source=source)
+                    context_id=context_id, source=source, person_id=person_id)
 
 
 def add_plan(db: Session, user_id: uuid.UUID, text_: str, *, user_words: str, time_values: dict,
@@ -578,13 +581,14 @@ def resolve(db: Session, user_id: uuid.UUID, key: uuid.UUID | str, *, status: st
     return entry, children
 
 
-def keep_promise(db: Session, user_id: uuid.UUID, item_id: uuid.UUID, *, message_id: uuid.UUID,
+def keep_promise(db: Session, user_id: uuid.UUID, item_id: uuid.UUID, *, message_id: uuid.UUID | None,
                  reason: str, revision: int | None = None) -> WorkingItem | None:
     """A promise of hers kept by what she said, in the transaction that stores her delivered words (the chat
     worker's delivery commit): the message is its resolution evidence, so it counts kept exactly when it was
     delivered, and a worker that dies before or after that commit can neither lose nor repeat it. What she'd
     scheduled to come back to about it is dropped. Returns it, or None when it isn't an open promise of hers or
-    can't be kept yet (``unkeepable``: then it stays open)."""
+    can't be kept yet (``unkeepable``: then it stays open). ``message_id`` None: words that reached someone on the
+    phone (services/person_promises.py: no app message to cite; the reason says where)."""
     entry = db.scalar(select(WorkingItem).where(WorkingItem.id == item_id, WorkingItem.user_id == user_id)
                       .with_for_update())
     if (entry is None or entry.kind != "commitment" or entry.owner != "columbina" or entry.closed_at is not None
@@ -593,7 +597,8 @@ def keep_promise(db: Session, user_id: uuid.UUID, item_id: uuid.UUID, *, message
     if revision is not None and entry.revision != revision:
         return _changed_meanwhile(entry)
     _set_status(db, entry, "fulfilled", " ".join((reason or "kept").split())[:300], _now())
-    link(db, user_id, role="resolution", source=Source("message", message_id), item_id=entry.id)
+    if message_id is not None:
+        link(db, user_id, role="resolution", source=Source("message", message_id), item_id=entry.id)
     from app.services import coordinator
     coordinator.close_item_wakes(db, user_id, entry.id)
     _log({"op": "kept", "user": str(user_id), "item": str(entry.id), "message": str(message_id)})
@@ -1178,7 +1183,8 @@ def _promise_order(entry: WorkingItem) -> tuple:
 
 
 def _item_line(entry: WorkingItem, now: datetime, user_name: str, sourced: set[uuid.UUID], plans: dict,
-               held: dict[uuid.UUID, str] | None = None) -> str:
+               held: dict[uuid.UUID, str] | None = None, *, other: bool = False) -> str:
+    """``user_name``: who the item is with; ``other``: someone besides the owner (a promise of hers names them)."""
     tag = f"[{ref(entry)}]"
     lost = "" if entry.id in sourced or entry.epistemic == "inferred" else " (where it came from is no longer available)"
     status = "" if entry.status in ("active", "open", "planned") else f" ({entry.status}"
@@ -1191,7 +1197,8 @@ def _item_line(entry: WorkingItem, now: datetime, user_name: str, sourced: set[u
         if entry.id in plans:
             line += f'. Your game plan for it right now: "{plans[entry.id]}"'
     elif entry.kind == "commitment":
-        who = "You promised" if entry.owner == "columbina" else f"{user_name} promised you"
+        who = (f"You promised {user_name}" if other else "You promised") if entry.owner == "columbina" \
+            else f"{user_name} promised you"
         line = f"{who} {tag} ({_ago(entry.created_at, now)}): {entry.text}"
         if entry.due_at is not None:
             ahead = (entry.due_at - now).total_seconds()
@@ -1208,7 +1215,7 @@ def _item_line(entry: WorkingItem, now: datetime, user_name: str, sourced: set[u
         elif entry.status_reason and entry.status == "open":
             status = f" ({entry.status_reason})"
     elif entry.kind == "intention":
-        line = f"You mean to {tag}: {entry.text}"
+        line = f"You mean to {tag}: {entry.text}" + (f" (with {user_name})" if other else "")
     elif entry.kind == "hypothesis":
         line = f"You suspect {tag} (your own guess, not confirmed): {entry.text}"
     elif entry.kind == "decision":
@@ -1275,6 +1282,15 @@ def view(db: Session, user_id: uuid.UUID, *, user_name: str | None = None, now: 
     plans = {row.goal_item_id: (row.plan or {}).get("goal") for row in db.scalars(select(DesktopSession).where(
         DesktopSession.owner_user_id == user_id, DesktopSession.goal_item_id.is_not(None),
         DesktopSession.state.not_in(DESKTOP_TERMINAL_STATES))) if (row.plan or {}).get("goal")}
+    # Who each item is with (PLAN_PEOPLE_P3.md): someone else's promise or question is named as theirs.
+    from app.services import person_promises
+
+    names = {pid: person_promises.name(db, user_id, pid) for pid in {e.person_id for e in open_items}}
+
+    def line(entry: WorkingItem) -> str:
+        return _item_line(entry, now, names.get(entry.person_id) or name, sourced, plans, held,
+                          other=names.get(entry.person_id) is not None)
+
     by_context: dict[uuid.UUID, list[WorkingItem]] = {}
     for entry in open_items:
         by_context.setdefault(entry.context_id, []).append(entry)
@@ -1289,22 +1305,22 @@ def view(db: Session, user_id: uuid.UUID, *, user_name: str | None = None, now: 
             children.setdefault(entry.parent_id, []).append(entry)
     goal_lines = []
     for goal in goals[:VIEW_GOALS]:
-        goal_lines.append("  " + _item_line(goal, now, name, sourced, plans, held))
-        goal_lines += ["    - " + _item_line(c, now, name, sourced, plans, held)
+        goal_lines.append("  " + line(goal))
+        goal_lines += ["    - " + line(c)
                        for c in children.get(goal.id, [])[:VIEW_CHILDREN]]
     # Promises she owes with a time still ahead of its review first (soonest owed first), then her others newest
     # first, then theirs; questions newest first: the most recent ones are the ones a turn can still follow up or
     # let go of, and an old backlog never hides them. Any left out are still named by id, so none is out of reach.
     owed = sorted((e for e in mine if e.kind in ("commitment", "plan")), key=_promise_order)
-    commitments = ["  " + _item_line(e, now, name, sourced, plans, held) for e in owed[:VIEW_ITEMS]]
+    commitments = ["  " + line(e) for e in owed[:VIEW_ITEMS]]
     if len(owed) > VIEW_ITEMS:
         rest = owed[VIEW_ITEMS:]
         commitments.append(f"  {len(rest)} more open promise{'s' if len(rest) > 1 else ''} (older): "
                            + "; ".join(f'[{ref(e)}] "{_snippet(e.text)}"' for e in rest[:VIEW_HIDDEN_REFS])
                            + ("; …" if len(rest) > VIEW_HIDDEN_REFS else ""))
     asked = sorted((e for e in mine if e.kind == "question"), key=lambda e: e.updated_at, reverse=True)
-    questions = ["  " + _item_line(e, now, name, sourced, plans, held) for e in asked][:VIEW_ITEMS]
-    intentions = ["  " + _item_line(e, now, name, sourced, plans, held) for e in mine
+    questions = ["  " + line(e) for e in asked][:VIEW_ITEMS]
+    intentions = ["  " + line(e) for e in mine
                   if e.kind in ("intention", "hypothesis", "decision")][:VIEW_ITEMS]
     events = list(db.scalars(select(MemoryEvent).where(
         MemoryEvent.context_id == focus_ctx.id, MemoryEvent.kind.not_in(("item_added", "item_changed", "context_switched")),

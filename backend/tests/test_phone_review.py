@@ -82,9 +82,10 @@ def test_the_cap_is_per_person():
     assert [c.about for c in kept] == ["p2"] and "on p1" in dropped[0]
 
 
-def test_the_phone_reviewer_is_told_whose_chat_it_is_and_what_never_goes_in_a_note():
+def test_the_phone_reviewer_is_told_whose_chat_it_is_and_that_each_note_is_about_one_person():
     prompt = C.system_prompt(phone=True)
-    assert "This chat isn't with the user" in prompt and "Never a note about the user" in prompt
+    assert "This chat isn't with the user" in prompt and "Every note is about one person" in prompt
+    assert "Never a note about the user" not in prompt  # the user may come into a note (PLAN_PEOPLE_P3.md)
     assert "{" not in prompt and "No watch lines and no questions here" in prompt
     assert "Things other people said" not in prompt  # here other people are who she learns about
     text = C.render_stretch(_stretch())

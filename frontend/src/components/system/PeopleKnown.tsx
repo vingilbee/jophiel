@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { peopleApi } from '../../api/people'
-import type { KnownPerson } from '../../types/people'
+import type { KnownPerson, PersonMemory } from '../../types/people'
 
 /** Everyone she knows besides you. Erasing someone is your privacy switch: what's about them and what they told her
  *  goes for good (her own sent text stays). Asking her to forget something is different: she lets it go. */
@@ -9,6 +9,22 @@ export function PeopleKnown() {
   const [error, setError] = useState<string | null>(null)
   const [confirming, setConfirming] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [open, setOpen] = useState<string | null>(null)
+  const [memories, setMemories] = useState<Record<string, PersonMemory[] | 'error'>>({})
+
+  const toggle = async (person: KnownPerson) => {
+    if (open === person.id) {
+      setOpen(null)
+      return
+    }
+    setOpen(person.id)
+    try {
+      const found = await peopleApi.memories(person.id)
+      setMemories((m) => ({ ...m, [person.id]: found }))
+    } catch {
+      setMemories((m) => ({ ...m, [person.id]: 'error' }))
+    }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -79,12 +95,40 @@ export function PeopleKnown() {
               )}
             </div>
             <p className="mt-1 text-[12px] text-[#8C97A3]">
-              {person.how === 'talked' ? 'writes to you on your phone' : 'only talked about'} · {person.memories}{' '}
-              {person.memories === 1 ? 'memory' : 'memories'}
+              {person.how === 'talked' ? 'writes to you on your phone' : 'only talked about'} ·{' '}
+              <button
+                type="button"
+                className="hover:text-[#C9D1D9] hover:underline"
+                aria-expanded={open === person.id}
+                onClick={() => void toggle(person)}
+              >
+                {person.memories} {person.memories === 1 ? 'memory' : 'memories'}
+              </button>
             </p>
+            {open === person.id && <PersonMemories found={memories[person.id]} />}
           </li>
         ))}
       </ul>
     </section>
+  )
+}
+
+function PersonMemories({ found }: { found: PersonMemory[] | 'error' | undefined }) {
+  if (found === undefined) return <p className="mt-2 text-[12px] text-[#8C97A3]">Reading…</p>
+  if (found === 'error') return <p className="mt-2 text-[12px] text-[#FF8A80]">Could not read them.</p>
+  if (found.length === 0) return <p className="mt-2 text-[12px] text-[#8C97A3]">Nothing yet.</p>
+  return (
+    <ul className="mt-2 flex flex-col gap-1.5 border-t border-[#1C2228] pt-2">
+      {found.map((m) => (
+        <li key={m.id} className={`text-[12px] ${m.let_go ? 'text-[#5C6670]' : 'text-[#C9D1D9]'}`}>
+          {m.text}
+          <span className="ml-1 text-[#8C97A3]">
+            {m.told_by ? `· told by ${m.told_by}` : '· she saw it'}
+            {m.always_shown && ' · kept with them'}
+            {m.let_go && ' · let go'}
+          </span>
+        </li>
+      ))}
+    </ul>
   )
 }

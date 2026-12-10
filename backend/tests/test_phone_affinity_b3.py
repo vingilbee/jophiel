@@ -35,6 +35,7 @@ class Phone:
     def __init__(self, result: str = "done"):
         self.frames: list[dict] = []
         self.result = result
+        self.during = None  # what happens while the phone has it (an echo before its receipt)
         self.lock = threading.Lock()
 
     def __call__(self, user_id, conversation_id, action, args, *, target=None, view=None, asked_by="user",
@@ -42,9 +43,11 @@ class Phone:
         with self.lock:
             self.frames.append({**args, "action": action, "asked_by": asked_by, "action_id": action_id,
                                 "claimed": claimed, "session": target[0] if target else None})
-        phone_people.settle_outbound(action_id, self.result)
+        if self.during:
+            self.during(action_id)
+        first = phone_people.settle_outbound(action_id, self.result)
         text = "Reply sent" if self.result == "done" else "Reply sent, no answer yet. It may or may not have happened."
-        return phone_actions.Outcome(self.result, action_id, text)
+        return phone_actions.Outcome(self.result, action_id, text, first_sent=first)
 
 
 class Judge:
@@ -175,7 +178,7 @@ def test_the_messages_switch_off_or_unknown_sends_nothing(b3):
     assert b3.phone.frames == [] and outbound(b3) == []
 
 
-@pytest.mark.parametrize("change", ["pause", "remove", "revision", "speaker", "session", "authorization"])
+@pytest.mark.parametrize("change", ["pause", "remove", "revision", "speaker", "session"])
 def test_a_change_during_the_check_leaves_the_attempt_unsent_and_resuming_alone_sends_nothing(b3, change):
     report(b3.env, rina_dm(message("e_r1", "Rina", "p_rina", "where are you guys?")),
            band(message("e_b1", "Rina", "p_rina", "who's coming saturday?")))
@@ -195,14 +198,10 @@ def test_a_change_during_the_check_leaves_the_attempt_unsent_and_resuming_alone_
                                 message("e_b2", "Budi", "p_budi", "me!"), revision=2))
         elif change == "session":
             b3.state["session"] = ("session-b", None)
-        elif change == "authorization":
-            from test_phone_relationships import grant
-            grant(b3.env, "Rina", "Vincent is at the library", "tell Rina I'm at the library")
 
     said = answer(b3, handle, "Hey Rina!", found, Judge(during=during))
     why = {"pause": "Messages switch isn't on", "remove": "gone from their phone", "revision": "changed since",
-           "speaker": "changed since", "session": "phone it would go through changed",
-           "authorization": "what the user authorized"}[change]
+           "speaker": "changed since", "session": "phone it would go through changed"}[change]
     assert said.startswith("Not sent") and why in said, said
     assert b3.phone.frames == [] and outbound(b3) == []
     b3.state["phone"] = {"messages_on": True}
@@ -337,23 +336,24 @@ def test_a_due_follow_up_answered_expired_or_someone_else_talking_sends_nothing(
     assert b3.phone.frames == [] and outbound(b3) == []
 
 
-def test_a_request_for_space_reaches_the_check_on_a_follow_up(b3):
+def test_after_a_request_for_space_a_follow_up_is_hers_to_weigh_and_the_check_reads_only_codes(b3):
     from app.services import phone_relationships
     report(b3.env, rina_dm(message("e_r1", "Rina", "p_rina", "please don't ask me about the audition")))
     phone_relationships.note_request_for_space(
         b3.user, ref(DM_KEY), about=[phone_relationships.event_handle("c_rina", "e_r1")],
-        their_words="please don't ask me about the audition", everywhere=False, topic="the audition")
+        their_words="please don't ask me about the audition")
     follow_up = phone_replies.follow_up_for(b3.user, ref(DM_KEY))
     seen: list[str] = []
 
     def judge(system, user):
         seen.append(user)
-        return RC.Verdict(send=False, reveals=["the audition"], why="she asked to leave it alone")
+        return RC.Verdict(send=True)
 
-    said = phone_replies.reply(b3.user, b3.chat, ref(DM_KEY), "So, how did the audition go?", follow_up=follow_up,
+    # No code holds it back (PLAN_PEOPLE_P3.md): the memory is hers; the check reads her draft for codes only.
+    said = phone_replies.reply(b3.user, b3.chat, ref(DM_KEY), "Hope your week's going ok", follow_up=follow_up,
                                wake_id="w1", model=judge)
-    assert said.startswith("Held by the check") and "asked her to leave the audition alone" in seen[0]
-    assert b3.phone.frames == []
+    assert not said.startswith(("Held", "Not sent")), said
+    assert seen == ["HER MESSAGE TO CHECK\nHope your week's going ok"]
 
 
 # --------------------------------------------------------------------------- #
@@ -491,3 +491,43 @@ def test_two_messages_tied_for_newest_answer_the_person_but_bind_no_exchange(b3)
         said = answer(b3, handle, "I'm here!", found)
         assert said.startswith("Not sent") and "different exchange" in said
     assert b3.phone.frames == [] and outbound(b3) == []
+
+
+def test_an_early_echo_then_the_on_time_receipt_judge_the_reply_once(b3, monkeypatch):
+    """Fourth review: the phone posts her reply and its echo comes back before the on-time done. The echo first
+    knows it was sent and reads what it carried out; the receipt that follows reads nothing again, so a promise the
+    first reading left open isn't closed by a second one on the same evidence. One judge call per reply."""
+    from app.db.models import PhonePerson, WorkingItem
+    from app.services import memory_manager, person_promises
+    from app.services.promise_check import Reading, Verdict
+
+    report(b3.env, rina_dm(message("e_r1", "Rina", "p_rina", "can you send me the setlist?")))
+    found = targets(b3)
+    with b3.env.db() as db:
+        rina = db.scalar(select(PhonePerson).where(PhonePerson.display_name == "Rina"))
+        item = memory_manager.note_commitment(db, b3.user, "send Rina the setlist", person_id=rina.entity_id)
+        item.phone_conversation_id = "c_rina"
+        item_id = item.id
+        db.commit()
+    seen: list[dict] = []
+
+    def judge(task: dict) -> Reading:  # the words don't carry it out: the promise stays open
+        seen.append(task)
+        return Reading(promises=[Verdict(item=p["id"], kept=False) for p in task["promises"]])
+
+    completion = person_promises.kept_by_late_receipt
+    monkeypatch.setattr(person_promises, "kept_by_late_receipt",
+                        lambda action_id: completion(action_id, judge=judge, background=False))
+    b3.phone.during = lambda action_id: report(b3.env, rina_dm(
+        message("e_r1", "Rina", "p_rina", "can you send me the setlist?"), owner("e_echo", "here it comes"),
+        revision=2))
+    said = phone_replies.reply(
+        b3.user, b3.chat, ref(DM_KEY), "here it comes", targets=found, model=Judge(),
+        on_sent=lambda conversation, recipient, text: person_promises.kept_by_reply(
+            b3.user, conversation, recipient, text, judge=judge))
+    assert said == "Reply sent"
+    assert len(seen) == 1 and [p["owed"] for p in seen[0]["promises"]] == ["send Rina the setlist"]
+    [row] = outbound(b3)
+    assert row.status == "sent" and row.echo_event_id == "e_echo"
+    with b3.env.db() as db:
+        assert db.get(WorkingItem, item_id).closed_at is None

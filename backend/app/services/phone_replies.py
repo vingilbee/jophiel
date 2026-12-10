@@ -18,13 +18,15 @@ id that isn't the phone's owner; in a group the sender must be identified by con
 people with one name). Who it was for, and whether to answer at all, are her mind's.
 
 Every send goes through ``send``: the full text validated before anything (an over-long draft is held, never cut,
-and exactly the text the check read is the text that goes out), the B2 check (services/phone_reply_check.py) bound to
-the same notification, revision, conversation and recipient, everything checked again at the last backend send
-point (switches, the notification and its revision, who she'd answer, the phone session, what the user authorized
-and requests for space), then one claim per attempt (``phone_people.claim_outbound``: a replayed wake, a worker
-retry or two concurrent wakes publish at most once) before the dispatcher (services/phone_actions.py) sends it.
-Autonomous sends need the phone's Messages switch reported on (unknown counts as paused): the owner's switch, no
-backend flag. The handset checks the switch, conversation and revision once more when it executes.
+and exactly the text the check read is the text that goes out), the one content check left (services/
+phone_reply_check.py: no code, reset link or PIN, PLAN_PEOPLE_P3.md) bound to the same notification, revision,
+conversation and recipient, everything checked again at the last backend send point (switches, the notification and
+its revision, who she'd answer, the phone session), then one claim per attempt (``phone_people.claim_outbound``: a
+replayed wake, a worker retry or two concurrent wakes publish at most once) before the dispatcher
+(services/phone_actions.py) sends it. What she says is hers: someone's request for space is a memory she keeps with
+them, not a block in code. Autonomous sends need the phone's Messages switch reported on (unknown counts as paused):
+the owner's switch, no backend flag. The handset checks the switch, conversation and revision once more when it
+executes. A send the phone took keeps the promises to that person her words carry out (``on_sent``).
 """
 from __future__ import annotations
 
@@ -162,11 +164,9 @@ def _bound(material: phone_reply_check.Material, target: Target) -> bool:
 
 
 def _binding(material: phone_reply_check.Material) -> str:
-    """What must not change between the check and the send: the target, and what the user authorized and the
-    requests for space the check read."""
+    """What must not change between the check and the send: the target."""
     parts = [material.key, str(material.revision), material.conversation_id or "", material.recipient_sender or "",
-             material.answering_event or "",
-             str(material.recipient_person_id), *sorted(material.authorized), "\x01", *sorted(material.requests)]
+             material.answering_event or "", str(material.recipient_person_id)]
     return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
 
 
@@ -175,9 +175,13 @@ def _held(why: str) -> str:
 
 
 def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, text: str, attempt_key: str, *,
-         model: Callable | None = None, now: float | None = None) -> str:
+         model: Callable | None = None, now: float | None = None,
+         on_sent: Callable[[str, uuid.UUID | None, str], str] | None = None) -> str:
     """Send her ``text`` to ``target`` once for ``attempt_key``, if it passes every check. Returns what happened,
-    in words her mind reads."""
+    in words her mind reads. ``on_sent(conversation id, recipient, text)``: when the phone took it (its answer says
+    done and that answer first settled it as sent), what her words carried out (promises to that recipient bound to that
+    conversation), said back after the outcome. A done that comes late is read the same way (services/phone_actions.py
+    ``_record_late``); an echo that showed it sent first has already read it (``phone_people.ingest``): once per reply."""
     draft = " ".join((text or "").split())
     if not draft:
         return _held("there's no reply text")
@@ -193,9 +197,9 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
     if not check.send:
         from app.services import system_signals
         system_signals.emit(user_id, "mind", "phone", "held", target.conversation_id)
-        reveals = f" (it would reveal: {'; '.join(check.reveals)})" if check.reveals else ""
-        return (f"Held by the check before sending: {check.why}{reveals}. {NOTHING_SENT} You can say it "
-                "otherwise, ask the user privately, or leave it.")
+        carries = f" (it carries: {'; '.join(check.reveals)})" if check.reveals else ""
+        return (f"Held by the check before sending: {check.why}{carries}. {NOTHING_SENT} A code, a reset or sign-in "
+                "link or a PIN never goes to anyone through you; say it without one, or leave it.")
     if check.material is None or not _bound(check.material, target):
         return _held("the check read a different exchange than the one you're answering (it changed meanwhile)")
     # The last backend send point: everything again, after the model call.
@@ -210,11 +214,11 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
         log.warning("phone_replies: the conversation couldn't be read again before sending", exc_info=True)
         return _held("the conversation couldn't be read again just before sending")
     if not _bound(fresh, target) or _binding(fresh) != _binding(check.material):
-        return _held("what the user authorized, a request for space, or who you're answering changed during the "
-                     "check")
+        return _held("who you're answering changed during the check")
     claim = phone_people.claim_outbound(
         user_id, attempt_key, key=target.key, conversation_id=target.conversation_id, revision=target.revision,
-        text=draft, person_id=None if target.is_group else fresh.recipient_person_id)
+        text=draft, person_id=None if target.is_group else fresh.recipient_person_id,
+        recipient_person_id=fresh.recipient_person_id)
     if claim is None:
         return ("A reply for this was already sent or attempted (it's never sent twice). " + NOTHING_SENT)
     n = phone_notifications.find(user_id, target.handle)
@@ -223,6 +227,14 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
         user_id, chat_conversation_id, "reply_notification",
         {"key": target.key, "conversation_id": target.conversation_id, "revision": target.revision, "text": draft},
         target=again, view={"who": who, "text": draft}, asked_by="her", action_id=claim, claimed=True)
+    if on_sent is not None and outcome.status == "done" and outcome.first_sent:
+        try:
+            # Only the promises bound to this conversation: the one the phone delivered it in.
+            note = on_sent(target.conversation_id, fresh.recipient_person_id, draft)
+        except Exception:  # noqa: BLE001 - bookkeeping never changes what was sent
+            log.exception("phone_replies: what a sent reply carried out couldn't be recorded")
+            note = ""
+        return f"{outcome.text}\n{note}".strip()
     return outcome.text
 
 
@@ -232,21 +244,21 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
 
 def reply(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, handle: str, text: str, *,
           targets: list[dict] | None = None, follow_up: dict | None = None, wake_id: str | None = None,
-          model: Callable | None = None) -> str:
+          model: Callable | None = None, on_sent: Callable[[str, uuid.UUID | None, str], str] | None = None) -> str:
     """Her reply on a wake: to one of the messages that woke her (``targets``), or her follow-up come due
     (``follow_up``, once per due occurrence ``wake_id``)."""
     if follow_up is not None:
         target = follow_up_target(user_id, follow_up, handle)
         if isinstance(target, str):
             return _held(target) + " A later message from them can bring a fresh chance."
-        return send(user_id, chat_conversation_id, target, text, f"followup:{wake_id}", model=model)
+        return send(user_id, chat_conversation_id, target, text, f"followup:{wake_id}", model=model, on_sent=on_sent)
     bound = [t for raw in targets or [] if (t := Target.from_dict(raw)) is not None]
     target = _match(handle, bound)
     if target is None:
         return _held("that isn't a message that woke you; on this turn you can answer only "
                      + (", ".join(f"[{t.handle}]" for t in bound) or "none"))
     return send(user_id, chat_conversation_id, target, text, f"reply:{target.conversation_id}:{target.event_id}",
-                model=model)
+                model=model, on_sent=on_sent)
 
 
 def _person_for(user_id: uuid.UUID, conversation_id: str, sender_id: str) -> uuid.UUID | None:
@@ -261,23 +273,6 @@ def _person_for(user_id: uuid.UUID, conversation_id: str, sender_id: str) -> uui
             PhoneConversationMember.conversation_id == conversation.id,
             PhoneConversationMember.person_id == key.person_id))
         return member if member is not None and db.get(PhonePerson, member) is not None else None
-
-
-def _asked_for_space(user_id: uuid.UUID, person_id: uuid.UUID, conversation_id: str) -> bool:
-    """Whether the person has an active request for space (no topic: not to be reached out to) covering this
-    conversation (docs/PHONE_AFFINITY_PRIVACY_PLAN.md step 4: it stops her own follow-ups, and changes nothing
-    about how warm she is). A record that can't be read counts as one: a follow-up is never sent on a guess."""
-    from app.services import phone_relationships
-
-    try:
-        with SessionLocal() as db:
-            room = db.scalar(select(PhoneConversation).where(PhoneConversation.user_id == user_id,
-                                                             PhoneConversation.conversation_id == conversation_id))
-            return any(not b.topic for b in phone_relationships.active_boundaries(
-                db, user_id, person_id, room.id if room is not None else None))
-    except SQLAlchemyError:
-        log.warning("phone_replies: requests for space couldn't be read", exc_info=True)
-        return True
 
 
 def follow_up_for(user_id: uuid.UUID, handle: str) -> dict:
@@ -325,9 +320,6 @@ def follow_up_target(user_id: uuid.UUID, follow_up: dict, handle: str | None) ->
             return "who they are couldn't be read just now"
         if person is None or str(person) != str(follow_up.get("person_id")):
             return "the person there isn't the one this follow-up is for"
-        if _asked_for_space(user_id, person, conversation_id):
-            return ("they asked for space, so you don't reach out to them on your own (their own message to you can "
-                    "still be answered when it wakes you)")
         return target
     return ("the newest message there isn't from the person this follow-up is for (someone else wrote last, or it "
             "was answered), so there's nobody there you'd be answering")
@@ -337,8 +329,7 @@ def follow_up_lines(user_id: uuid.UUID, follow_up: dict) -> list[str]:
     """Her "Now" lines for a follow-up come due: who and where, and whether there's a live chance to write."""
     out = [f"- It's a follow-up with [{phone_people.handle(follow_up.get('person_id') or '')}] in one conversation "
            "on their phone" + (" (a group)" if follow_up.get("is_group") else " (a direct chat)")
-           + ". Reread it (read_phone_conversation) before deciding: they may have answered, asked for space or "
-           "moved on."]
+           + ". Reread it (read_phone_conversation) before deciding: they may have answered or moved on."]
     try:
         target = follow_up_target(user_id, follow_up, None)
     except Exception:  # noqa: BLE001 - unknown is said, never guessed

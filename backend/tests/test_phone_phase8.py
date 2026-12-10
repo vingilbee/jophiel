@@ -346,7 +346,7 @@ def test_new_actions_round_trip_with_their_lines(channel, monkeypatch):
     checked = []
     monkeypatch.setattr(phone_reply_check, "_judge", lambda system, user: checked.append(user) or {"send": True})
     post(channel, {"posted": [RINA]})
-    action, *_ = tools.build_phone_tools(channel.user, channel.conversation, request="tell Rina I'm on my way")
+    action, *_ = tools.build_phone_tools(channel.user, channel.conversation, )
     handle = phone_notifications.ref("n_rina")
     with channel.client.websocket_connect("/api/chat/ws", headers=headers(channel.token)) as ws:
         receive(ws, "history")
@@ -375,8 +375,8 @@ def test_new_actions_round_trip_with_their_lines(channel, monkeypatch):
     with channel.db() as db:
         lines = [row.content for row in phone_actions.history(db, channel.conversation)]
     assert lines == [text for *_, text in cases]
-    # The two messages to someone else passed the outgoing check, with what the user asked for.
-    assert len(checked) == 2 and all("tell Rina I'm on my way" in user for user in checked)
+    # The two messages to someone else passed the codes check, which reads her draft alone.
+    assert len(checked) == 2 and all(user.startswith("HER MESSAGE TO CHECK\n") for user in checked)
 
 
 def test_reply_and_dismiss_need_a_live_notification_and_replies_the_messages_switch(channel, monkeypatch):
@@ -527,9 +527,8 @@ def test_a_notification_moment_carries_what_she_promised_to_watch_for(channel):
         db.commit()
     post(channel, {"posted": [RINA]})
     _, _, moment = moment_for(channel)
-    # Beside someone else's words: that she's waiting for something, never what (privacy plan step 3).
-    assert "WHAT YOU'RE WAITING FOR\n- You have 1 open promise(s)" in moment.text
-    assert "Tell them when a WhatsApp message arrives" not in moment.text
+    # Beside someone else's words too: what she's waiting for, in full (information open, PLAN_PEOPLE_P3.md).
+    assert "You promised: Tell them when a WhatsApp message arrives" in moment.text
     phone_notifications.acknowledge_news(channel.user, phone_notifications.pending_news(channel.user)[:1])
     phone_state.report(channel.user, {"screen": "off"})
     _, _, quiet = moment_for(channel)

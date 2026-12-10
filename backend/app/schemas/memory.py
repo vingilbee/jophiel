@@ -217,14 +217,11 @@ class PhonePeopleOut(BaseModel):
 
 class PhonePersonReviewOut(BaseModel):
     """Everything held about one person (GET /api/memory/people/{id}/review; services/phone_relationships.review):
-    her notes on them, requests for space, authorizations."""
+    her notes on them, and what they asked of her (memories always shown with them)."""
 
     person: dict
     notes: list[dict] = []
-    boundaries: list[dict] = []
-    authorized: list[dict] = []
-    assessments: list[dict] = []
-    lessons: list[dict] = []
+    asked: list[dict] = []
 
 
 class PersonLinkSideOut(BaseModel):
@@ -248,6 +245,20 @@ class PersonLinkOut(BaseModel):
     created_at: datetime
     undone_at: datetime | None = None
     undone_reason: str | None = None
+
+
+class PersonMemoryOut(BaseModel):
+    """One memory about someone or that they told her (services/people.py ``memories_of``)."""
+
+    id: uuid.UUID
+    kind: str  # fact / episode
+    text: str
+    about: str | None = None  # who it's about, as she reads them
+    told_by: str | None = None  # who told her (none: she saw it herself)
+    basis: str | None = None  # said / told / saw
+    always_shown: bool = False  # kept with them, shown whenever she's with them (a request for space)
+    let_go: bool = False
+    created_at: datetime
 
 
 class KnownPersonOut(BaseModel):

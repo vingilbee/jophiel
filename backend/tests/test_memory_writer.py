@@ -138,10 +138,12 @@ def test_saw_only_for_someone_who_was_in_the_conversation():
     assert any("wasn't in the conversation" in a for a in checked.adjusted)
 
 
-def test_a_phone_memory_about_the_owner_is_refused_in_code():
+def test_a_phone_memory_about_the_owner_is_kept_like_any_other():
+    """PLAN_PEOPLE_P3.md: information is open; what a chat on their phone shows of the owner is hers too."""
     stretch = _stretch([_msg("m1", "p1", "is Vincent still sick?")], phone=True)
-    checked = W.check(W.Writing(memories=[_memory(about="user", refs=["m1"], content="Vincent is sick.")]), stretch)
-    assert checked.kept == [] and "about the user" in checked.dropped[0]
+    checked = W.check(W.Writing(memories=[_memory(about="user", refs=["m1"], content="Rina asked if Vincent is "
+                                                  "still sick.")]), stretch)
+    assert len(checked.kept) == 1 and checked.dropped == []
 
 
 def test_let_go_memories_are_never_written_again():
@@ -197,7 +199,7 @@ def test_a_let_go_request_must_be_in_the_askers_own_words():
 
 
 def test_the_prompt_says_whose_side_it_is_on_and_renders_the_stretch():
-    assert "{" not in W.system_prompt() and "never anything about the user" in W.system_prompt(phone=True)
+    assert "{" not in W.system_prompt() and "the user included" in W.system_prompt(phone=True)
     known = [W.Known("k1", "h1", "fact", "Maya's mom lives in Toronto.", "id1", told_by="user", let_go=True)]
     out = W.render(_stretch([_msg("m1", "p1", "hi")], known=known))
     assert "m1 [" in out and "Theo, on their phone (p1): hi" in out and "[let go:" in out
@@ -506,20 +508,15 @@ def test_a_phone_stretch_is_written_and_the_trail_waits_for_both(trail, _trace) 
         _memory(about="user", refs=["m2"], content="The user said nice.", key="x:user")])
     with trail.db() as db:
         retry_at = db.scalar(select(MemoryWrite.next_attempt_at))
-    asked = []
-
-    def policy(memories):
-        asked.append(memories)
-        return W.Verdicts(verdicts=[W.Verdict(id=m["id"], keep=True) for m in memories])
-
-    assert memory_writer.run_once(now=retry_at, model=_scripted(writing, seen), policy=policy)
+    assert memory_writer.run_once(now=retry_at, model=_scripted(writing, seen))
     assert seen["phone"] is True and "] The user: nice!" in seen["texts"][0]
     assert "- user = The user (whose phone it is)" in seen["texts"][0]
     [failed, record] = _records(_trace)
     assert record["outcome"] == "written" and record["where"] == {"phone": "c_theo"}
-    [memory] = record["memories"]
-    assert memory["sources"] == [{"phone": "c_theo", "event": "e1"}] and memory["basis"] == "said"
-    assert any("about the user" in d for d in record["dropped"]) and len(asked[0]) == 1
+    # Both kept: what's about the user in a chat on their phone is hers too (PLAN_PEOPLE_P3.md, no policy check).
+    theo, user_said = record["memories"]
+    assert theo["sources"] == [{"phone": "c_theo", "event": "e1"}] and theo["basis"] == "said"
+    assert not record["dropped"]
     # Both done: the entries are let go (tombstones, so the same message notified again isn't taken twice).
     assert phone_review.entries(trail.bus, trail.user, "c_theo") == []
     assert trail.bus.hlen(key) == 2
@@ -541,19 +538,6 @@ def test_a_review_that_runs_first_leaves_the_stretch_to_the_writer(trail, _trace
     [record] = _records(_trace)
     assert record["outcome"] == "written" and len(record["memories"]) == 1
     assert phone_review.entries(trail.bus, trail.user, "c_theo") == []  # both done: let go
-
-
-def test_a_phone_memory_failing_the_policy_is_not_kept_and_the_check_fails_closed(trail, _trace) -> None:
-    _post(trail, "c_rina", _m("e1", "Rina", "s_rina", "is Vincent still sick?"), now=time.time() - 7200)
-    writing = W.Writing(memories=[_memory(about="p1", refs=["m1"], content="Rina asked if Vincent is sick.")])
-
-    def down(memories):
-        raise RuntimeError("check model down")
-
-    assert memory_writer.run_once(now=datetime.now(timezone.utc) + timedelta(hours=2), model=_scripted(writing),
-                                  policy=down)
-    [record] = _records(_trace)
-    assert record["memories"] == [] and "policy check failed" in record["policy"][0]["why"]
 
 
 def test_on_a_phone_stretch_she_reads_only_what_came_from_that_person_or_chat(trail, _trace) -> None:

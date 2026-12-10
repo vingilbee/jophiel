@@ -117,7 +117,8 @@ def build_mind_tools(ev) -> list[BaseTool]:
         phone: when it's a follow-up with someone in a conversation on their phone (seeing how their audition went),
         that conversation's notification handle ("notif:1a2b3c4d"): who and where are kept, and when it comes due you
         reread it and can write to them there afresh if a reply button is still there. Never a draft: you decide
-        then. Leave it out when it's about the user.
+        then. Leave it out when it's about the user. On a turn with someone on the phone, what they asked you for
+        comes back to them, in their chat, without it.
         on: "desktop" or "phone" when you're coming back to look at something there (an install finishing, a
         download): if you've used it again meanwhile (you already looked), the wake moves to that much time after
         your last use instead of waking you for nothing.
@@ -157,6 +158,26 @@ def build_mind_tools(ev) -> list[BaseTool]:
                 raise ValueError(f"that {entry.kind} is already {entry.status}")
             kept = ""
             inherited_item = (moving.input or {}).get("item") if moving is not None else None
+            follow_up = None
+            if phone:
+                from app.services import phone_replies
+                follow_up = phone_replies.follow_up_for(ev.user_id, phone)
+                # Whether what she writes now may be shown when it comes due (kept to that conversation): only
+                # when she wrote it on a turn kept to that same conversation.
+                follow_up["set_on"] = ("phone" if getattr(ev, "phone_scope", None) == follow_up["conversation_id"]
+                                       else "owner")
+            # Who it's with (PLAN_PEOPLE_P3.md): the person on the phone it follows up with, else the one she'd
+            # answer on this wake (what they asked for comes back to them, in their chat), else the owner.
+            from app.db.models import PhonePerson
+            from app.services import person_promises
+            person_id = None
+            if follow_up is not None:
+                found = db.get(PhonePerson, uuid.UUID(str(follow_up["person_id"])))
+                person_id = found.entity_id if found is not None else None
+            elif asked_by == "user" and moving is None:
+                # The sender and conversation this wake is bound to (raises Unbound: never the owner, never
+                # whoever wrote last).
+                person_id, follow_up = person_promises.with_whom(db, ev)
             if entry is None and inherited_item is None and asked_by == "user" and getattr(ev, "promises", None):
                 # The promise she just noted in this evaluation is the one this keeps the time of: one promise,
                 # one wake, never a second copy.
@@ -171,7 +192,8 @@ def build_mind_tools(ev) -> list[BaseTool]:
                     entry = memory_manager.note_commitment(
                         db, ev.user_id, what, owner="columbina", due_at=due,
                         source=memory_manager.Source("message", ev.trigger_message_id)
-                        if ev.trigger_message_id and not ev.is_wake else None)
+                        if ev.trigger_message_id and not ev.is_wake else None, person_id=person_id)
+                    person_promises.bind(entry, follow_up)
                     kept = f' Kept as your promise [{memory_manager.ref(entry)}].'
                 except memory_manager.MemoryError as exc:
                     kept = f" (Not kept as a promise: {exc.message}.)"
@@ -186,14 +208,6 @@ def build_mind_tools(ev) -> list[BaseTool]:
                 memory_manager.drop_wait(promise, "its time moved")
                 if promise.status == "needs_review":
                     promise.status, promise.status_reason = "open", None
-            follow_up = None
-            if phone:
-                from app.services import phone_replies
-                follow_up = phone_replies.follow_up_for(ev.user_id, phone)
-                # Whether what she writes now may be shown when it comes due (kept to that conversation): only
-                # when she wrote it on a turn kept to that same conversation.
-                follow_up["set_on"] = ("phone" if getattr(ev, "phone_scope", None) == follow_up["conversation_id"]
-                                       else "owner")
             row = coordinator.schedule_wake(
                 db, user_id=ev.user_id, conversation_id=ev.conversation_id, about=what, due_at=due,
                 item_id=entry.id if entry is not None else None, origin=f"turn:{ev.request_id}", zone=ev.zone,
@@ -247,8 +261,8 @@ def build_mind_tools(ev) -> list[BaseTool]:
         return await _run(do)
 
     if getattr(ev, "phone_scope", None) is not None:
-        # Kept to one phone conversation: no background thinking (it would read the user's memory and come back
-        # beside someone else's words); coming back to them later stays open.
+        # A wake that can write to someone on the phone: no background thinking (what it concludes would come back
+        # on a wake that can't reach them); coming back to them later stays open.
         tools += [come_back_to, drop_come_back]
         return tools
     tools += [think_it_over, stop_thinking, come_back_to, drop_come_back]

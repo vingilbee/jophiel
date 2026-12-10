@@ -104,6 +104,9 @@ class Outcome:
     # after it (``data.screen`` as the phone sent it: in this process only, never stored).
     reason: str | None = None
     screen: dict | None = field(default=None, repr=False)
+    # A reply of hers: whether this answer is what first settled it as sent (an echo may have shown it first). What
+    # her words carried out is read only on the path that first knows it was sent, once per reply.
+    first_sent: bool = False
 
 
 class InvalidResult(ValueError):
@@ -384,8 +387,10 @@ def _record_late(client: redis.Redis, user_id: uuid.UUID, conversation_id: uuid.
     if action in CONTROL_ACTIONS:
         return  # no line per control action (the turn writes one); a late screen is simply dropped
     text = reply["text"]
-    if action == "reply_notification":
-        phone_people.settle_outbound(action_id, reply["status"])
+    if action == "reply_notification" and phone_people.settle_outbound(action_id, reply["status"]):
+        # Done after she'd moved on: what it carried out is read now, as for one done at once (PLAN_PEOPLE_P3.md).
+        from app.services import person_promises
+        person_promises.kept_by_late_receipt(action_id)
     if action == "get_position" and reply["status"] == "done":
         text = "Phone returned a location after the lookup timed out"
     _record_activity(client, user_id, conversation_id, dispatch_line_id(action_id), text, late=True, replace=True)
@@ -504,12 +509,11 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
                                              .decrypt(result["point"].encode())))
                 if private is not None and "screen" in result:
                     screen = json.loads(_cipher(private, result["key"], action_id).decrypt(result["screen"].encode()))
-                if recorded:
-                    phone_people.settle_outbound(action_id, result["status"])
+                first_sent = recorded and phone_people.settle_outbound(action_id, result["status"])
                 if not control and (action != "get_position" or result["status"] != "done"):
                     _try_record(client, user_id, conversation_id, action_id, result["text"])
                 return Outcome(result["status"], action_id, result["text"], point, reason=result.get("reason"),
-                               screen=screen)
+                               screen=screen, first_sent=first_sent)
     except (redis.RedisError, SQLAlchemyError, InvalidToken):
         log.warning("Phone action transport interrupted")
     if delivery is None:

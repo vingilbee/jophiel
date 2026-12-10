@@ -17,10 +17,10 @@ from sqlalchemy import select
 
 from app.ai import memory_writer as W
 from app.db.models import (
-    MemoryConflict, MemoryLetGoRequest, PhonePerson, SemanticMemory, WorkingItem,
+    MemoryConflict, MemoryLetGoRequest, SemanticMemory, WorkingItem,
 )
 from app.schemas.long_term_memory import CorrectionCandidate, TurnCheck
-from app.services import long_term_memory, memory_let_go, memory_writer, people, phone_reply_check, recall
+from app.services import long_term_memory, memory_let_go, memory_writer, people, recall
 from tests.db_support import database  # noqa: F401
 from tests.test_memory_writer import (  # noqa: F401 - _trace is an autouse fixture there, used here too
     NOW, _conversation, _fact, _memory, _person, _records, _say, _scripted, _theo_and_maya, _trace, _user,
@@ -326,41 +326,6 @@ def test_the_let_go_tool_needs_their_own_words(database) -> None:
 # --------------------------------------------------------------------------- #
 # A phone audience hears back only what it has seen
 # --------------------------------------------------------------------------- #
-
-
-def test_the_outgoing_check_reads_what_this_audience_has_seen(database) -> None:
-    with database() as db:
-        user = _user(db)
-        theo = _person(db, user, "Theo")
-        phone = PhonePerson(user_id=user.id, display_name="Theo", entity_id=theo.id, first_seen_at=NOW,
-                            last_seen_at=NOW)
-        db.add(phone)
-        db.flush()
-        _fact(db, user, "Theo plays bass.", entity_id=theo.id, told_by_entity_id=theo.id, basis="said",
-              sources=[{"phone": "c_dm", "event": "e1"}])
-        _fact(db, user, "Theo is job hunting.", entity_id=theo.id, told_by_entity_id=theo.id, basis="said",
-              sources=[{"phone": "c_other", "event": "e2"}])
-        _fact(db, user, "Theo owes the user money.", entity_id=theo.id, told_by_entity_id=user.id,
-              sources=[{"phone": "c_dm", "event": "e3"}])  # the user's words, even if said there
-        gone = _fact(db, user, "Theo's dad is ill.", entity_id=theo.id, told_by_entity_id=theo.id, basis="said",
-                     sources=[{"phone": "c_dm", "event": "e4"}])
-        memory_let_go.mark(gone, by=theo.id, source={"phone": "c_dm", "event": "e5"})
-        db.flush()
-        direct = phone_reply_check.remembered(db, user.id, "c_dm", phone, is_group=False)
-        group = phone_reply_check.remembered(db, user.id, "c_group", phone, is_group=True)
-        assert sorted(direct) == ["Theo is job hunting.", "Theo plays bass."]
-        # Someone only claiming to be Theo reads nothing of his.
-        impostor = _person(db, user, "Theo?")
-        fake = PhonePerson(user_id=user.id, display_name="Theo?", entity_id=impostor.id, first_seen_at=NOW,
-                           last_seen_at=NOW)
-        db.add(fake)
-        people.link(db, user.id, impostor.id, theo.id, basis="claimed", reason="says it's him")
-        db.flush()
-        assert phone_reply_check.remembered(db, user.id, "c_new", fake, is_group=False) == []
-        assert group == []  # what Theo told her elsewhere is news to a group
-        material = phone_reply_check.Material(audience="Theo (a direct chat)", is_group=False, recipient="Theo",
-                                              remembered=direct)
-        assert "Theo plays bass." in material.render("hey")
 
 
 # --------------------------------------------------------------------------- #

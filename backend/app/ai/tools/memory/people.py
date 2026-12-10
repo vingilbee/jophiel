@@ -23,13 +23,15 @@ Basis = Literal["owner", "seen", "claimed"]
 def build_link_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = None,
                      phone_scope: str | None = None) -> list[BaseTool]:
     """``message_id``: the user's own message this reply answers (the only thing ``basis="owner"`` can rest on).
-    ``phone_scope``: a wake kept to one phone conversation."""
+    ``phone_scope``: a wake that can write to someone on the phone (its conversation: where a link made there is
+    kept)."""
 
     def one(db, words: str):
-        found = people.resolve(db, user_id, words, phone_scope=phone_scope)
+        # Anyone she knows (PLAN_PEOPLE_P3.md: information is open on a phone wake too); a link made there is still
+        # that conversation's own record (``people.link`` ``scoped``), and never rests on the owner's word.
+        found = people.resolve(db, user_id, words)
         if not found:
-            where = " in this conversation" if phone_scope is not None else ""
-            raise PeopleError(f'no one you know{where} is "{" ".join(words.split())[:60]}"')
+            raise PeopleError(f'no one you know is "{" ".join(words.split())[:60]}"')
         if len(found) > 1:
             listed = "; ".join(w.text() for w in found[:people.SHOWN])
             raise PeopleError(f'"{" ".join(words.split())[:60]}" could be {len(found)} people ({listed}): name one '

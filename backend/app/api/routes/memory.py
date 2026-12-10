@@ -12,8 +12,9 @@
     DELETE /api/memory/people/{id}  erase one (a phone person's id, or a people-table id for someone only heard
                                   of): what they told her and what's about them, keys, memberships, her notes on
                                   them, requests for space, authorizations; her sent text stays; never the owner
-    GET /api/memory/people/{id}/review  everything held about one person: her notes, requests for space, grants
+    GET /api/memory/people/{id}/review  everything held about one person on the phone: her notes, what they asked
     GET /api/memory/everyone  everyone she knows besides the owner, with how and how much (erase one above)
+    GET /api/memory/people/{id}/memories  everything she remembers about one person or that they told her
     GET /api/memory/person-links  the people she found to be one person (services/people.py), newest first
     POST /api/memory/person-links/{id}/undo  undo one: each side keeps exactly what it had
 """
@@ -25,11 +26,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_owner
-from app.db.models import User
+from app.db.models import PhonePerson, User
 from app.db.session import get_db
 from app.schemas.memory import (
     ManagerStateOut, MemoryContextOut, MemoryCorrectionOut, MemoryEventOut, ObservationAdapterOut, ObservationOut, ObservationsOut,
-    KnownPersonOut, ObservationSourceOut, PersonLinkOut, PersonLinkUndoIn, PhonePeopleOut, PhonePersonOut, PhonePersonReviewOut,
+    KnownPersonOut, ObservationSourceOut, PersonLinkOut, PersonLinkUndoIn, PersonMemoryOut, PhonePeopleOut, PhonePersonOut,
+    PhonePersonReviewOut,
     RecallOut, RecallReceiptOut, WorkingItemOut, WorkingMemoryOut,
 )
 from app.services import (
@@ -124,6 +126,20 @@ def review_person(person_id: uuid.UUID, user: User = Depends(get_current_user),
 @router.get("/everyone", response_model=list[KnownPersonOut])
 def everyone(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[KnownPersonOut]:
     return [KnownPersonOut.model_validate(row) for row in people_service.everyone(db, user.id)]
+
+
+@router.get("/people/{person_id}/memories", response_model=list[PersonMemoryOut])
+def person_memories(person_id: uuid.UUID, user: User = Depends(get_current_user),
+                    db: Session = Depends(get_db)) -> list[PersonMemoryOut]:
+    """Everything she remembers about one person or that they told her (a people-table id, or a phone person's)."""
+    entity_id = person_id
+    phone = db.get(PhonePerson, person_id)
+    if phone is not None and phone.user_id == user.id:
+        entity_id = phone.entity_id
+    found = people_service.memories_of(db, user.id, entity_id)
+    if found is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+    return [PersonMemoryOut.model_validate(row) for row in found]
 
 
 @router.get("/person-links", response_model=list[PersonLinkOut])

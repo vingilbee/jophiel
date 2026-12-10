@@ -18,8 +18,7 @@ is stored here.
   or a score.
 - **"How do you feel about Rina?"** (``read_person``): what she knows of that person (her notes from looking back
   over their chats, services/phone_review.py), on the user's reply turns.
-- **B2** (services/phone_relationships.py): requests for space (shown by ``read_person``: they are active),
-  authorizations.
+- **B2** (services/phone_relationships.py): requests for space, memories of that person shown by ``read_person``.
 - **Inspection** (``inspect`` / ``delete_person``): ``/api/memory/people``. Deleting a person forgets them
   (services/people.py ``forget``): keys, memberships, her notes on them, their row in the people table and its
   links; her sent text stays (``person_id`` dropped).
@@ -108,6 +107,9 @@ def echo_id(message: dict) -> str:
 # Ingestion
 # --------------------------------------------------------------------------- #
 
+SENT_BY_ECHO = "phone_people.sent_by_echo"  # session info: replies of hers its echoes settled as sent
+
+
 def ingest(user_id: uuid.UUID | str, snapshots: Iterable[tuple[Any, list[dict]]], *,
            now: float | None = None) -> bool:
     """Record who wrote in these posted snapshots, in order, in one transaction of its own. Each is
@@ -122,10 +124,17 @@ def ingest(user_id: uuid.UUID | str, snapshots: Iterable[tuple[Any, list[dict]]]
         with SessionLocal.begin() as db:
             for notification, fresh in snapshots:
                 _ingest_one(db, user, notification, at, fresh)
-        return True
+            sent = list(db.info.pop(SENT_BY_ECHO, []))
     except Exception:  # noqa: BLE001 - the phone's report never fails because of this
         log.warning("phone_people: could not record who wrote for user %s", user_id, exc_info=True)
         return False
+    # Replies of hers first known as sent from their echo (committed now): what they carried out is read, as for one
+    # the phone said was done (services/person_promises.py, idempotent).
+    if sent:
+        from app.services import person_promises
+        for action_id in sent:
+            person_promises.kept_by_late_receipt(action_id)
+    return True
 
 
 def _ingest_one(db: Session, user_id: uuid.UUID, n: Any, now: datetime, fresh_owner: list[dict]) -> None:
@@ -210,7 +219,9 @@ def _match_echoes(db: Session, user_id: uuid.UUID, conversation_id: str, message
                   now: datetime) -> None:
     """Her replies coming back as ``owner`` messages newly shown in this conversation: matched only when exactly
     one of her sends fits. An owner message seen in an earlier snapshot is never matched later (it was there
-    before the send, or already judged)."""
+    before the send, or already judged), so a reply still in flight (``sending``: the phone posted it before its
+    receipt came back) is matched too: the echo shows it was sent, and a timeout after it never makes it unknown.
+    A reply first known as sent this way has what it carried out read once it's committed (``ingest``)."""
     for message in messages:
         if message.get("sender_id") != OWNER_SENDER or not _normalized(message.get("text")):
             continue
@@ -221,7 +232,7 @@ def _match_echoes(db: Session, user_id: uuid.UUID, conversation_id: str, message
         at = _message_at(message, now)
         rows = db.scalars(select(PhoneOutbound).where(
             PhoneOutbound.user_id == user_id, PhoneOutbound.conversation_id == conversation_id,
-            PhoneOutbound.status.in_(("sent", "unknown")), PhoneOutbound.echo_event_id.is_(None),
+            PhoneOutbound.status.in_(("sending", "sent", "unknown")), PhoneOutbound.echo_event_id.is_(None),
             PhoneOutbound.created_at >= at - ECHO_WINDOW, PhoneOutbound.created_at <= at + CLOCK_SKEW,
         ).with_for_update()).all()
         same = [row for row in rows if _normalized(row.text) == _normalized(message.get("text"))]
@@ -231,10 +242,13 @@ def _match_echoes(db: Session, user_id: uuid.UUID, conversation_id: str, message
         try:
             with db.begin_nested():
                 row.echo_event_id = event
-                if row.status == "unknown":
+                first_sent = row.status in ("sending", "unknown")
+                if first_sent:
                     row.status = "sent"
                 row.settled_at = row.settled_at or now
                 db.flush()
+            if first_sent and row.asked_by == "her":
+                db.info.setdefault(SENT_BY_ECHO, []).append(row.id)
         except IntegrityError:
             continue
 
@@ -267,15 +281,17 @@ def record_outbound(user_id: uuid.UUID, action_id: uuid.UUID, *, key: str, conve
 
 
 def claim_outbound(user_id: uuid.UUID, attempt_key: str, *, key: str, conversation_id: str, revision: int,
-                   text: str, person_id: uuid.UUID | None) -> uuid.UUID | None:
+                   text: str, person_id: uuid.UUID | None,
+                   recipient_person_id: uuid.UUID | None = None) -> uuid.UUID | None:
     """Claim one attempt of hers (affinity B3, services/phone_replies.py) before it's published: the ``sending``
     row, under ``attempt_key``. Returns its action id, or None when that attempt was already claimed (or the claim
-    couldn't be written: then nothing is sent). ``person_id`` only for a direct chat."""
+    couldn't be written: then nothing is sent). ``person_id`` only for a direct chat; ``recipient_person_id``: the
+    person it answers, in a group too (whose promises its delivery may keep)."""
     try:
         with SessionLocal.begin() as db:
             claimed = db.scalar(insert(PhoneOutbound).values(
                 id=uuid.uuid4(), user_id=user_id, conversation_id=conversation_id, person_id=person_id,
-                notification_key=key, revision=revision, text=text, asked_by="her", status="sending",
+                recipient_person_id=recipient_person_id, notification_key=key, revision=revision, text=text, asked_by="her", status="sending",
                 attempt_key=attempt_key[:300],
             ).on_conflict_do_nothing(index_elements=["user_id", "attempt_key"],
                                      index_where=PhoneOutbound.attempt_key.is_not(None))
@@ -286,22 +302,25 @@ def claim_outbound(user_id: uuid.UUID, attempt_key: str, *, key: str, conversati
         return None
 
 
-def settle_outbound(action_id: uuid.UUID, result: str) -> None:
+def settle_outbound(action_id: uuid.UUID, result: str) -> bool:
     """A reply's result: ``done`` -> sent, ``failed`` / ``refused`` / ``expired`` -> failed, no answer
     (``unconfirmed``) -> unknown (never resent). A late answer settles an unknown one, unless an echo already
-    showed it was sent."""
+    showed it was sent. Returns whether this call settled it as sent (once per reply)."""
     status = SETTLED.get(result)
     if status is None:
-        return
+        return False
     try:
         with SessionLocal.begin() as db:
-            db.execute(update(PhoneOutbound).where(
+            changed = db.scalar(update(PhoneOutbound).where(
                 PhoneOutbound.id == action_id,
                 or_(PhoneOutbound.status == "sending",
                     (PhoneOutbound.status == "unknown") & PhoneOutbound.echo_event_id.is_(None)),
-            ).values(status=status, settled_at=None if status == "unknown" else func.now()))
+            ).values(status=status, settled_at=None if status == "unknown" else func.now())
+                .returning(PhoneOutbound.id))
+        return changed is not None and status == "sent"
     except SQLAlchemyError:
         log.warning("phone_people: a reply's result could not be recorded", exc_info=True)
+        return False
 
 
 def echoed(user_id: uuid.UUID | str, events: Iterable[str]) -> set[str]:
@@ -521,11 +540,9 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
                 PhoneOutbound.user_id == user_id, PhoneOutbound.person_id == person.id,
                 PhoneOutbound.status.in_(("sent", "unknown"))).order_by(PhoneOutbound.created_at.desc())
                 .limit(SENT_SHOWN)).all()
-            # Requests for space (affinity B2) are active state: shown here.
-            from app.db.models import PhoneContactBoundary
-            space = db.scalars(select(PhoneContactBoundary).where(
-                PhoneContactBoundary.person_id == person.id, PhoneContactBoundary.lifted_at.is_(None))
-                .order_by(PhoneContactBoundary.created_at)).all()
+            # What they asked of her (requests for space): memories always shown with them.
+            from app.services import phone_relationships
+            space = phone_relationships.shown_always(db, user_id, people.linked(db, user_id, person.entity_id))
     except SQLAlchemyError:
         log.warning("phone_people: a person could not be read", exc_info=True)
         return "Couldn't read what you know about them just now. Don't say nothing is recorded."
@@ -544,9 +561,7 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
     else:
         lines.append("You have no notes on them yet: you haven't looked back over a chat with them.")
     if space:
-        lines.append("What they've asked of you (holds now): " + "; ".join(
-            f'"{b.words}"' + (f" (about {b.topic})" if b.topic else "")
-            + (" everywhere" if b.scope == "everywhere" else " in the conversation they said it in") for b in space))
+        lines.append("What they've asked of you: " + "; ".join(_clean(m.content, 300) for m in space))
     if sent:
         lines.append("What you've sent them through a reply button (newest first):")
         lines.extend(f"- {_span_ago(row.created_at, now)}: '{_clean(row.text, 200)}'"

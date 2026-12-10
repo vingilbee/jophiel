@@ -674,12 +674,12 @@ function sectionsFor(part: keyof PartFeeds, data: PartFeeds[keyof PartFeeds], tr
         },
         {
           id: 'space', sub: 'space', title: 'Requests for space',
-          hint: 'Someone asked her to back off: active at once, they stop her follow-ups, and the check reads them before any reply.',
+          hint: 'Someone asked her to back off: kept as a memory of them, shown to her whenever she is with them. Hers to honour; no code blocks her.',
           body: (
             <Timeline empty="No one has asked for space.">
               {f.space.map((b) => (
-                <Entry key={b.id} at={b.at} meta={join(b.person, b.scope === 'everywhere' ? 'everywhere' : b.conversation, b.topic && `about ${b.topic}`)}>
-                  “{b.words}”
+                <Entry key={b.id} at={b.at} meta={join(b.person, b.conversation)}>
+                  {b.words}
                 </Entry>
               ))}
             </Timeline>
