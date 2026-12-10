@@ -141,6 +141,28 @@ def test_a_phone_review_keeps_no_message_text_anywhere_it_writes(trail, monkeypa
     assert C.system_prompt(phone=True).count("never quote their") == 1
 
 
+def test_a_failed_phone_review_keeps_only_the_kind_of_failure(trail, monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(review, "TRACE_PATH", str(tmp_path / "trace.jsonl"))
+    report(trail, chat("n_theo", "c_theo", "Theo", [message("e_t1", "Theo", "p_theo", "my code is 4812")]))
+
+    def judge(text):
+        C.Question.model_validate({"question": ["my code is 4812"], "why": "x"})  # an error echoing its input
+
+    assert review.run_once(now=later(), judge=judge, policy=keep_all)
+    trace = (tmp_path / "trace.jsonl").read_text()
+    assert '"outcome": "failed: ValidationError"' in trace and "4812" not in trace
+    assert "4812" not in caplog.text
+    with trail.db() as db:
+        assert db.scalar(select(ConversationReview)).outcome == "failed"
+
+
+def test_an_emoji_only_message_is_never_kept_quoted():
+    assert C.scrub("Theo wrote 💔", ["💔"]) == "Theo wrote […]"
+    assert C.scrub("She sent 😂😂, then ❤️.", ["😂😂", "❤️"]) == "She sent […], then […]."
+    assert C.scrub("he wrote 'my code is 4812', ok!", ["my code is 4812", "ok"]) == "he wrote '[…]', ok!"
+    assert C.scrub("a plan, for dinner.", ["my secret plan is pineapple pizza tonight"]) == "a plan, for dinner."
+
+
 def test_a_message_arriving_during_the_review_is_the_next_stretchs_alone(trail):
     report(trail, band(message("e_b1", "Rina", "p_rina", "I'll bring snacks")))
     texts = []

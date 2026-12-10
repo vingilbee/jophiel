@@ -567,7 +567,10 @@ def check_questions(review: Review, stretch: Stretch) -> tuple[list[tuple[str, s
 
 QUOTE_WORDS = 6  # a run this long of a message's words, verbatim, is a quote
 QUOTE_GONE = "[…]"
-_WORD = re.compile(r"\w+(?:['’]\w+)*", re.UNICODE)  # an apostrophe only inside a word ("don't"), never a quote mark
+# A word (an apostrophe only inside it, "don't", never a quote mark), or one symbol that isn't punctuation: an emoji
+# and its modifiers each count, so an emoji-only message can be recognised when it's quoted.
+_PUNCT = re.escape("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~“”‘’«»„…—–·•¡¿")
+_WORD = re.compile(rf"\w+(?:['’]\w+)*|[^\w\s{_PUNCT}]", re.UNICODE)
 
 
 def _norm(word: str) -> str:
@@ -575,8 +578,10 @@ def _norm(word: str) -> str:
 
 
 def _distinct(word: str) -> bool:
-    """A one-word message worth treating as a quote on its own: a number or code, or a long word."""
-    return len(word) >= 8 or (len(word) >= 3 and any(c.isdigit() for c in word))
+    """A one-word message worth treating as a quote on its own: a number or code, a long word, or a symbol (an
+    emoji)."""
+    return (len(word) >= 8 or (len(word) >= 3 and any(c.isdigit() for c in word))
+            or not any(c.isalnum() for c in word))
 
 
 def scrub(text: str | None, messages: list[str], *, run: int = QUOTE_WORDS) -> str | None:

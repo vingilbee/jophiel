@@ -611,9 +611,11 @@ def _run_phone(now: datetime | None, judge, policy) -> bool:
         try:
             record = _review_phone(user_id, conversation, taken, judge=judge, policy=policy)
         except Exception as exc:  # noqa: BLE001 - this stretch's review is lost; what she does is unaffected
-            log.exception("conversation review: reviewing a chat on the phone failed")
+            # Only the kind of failure, never its text: an error can carry the messages it was handed (a model's
+            # validation error echoes its input), and nothing of a phone chat is kept outside the trail.
+            log.error("conversation review: reviewing a chat on the phone failed (%s)", type(exc).__name__)
             record = {"at": _now().isoformat(), "source": "phone", "user_id": user,
-                      "outcome": f"failed: {type(exc).__name__}: {str(exc)[:200]}"}
+                      "outcome": f"failed: {type(exc).__name__}"}
         finally:
             phone_review.prune(client, user, conversation)  # taken = reviewed: marked when taken
         _trace(record)
