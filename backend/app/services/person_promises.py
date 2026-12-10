@@ -6,9 +6,14 @@ names them). A promise to someone on the phone is kept only by words that reach 
 the phone took (``kept_by_reply``, read by the same promise check as the app chat's, services/promise_check.py),
 never by her words to the owner (``to_owner``: the app chat's delivery keeps only the owner's promises).
 
-Who a new item is with: on a wake that can write to someone on the phone, the person she'd answer (``with_whom``);
-otherwise the owner, unless she names someone (``person``: resolved by services/people.py, never matched on names to
-decide who's who).
+Who a new item is with: on a wake that can write to someone on the phone, the sender and conversation that wake is
+bound to (``with_whom``: its follow-up, or its one bound message), never the owner and never whoever wrote last
+there; when that can't be told, the tool says so (``Unbound``). Otherwise the owner, unless she names someone
+(``person``: resolved by services/people.py, never matched on names to decide who's who).
+
+A promise bound to someone on the phone keeps its conversation (``working_items.phone_conversation_id``): a reply
+keeps it only when it was delivered in that conversation, whether the phone said done at once or late
+(``kept_by_reply``; idempotent: a promise already kept is never read again).
 """
 from __future__ import annotations
 
@@ -24,28 +29,52 @@ from app.db.session import SessionLocal
 log = logging.getLogger(__name__)
 
 
+class Unbound(ValueError):
+    """Who this phone wake is with can't be told from what it's bound to: nothing is kept for anyone."""
+
+
 def with_whom(db: Session, ev) -> tuple[uuid.UUID | None, dict | None]:
-    """Who a promise made on this evaluation is with, and the phone follow-up that reaches them (the conversation
-    it binds to, ``phone_replies.follow_up_for``'s shape) when it's someone on the phone. ``(None, None)``: the
-    owner (no one to bind)."""
+    """Who a promise made on this evaluation is with, and the phone follow-up that reaches them (``person_id``,
+    ``conversation_id``, ``sender_id``…: ``phone_replies.follow_up_for``'s shape) when it's someone on the phone.
+    ``(None, None)``: not a phone wake (the owner). On a phone wake it's the sender and conversation the wake is
+    bound to: its follow-up, or the one person and conversation its bound messages share. Raises ``Unbound`` when
+    that isn't there or can't be read: never the owner, never the newest sender."""
     from app.services import phone_replies
 
     if ev is None or getattr(ev, "phone_scope", None) is None:
         return None, None
     follow_up = getattr(ev, "phone_follow_up", None)
-    if follow_up is None:
-        targets = getattr(ev, "reply_targets", None) or []
-        if not targets:
-            return None, None
+    if follow_up is not None:
+        conversation, sender = follow_up.get("conversation_id"), follow_up.get("sender_id")
+        person_id = follow_up.get("person_id")
+    else:
+        bound = {(t.get("conversation_id"), t.get("sender_id")) for t in getattr(ev, "reply_targets", None) or []}
+        if len(bound) != 1:
+            raise Unbound("this wake isn't bound to one person in one conversation"
+                          + (f" (it answers {len(bound)})" if bound else "") + ", so who it's with can't be told: "
+                          "nothing was kept. Name them (person) if it's for someone you know")
+        conversation, sender = next(iter(bound))
+        person_id = None
+    if not conversation or not sender:
+        raise Unbound("the conversation or sender this wake is bound to isn't known: nothing was kept")
+    if person_id is None:
         try:
-            follow_up = phone_replies.follow_up_for(ev.user_id, targets[-1]["handle"])
-        except ValueError:
-            follow_up = None
-    person = db.get(PhonePerson, uuid.UUID(str(follow_up["person_id"]))) if follow_up and follow_up.get(
-        "person_id") else None
-    if person is None or person.user_id != ev.user_id:
-        return None, None
-    return person.entity_id, {**follow_up, "set_on": "phone"}
+            person_id = phone_replies._person_for(ev.user_id, conversation, sender)
+        except Exception as exc:  # noqa: BLE001 - what can't be read binds no one
+            raise Unbound("who they are couldn't be read just now: nothing was kept") from exc
+    person = db.get(PhonePerson, uuid.UUID(str(person_id))) if person_id else None
+    if person is None or person.user_id != ev.user_id or person.entity_id is None:
+        raise Unbound("who wrote there isn't recorded yet: nothing was kept")
+    base = follow_up or {"person_id": str(person.id), "conversation_id": conversation, "sender_id": sender,
+                         "is_group": bool(next((t.get("is_group") for t in ev.reply_targets), False)),
+                         "event_id": next((t.get("event_id") for t in ev.reply_targets), None)}
+    return person.entity_id, {**base, "person_id": str(person.id), "set_on": "phone"}
+
+
+def bind(entry: WorkingItem | None, follow_up: dict | None) -> None:
+    """Record the conversation a promise to someone on the phone was made in (the only one that can keep it)."""
+    if entry is not None and follow_up and follow_up.get("conversation_id"):
+        entry.phone_conversation_id = str(follow_up["conversation_id"])[:128]
 
 
 def name(db: Session, user_id: uuid.UUID, person_id: uuid.UUID | None) -> str | None:
@@ -84,28 +113,76 @@ def open_with(db: Session, user_id: uuid.UUID, entity_ids) -> list[WorkingItem]:
         WorkingItem.closed_at.is_(None), WorkingItem.person_id.in_(ids)).order_by(WorkingItem.created_at)))
 
 
-def kept_by_reply(user_id: uuid.UUID, entity_id: uuid.UUID | None, text: str, *, evaluation=None,
-                  judge=None) -> str:
-    """Words the phone took for someone (``entity_id``): the promises to them these words carry out are kept now,
-    read by the promise check (fails closed: a promise it can't read stays open). Returns a line for her, or ""."""
-    from app.services import memory_manager, people, promise_check
+def open_in(db: Session, user_id: uuid.UUID, conversation_id: str) -> list[uuid.UUID]:
+    """Her open promises bound to this phone conversation, oldest first."""
+    return list(db.scalars(select(WorkingItem.id).where(
+        WorkingItem.user_id == user_id, WorkingItem.kind == "commitment", WorkingItem.owner == "columbina",
+        WorkingItem.closed_at.is_(None), WorkingItem.phone_conversation_id == conversation_id)
+        .order_by(WorkingItem.created_at)))
 
-    if entity_id is None or not (text or "").strip():
+
+def _first(evaluation) -> uuid.UUID | None:
+    """The promise whose wake this evaluation is, if any (read first)."""
+    raw = ((getattr(evaluation, "wake", None) or {}).get("input") or {}).get("item")
+    try:
+        return uuid.UUID(str(raw)) if raw else None
+    except ValueError:
+        return None
+
+
+def kept_by_reply(user_id: uuid.UUID, conversation_id: str | None, text: str, *, evaluation=None,
+                  judge=None) -> str:
+    """Words the phone delivered in ``conversation_id``: the promises bound to that conversation these words carry
+    out are kept now, read by the promise check (fails closed: a promise it can't read stays open). The promise this
+    wake is for is read first, then the rest in batches of ``promise_check.MAX``, so none is skipped. Idempotent: a
+    promise already kept isn't read again. Returns a line for her, or ""."""
+    from app.services import memory_manager, promise_check
+
+    if not conversation_id or not (text or "").strip():
         return ""
     with SessionLocal() as db:
-        ids = [p.id for p in open_with(db, user_id, people.linked(db, user_id, entity_id))]
+        ids = open_in(db, user_id, conversation_id)
     if not ids:
         return ""
-    promises = promise_check.candidates(user_id, ids)
-    kept, _ = promise_check.check(promises, text, judge=judge)
-    if not kept:
-        return ""
+    first = _first(evaluation)
+    if first in ids:
+        ids = [first] + [i for i in ids if i != first]
     done = []
-    with SessionLocal.begin() as db:
-        for item_id, revision in kept.items():
-            reason = (getattr(evaluation, "keeping", {}) or {}).get(item_id) or "your words reached them there"
-            entry = memory_manager.keep_promise(db, user_id, item_id, message_id=None, reason=reason,
-                                                revision=revision)
-            if entry is not None:
-                done.append(f'[{memory_manager.ref(entry)}] "{entry.text}"')
+    reasons = getattr(evaluation, "keeping", {}) or {}
+    for at in range(0, len(ids), promise_check.MAX):
+        promises = promise_check.candidates(user_id, ids[at:at + promise_check.MAX])
+        kept, _ = promise_check.check(promises, text, judge=judge)
+        if not kept:
+            continue
+        with SessionLocal.begin() as db:
+            for item_id, revision in kept.items():
+                entry = memory_manager.keep_promise(db, user_id, item_id, message_id=None,
+                                                    reason=reasons.get(item_id) or "your words reached them there",
+                                                    revision=revision)
+                if entry is not None:
+                    done.append(f'[{memory_manager.ref(entry)}] "{entry.text}"')
     return ("Kept, now that it reached them: " + "; ".join(done) + ".") if done else ""
+
+
+def kept_by_late_receipt(action_id: uuid.UUID, *, judge=None, background: bool = True) -> None:
+    """A reply of hers the phone said was done only after she'd moved on: the same completion as one done at once
+    (``kept_by_reply``, idempotent), run when the reply settles to sent. In the background by default: the
+    receipt's request never waits on a model."""
+    from app.db.models import PhoneOutbound
+
+    def run() -> None:
+        try:
+            with SessionLocal() as db:
+                row = db.get(PhoneOutbound, action_id)
+                if row is None or row.asked_by != "her" or row.status != "sent":
+                    return
+                user_id, conversation_id, text = row.user_id, row.conversation_id, row.text
+            kept_by_reply(user_id, conversation_id, text, judge=judge)
+        except Exception:  # noqa: BLE001 - bookkeeping never changes what was sent
+            log.exception("person_promises: a late receipt's promises couldn't be read")
+
+    if not background:
+        run()
+        return
+    import threading
+    threading.Thread(target=run, name="late-receipt-promises", daemon=True).start()

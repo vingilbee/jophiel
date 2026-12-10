@@ -14,7 +14,7 @@ from typing import Literal
 from langchain_core.tools import BaseTool, tool
 
 from app.db.session import SessionLocal
-from app.services import memory_manager
+from app.services import memory_manager, person_promises
 from app.services.memory_manager import MemoryError, Source
 
 ItemStatus = Literal["active", "suspended", "completed", "abandoned", "open", "fulfilled", "cancelled",
@@ -126,9 +126,15 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
         wake, else the owner (None). With the phone follow-up that reaches them, when it's the one she'd answer."""
         from app.services import people, person_promises
 
-        here, follow_up = person_promises.with_whom(db, evaluation)
         if not (person or "").strip():
-            return here, follow_up
+            try:
+                return person_promises.with_whom(db, evaluation)
+            except person_promises.Unbound as exc:
+                raise MemoryError("invalid", str(exc)) from None
+        try:
+            here, follow_up = person_promises.with_whom(db, evaluation)
+        except person_promises.Unbound:
+            here, follow_up = None, None  # someone she named: bound to no conversation
         found = people.resolve(db, user_id, person)
         if len(found) != 1:
             raise MemoryError("invalid", f'no one you know is called "{person}"' if not found else
@@ -241,6 +247,7 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
             entry = memory_manager.note_commitment(db, user_id, what, owner=who_owes, due_at=due, source=source,
                                                    done_when=done_when, trigger=condition(db, when, awaits),
                                                    person_id=person_id)
+            person_promises.bind(entry, follow_up)
             if evaluation is not None and who_owes == "columbina":
                 evaluation.promises.append(entry.id)
             return (f'Kept: promise [{memory_manager.ref(entry)}] "{entry.text}".'
@@ -282,8 +289,9 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
         relies_on: the ids in brackets of facts (fact:...) it only makes sense while they hold.
         person: who it's with, when it isn't who you're talking with now (a name, or a handle you were shown)."""
         def do(db) -> str:
-            entry = memory_manager.note_intention(db, user_id, what, source=source,
-                                                  person_id=whom(db, person)[0])
+            person_id, follow_up = whom(db, person)
+            entry = memory_manager.note_intention(db, user_id, what, source=source, person_id=person_id)
+            person_promises.bind(entry, follow_up)
             return f'Kept: intention [{memory_manager.ref(entry)}] "{entry.text}".' + relying(db, entry, relies_on)
         return await _run(do, user_id, "intention")
 

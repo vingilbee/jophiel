@@ -511,12 +511,12 @@ def build_reply_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, targets
                       follow_up: dict | None = None, wake_id: str | None = None, evaluation=None) -> list[BaseTool]:
     """``reply_notification`` for her own reply on a wake: to the messages that woke her (``targets``), or a
     follow-up come due (``follow_up``, its due occurrence ``wake_id``). app/ai/chat.py decides the turn.
-    ``evaluation``: her mind's; a reply the phone took keeps the promises to that person her words carry out
-    (``services/person_promises.kept_by_reply``)."""
+    ``evaluation``: her mind's; a reply the phone took keeps the promises bound to that conversation her words
+    carry out (``services/person_promises.kept_by_reply``)."""
     from app.services import person_promises, phone_replies
 
-    def on_sent(entity_id, text: str) -> str:
-        return person_promises.kept_by_reply(user_id, entity_id, text, evaluation=evaluation)
+    def on_sent(conversation: str, text: str) -> str:
+        return person_promises.kept_by_reply(user_id, conversation, text, evaluation=evaluation)
 
     where = ("the conversation this follow-up is for, through its notification (its handle is in \"Now\" when "
              "one is there)" if follow_up is not None else

@@ -213,8 +213,11 @@ a model with a written policy, fails closed); `phone_authority.py`, grants and `
 reviewer and memory writer keep what's about the owner too. A request for space is a memory she keeps
 (`note_request_for_space`, `always_shown`: shown whenever she's with them); no code blocks a follow-up. Promises per
 person (`services/person_promises.py`): `note_commitment` / `note_intention` / `come_back_to` take a person (on a phone
-wake, the one she'd answer, bound to that conversation); one to someone on the phone is kept only by a reply the phone
-took there (`reply_notification`'s `on_sent`, the promise check), never by her words to the owner. Who comes up
+wake, the sender and conversation the wake is bound to, else a tool error: never the owner or the newest sender); one
+to someone on the phone keeps its conversation (migration `e2b7d4a9c1f6`, `working_items.phone_conversation_id`) and
+is kept only by a reply delivered there, done at once (`reply_notification`'s `on_sent`) or late
+(`phone_actions._record_late`), read by the promise check with the wake's own promise first and then every other in
+batches; never by her words to the owner. Who comes up
 (`services/who_comes_up.py`): the person she's with plus anyone a message names, their memories and notes in her
 moment. Her prompts name people (`app/ai/naming.py`): "the user" reads as the owner by name ("your owner" without one)
 in the prompt and her tools' descriptions; app chat "You're speaking with {owner}", phone "This is {owner}'s phone.

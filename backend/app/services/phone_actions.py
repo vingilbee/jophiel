@@ -384,8 +384,10 @@ def _record_late(client: redis.Redis, user_id: uuid.UUID, conversation_id: uuid.
     if action in CONTROL_ACTIONS:
         return  # no line per control action (the turn writes one); a late screen is simply dropped
     text = reply["text"]
-    if action == "reply_notification":
-        phone_people.settle_outbound(action_id, reply["status"])
+    if action == "reply_notification" and phone_people.settle_outbound(action_id, reply["status"]):
+        # Done after she'd moved on: what it carried out is read now, as for one done at once (PLAN_PEOPLE_P3.md).
+        from app.services import person_promises
+        person_promises.kept_by_late_receipt(action_id)
     if action == "get_position" and reply["status"] == "done":
         text = "Phone returned a location after the lookup timed out"
     _record_activity(client, user_id, conversation_id, dispatch_line_id(action_id), text, late=True, replace=True)

@@ -1869,6 +1869,9 @@ class WorkingItem(Base, TimeFieldsMixin, LetGoMixin):
     # or goal it is; a row of the people table. The owner's row when no one else (``_item_person``). ``owner`` /
     # ``owed_to`` still say which side ("user" is that person, "columbina" her).
     person_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # A promise to someone on the phone: the conversation it was made in, the only one a reply that keeps it may
+    # reach them in (services/person_promises.py). None: the owner's, or one no phone reply can keep.
+    phone_conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False

@@ -285,22 +285,25 @@ def claim_outbound(user_id: uuid.UUID, attempt_key: str, *, key: str, conversati
         return None
 
 
-def settle_outbound(action_id: uuid.UUID, result: str) -> None:
+def settle_outbound(action_id: uuid.UUID, result: str) -> bool:
     """A reply's result: ``done`` -> sent, ``failed`` / ``refused`` / ``expired`` -> failed, no answer
     (``unconfirmed``) -> unknown (never resent). A late answer settles an unknown one, unless an echo already
-    showed it was sent."""
+    showed it was sent. Returns whether this call settled it as sent (once per reply)."""
     status = SETTLED.get(result)
     if status is None:
-        return
+        return False
     try:
         with SessionLocal.begin() as db:
-            db.execute(update(PhoneOutbound).where(
+            changed = db.scalar(update(PhoneOutbound).where(
                 PhoneOutbound.id == action_id,
                 or_(PhoneOutbound.status == "sending",
                     (PhoneOutbound.status == "unknown") & PhoneOutbound.echo_event_id.is_(None)),
-            ).values(status=status, settled_at=None if status == "unknown" else func.now()))
+            ).values(status=status, settled_at=None if status == "unknown" else func.now())
+                .returning(PhoneOutbound.id))
+        return changed is not None and status == "sent"
     except SQLAlchemyError:
         log.warning("phone_people: a reply's result could not be recorded", exc_info=True)
+        return False
 
 
 def echoed(user_id: uuid.UUID | str, events: Iterable[str]) -> set[str]:

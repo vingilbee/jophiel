@@ -176,10 +176,11 @@ def _held(why: str) -> str:
 
 def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, text: str, attempt_key: str, *,
          model: Callable | None = None, now: float | None = None,
-         on_sent: Callable[[uuid.UUID | None, str], str] | None = None) -> str:
+         on_sent: Callable[[str, str], str] | None = None) -> str:
     """Send her ``text`` to ``target`` once for ``attempt_key``, if it passes every check. Returns what happened,
-    in words her mind reads. ``on_sent(person entity id, text)``: when the phone took it (its answer says done),
-    what her words carried out (promises to that person), said back after the outcome."""
+    in words her mind reads. ``on_sent(conversation id, text)``: when the phone took it (its answer says done),
+    what her words carried out (promises bound to that conversation), said back after the outcome. A done that
+    comes late is read the same way (services/phone_actions.py ``_record_late``)."""
     draft = " ".join((text or "").split())
     if not draft:
         return _held("there's no reply text")
@@ -226,22 +227,13 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
         target=again, view={"who": who, "text": draft}, asked_by="her", action_id=claim, claimed=True)
     if on_sent is not None and outcome.status == "done":
         try:
-            entity = _entity_of(fresh.recipient_person_id)
-            note = on_sent(entity, draft)
+            # Only the promises bound to this conversation: the one the phone delivered it in.
+            note = on_sent(target.conversation_id, draft)
         except Exception:  # noqa: BLE001 - bookkeeping never changes what was sent
             log.exception("phone_replies: what a sent reply carried out couldn't be recorded")
             note = ""
         return f"{outcome.text}\n{note}".strip()
     return outcome.text
-
-
-def _entity_of(person_id: uuid.UUID | None) -> uuid.UUID | None:
-    """The people-table row of a phone person."""
-    if person_id is None:
-        return None
-    with SessionLocal() as db:
-        person = db.get(PhonePerson, person_id)
-        return person.entity_id if person is not None else None
 
 
 # --------------------------------------------------------------------------- #
@@ -250,7 +242,7 @@ def _entity_of(person_id: uuid.UUID | None) -> uuid.UUID | None:
 
 def reply(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, handle: str, text: str, *,
           targets: list[dict] | None = None, follow_up: dict | None = None, wake_id: str | None = None,
-          model: Callable | None = None, on_sent: Callable[[uuid.UUID | None, str], str] | None = None) -> str:
+          model: Callable | None = None, on_sent: Callable[[str, str], str] | None = None) -> str:
     """Her reply on a wake: to one of the messages that woke her (``targets``), or her follow-up come due
     (``follow_up``, once per due occurrence ``wake_id``)."""
     if follow_up is not None:

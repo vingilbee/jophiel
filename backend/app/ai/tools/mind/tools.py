@@ -170,13 +170,14 @@ def build_mind_tools(ev) -> list[BaseTool]:
             # answer on this wake (what they asked for comes back to them, in their chat), else the owner.
             from app.db.models import PhonePerson
             from app.services import person_promises
-            here, here_follow_up = person_promises.with_whom(db, ev)
-            person_id = here
+            person_id = None
             if follow_up is not None:
                 found = db.get(PhonePerson, uuid.UUID(str(follow_up["person_id"])))
                 person_id = found.entity_id if found is not None else None
-            elif asked_by == "user" and moving is None and here_follow_up is not None:
-                follow_up = here_follow_up
+            elif asked_by == "user" and moving is None:
+                # The sender and conversation this wake is bound to (raises Unbound: never the owner, never
+                # whoever wrote last).
+                person_id, follow_up = person_promises.with_whom(db, ev)
             if entry is None and inherited_item is None and asked_by == "user" and getattr(ev, "promises", None):
                 # The promise she just noted in this evaluation is the one this keeps the time of: one promise,
                 # one wake, never a second copy.
@@ -192,6 +193,7 @@ def build_mind_tools(ev) -> list[BaseTool]:
                         db, ev.user_id, what, owner="columbina", due_at=due,
                         source=memory_manager.Source("message", ev.trigger_message_id)
                         if ev.trigger_message_id and not ev.is_wake else None, person_id=person_id)
+                    person_promises.bind(entry, follow_up)
                     kept = f' Kept as your promise [{memory_manager.ref(entry)}].'
                 except memory_manager.MemoryError as exc:
                     kept = f" (Not kept as a promise: {exc.message}.)"
