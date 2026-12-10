@@ -413,9 +413,9 @@ def keep_user_note(db: Session, user_id: uuid.UUID, *, place: str, text: str, to
     that this one takes the place of (removed in the same transaction). At most so many of theirs per place and kind
     (``_limits``): past it, one has to be replaced."""
     chars, per_place = _limits(kind)
-    if kind in ("talk", "person"):  # one person, one place: her conversations with them
+    if kind in ("talk", "person"):  # the owner's, by the owner: place = their row in the people table
         from app.ai import conversation_review as C
-        surface, place = C.SURFACE, C.PLACE
+        surface, place = C.SURFACE, str(user_id)
     text = " ".join((text or "").split())
     place = " ".join((place or "").split())[: P.PLACE_CHARS]
     if not text or not place:

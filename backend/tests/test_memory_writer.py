@@ -24,7 +24,7 @@ from app.db.models import (
     MemoryWrite, SemanticMemory, User, WorkingItem,
 )
 from app.schemas.long_term_memory import TimeReading
-from app.services import memory_writer, people, phone_review
+from app.services import conversation_review, memory_writer, people, phone_review
 from tests.db_support import database, db_env  # noqa: F401
 
 NOW = datetime(2026, 12, 5, 18, tzinfo=timezone.utc)
@@ -460,6 +460,7 @@ def trail(db_env, monkeypatch):
         pytest.skip("Set TEST_REDIS_URL to exercise the trail")
     bus = redis.from_url(url)
     monkeypatch.setattr(phone_review, "_client", lambda: bus)
+    bus.delete(phone_review.USERS_KEY)  # only this test's user: never a trail left by another run
     with db_env.db() as db:
         user = _user(db)
         db.commit()
@@ -499,7 +500,7 @@ def test_a_phone_stretch_is_written_and_the_trail_waits_for_both(trail, _trace) 
     later = datetime.now(timezone.utc) + timedelta(hours=2)
     # The writer fails first: the review takes its stretch, the entries stay for the writer.
     assert memory_writer.run_once(now=later, model=_scripted(RuntimeError("model down")))
-    assert phone_review.run_once(now=time.time() + 7200, judge=lambda t: C.Review(summary="s"),
+    assert conversation_review.run_once(now=time.time() + 7200, judge=lambda t: C.Review(summary="s"),
                                  policy=lambda n: C.Verdicts(verdicts=[]))
     assert len(phone_review.entries(trail.bus, trail.user, "c_theo")) == 2
     seen: dict = {}
@@ -528,9 +529,9 @@ def test_a_review_that_runs_first_leaves_the_stretch_to_the_writer(trail, _trace
     from app.ai import conversation_review as C
 
     _post(trail, "c_theo", _m("e1", "Theo", "s_theo", "my mom moved to Lyon"), now=time.time() - 7200)
-    assert phone_review.run_once(now=time.time() + 7200, judge=lambda t: C.Review(summary="s"),
+    assert conversation_review.run_once(now=time.time() + 7200, judge=lambda t: C.Review(summary="s"),
                                  policy=lambda n: C.Verdicts(verdicts=[]))
-    assert phone_review.run_once(now=time.time() + 7200) is False  # nothing left to review: the user stays listed
+    assert conversation_review.run_once(now=time.time() + 7200) is False  # nothing left to review: the user stays listed
     assert trail.bus.sismember(phone_review.USERS_KEY, str(trail.user))
     writing = W.Writing(memories=[_memory(about="p1", refs=["m1"], content="Theo's mom moved to Lyon.")])
     assert memory_writer.run_once(now=datetime.now(timezone.utc) + timedelta(hours=2), model=_scripted(writing),

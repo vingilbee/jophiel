@@ -307,7 +307,7 @@ def relationship_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
     """What she knows of someone on the phone when she's with them: who else they are, her notes on them from
     looking back over chats they were in, and what they asked of her (always shown). ``conversation_pk`` is kept for
     callers; everything she knows of them is open to her anywhere (PLAN_PEOPLE_P3.md)."""
-    from app.services import people, phone_review
+    from app.services import conversation_review, people
 
     person = db.get(PhonePerson, person_id)
     if person is None or person.user_id != user_id:
@@ -315,13 +315,17 @@ def relationship_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
     name = _clean(person.display_name, 40) or phone_people.handle(person_id)
     out = [f"- {name} [{phone_people.handle(person_id)}]"]
     out += [f"- Linked by you: {line}" for line in people.link_lines(db, user_id, person.entity_id)]
-    notes = phone_review.note_lines(db, user_id, person_id)
+    notes = conversation_review.note_lines(db, user_id, person.entity_id)
     if notes:
         out.append("- What you've come to know of them, from looking back over chats they were in (your own "
                    "reading, to weigh; what they say now comes first):")
         out += [f"  - {line}" for line in notes]
     else:
         out.append("- You have no notes on them yet: you don't know them beyond what you remember of them.")
+    watch = conversation_review.watch_lines(db, user_id, person.entity_id)
+    if watch:
+        out.append("- What you're still trying to understand about them (from looking back):")
+        out += [f"  - {line}" for line in watch]
     asked = shown_always(db, user_id, people.linked(db, user_id, person.entity_id))
     if asked:
         out.append("- What they asked of you, in their words (you keep it with them; if they take it back, let it "
@@ -337,7 +341,7 @@ def relationship_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
 def review(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> dict | None:
     """Everything held about one person on the phone, for backend review: her notes on them, and what they asked of
     her (memories always shown with them)."""
-    from app.services import people, phone_review
+    from app.services import conversation_review, people
     person = db.scalar(select(PhonePerson).where(PhonePerson.id == person_id, PhonePerson.user_id == user_id))
     if person is None:
         return None
@@ -345,7 +349,9 @@ def review(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> dict | None
         "person": {"id": person.id, "handle": phone_people.handle(person.id), "display_name": person.display_name},
         "notes": [{"id": n.id, "kind": n.kind, "status": n.status, "source": n.source, "text": n.text,
                    "evidence": n.evidence, "updated_at": n.updated_at}
-                  for n in phone_review._note_rows(db, user_id, [str(person_id)])],
+                  for n in people.note_rows(db, user_id, people.linked(db, user_id, person.entity_id, owner_side=False),
+                                            ("talk", "person"))],
+        "watch": conversation_review.watch_lines(db, user_id, person.entity_id),
         "asked": [{"id": m.id, "content": m.content, "created_at": m.created_at}
                   for m in shown_always(db, user_id, people.linked(db, user_id, person.entity_id))],
     }

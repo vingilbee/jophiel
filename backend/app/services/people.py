@@ -507,7 +507,7 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
     records (keys, memberships; her sent text stays without them), what's still open with them (promises,
     questions: closed, their wakes dropped; the rows stay, without them: other records point at them), their links, their row, and their lines in the memory writer's trace. Anyone they were linked to stays as
     they were. Works on someone only heard of as on a phone person. Never the owner."""
-    from app.services import memory_writer, phone_review
+    from app.services import conversation_review, memory_writer
 
     if is_owner(user_id, entity_id):
         raise PeopleError("the user can't be forgotten as a person")
@@ -515,8 +515,8 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
     if entity is None:
         return False
     for phone in db.scalars(select(PhonePerson).where(PhonePerson.entity_id == entity_id)):
-        phone_review.forget(db, user_id, phone.id)
         db.delete(phone)
+    conversation_review.forget(db, user_id, entity_id)  # out of her looks back; their watch lines go with the row
     for model in (SemanticMemory, EpisodicMemory):
         db.execute(delete(model).where(model.user_id == user_id, or_(model.entity_id == entity_id,
                                                                      model.told_by_entity_id == entity_id)))

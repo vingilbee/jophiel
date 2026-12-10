@@ -120,12 +120,11 @@ def run(stop: threading.Event | None = None) -> None:
         # Her practice (services/practice.py): a stretch of her hands on a device reviewed once they've been still,
         # into her notes for that place. One model call per stretch, so its own thread.
         worker_specs.append(("practice", learning.practice_once, "macrovision:practice:wakeups", 5.0))
-        # Her conversation reviewer (services/conversation_review.py): a stretch of a conversation looked back on once
-        # it's been quiet a while; nothing to do most minutes, so it polls slowly.
+        # Her conversation reviewer (services/conversation_review.py): a stretch of a conversation (the app chat, or a
+        # chat on their phone) looked back on once it's been quiet a while, app first; nothing to do most minutes, so
+        # it polls slowly.
         worker_specs.append(("conversation-review", learning.conversation_review_once,
                              "macrovision:conversation-review:wakeups", 60.0))
-        # The same for chats on their phone (services/phone_review.py): the people she meets there.
-        worker_specs.append(("phone-review", learning.phone_review_once, "macrovision:phone-review:wakeups", 60.0))
         # Her memory writer (services/memory_writer.py, PLAN_PEOPLE_P2.md): what she keeps of a stretch of a
         # conversation (the app's, or a chat on the phone), per person. In shadow: its trace only. One model call per
         # stretch, retried with backoff; nothing to do most minutes, so it polls slowly.

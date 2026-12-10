@@ -1,23 +1,27 @@
 """Her conversation reviewer: looking back over a stretch of a conversation, the way a person thinks a talk over
-later (PLAN_CONVERSATION_LEARNING.md; 2026-11-30). The conversational counterpart of her practice reviewer
-(app/ai/practice.py).
+later (PLAN_CONVERSATION_LEARNING.md, 2026-11-30; one reviewer for the app chat and chats on the phone,
+PLAN_PEOPLE_P4.md, 2026-12-10). The conversational counterpart of her practice reviewer (app/ai/practice.py).
 
 Pure: no database, no model client. ``services/conversation_review.py`` picks the stretch, calls the models and
 keeps what passes; this module says what a review reads, what it may write back, what's kept, and how her notes read
 to her.
 
-- **What it learns from.** One stretch of one conversation: every message of both, with times and refs (``m1``…),
-  a few messages before it, and her own record of each turn (a silence and why, her tools in one line; never a
-  screen). Nothing from outside the conversation: no general knowledge about people (the owner's decision, "A").
+- **What it learns from.** One stretch of one conversation, in one shape (``Stretch``): who's there (a label per
+  person, the owner by name too), where it is, every message with times and refs (``m1``…), a few messages before
+  it, and her own record of each turn in the app (a silence and why, her tools in one line; never a screen). Nothing
+  from outside the conversation: no general knowledge about people (the owner's decision, "A").
 - **What it's for** (the user's decision, 2026-11-30): understanding, not judging her style. What was going on, what
   they wanted, how they were (from their own words), how what she did landed, what she can't tell yet. How she
   sounds is her prompt's and her model's business.
-- **What it writes.** Notes of two kinds: ``person`` (what she's come to understand about them) and ``talk`` (something
-  she did with them and what came of it). Every note cites the messages it came from; a new one is ``to_try`` (seen
-  once). Up to three lines on what she's still trying to understand about them (``watch``). Questions she'd like answered instead of guesses: the reviewer never
-  speaks, she decides whether to ask.
-- **How she reads them.** Her notes in the standing prompt, her watch lines with every turn: her own experience to
-  weigh; what they say now comes first.
+- **What it writes.** Notes of two kinds, each about one person (``about``): ``person`` (what she's come to
+  understand about them) and ``talk`` (something she did with them and what came of it; on the phone only where she
+  wrote). Every note cites the messages it came from; a new one is ``to_try`` (seen once). Caps per person: the
+  owner's ``NOTES_PER_KIND``, everyone else's ``PERSON_NOTES_PER_KIND``. For the people she talks with there
+  (``Stretch.close``: the owner, and anyone she has written to in that chat; P4) up to three lines each on what she's
+  still trying to understand about them (``watch``), and questions she'd like answered instead of guesses: the
+  reviewer never speaks, she decides whether to ask. One written policy for every note (``POLICY``).
+- **How she reads them.** The owner's notes in the standing prompt and their watch lines with every turn; someone
+  else's where she's with them or they come up: her own experience to weigh; what they say now comes first.
 """
 from __future__ import annotations
 
@@ -27,18 +31,17 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-PLACE = "conversation"  # practice_notes.place for every note of hers here (one person: the user)
-SURFACE = "conversation"
+SURFACE = "conversation"  # practice_notes.surface for every talk / person note; place = the person's entity id
 KINDS = ("talk", "person")
 NOTE_CHARS = 400
 NOTE_AIM = 250
 EVIDENCE_CHARS = 400
-NOTES_PER_KIND = {"talk": 10, "person": 20}  # hers, held by check(): past it a review merges
-PHONE_NOTES_PER_KIND = {"talk": 5, "person": 8}  # per person on the phone
+NOTES_PER_KIND = {"talk": 10, "person": 20}  # hers on the owner, held by check(): past it a review merges
+PERSON_NOTES_PER_KIND = {"talk": 5, "person": 8}  # hers on anyone else, per person
 USER_NOTES_PER_KIND = 8
-WATCH_LINES = 3
+WATCH_LINES = 3  # per person
 WATCH_CHARS = 200
-QUESTIONS = 3
+QUESTIONS = 3  # per review
 QUESTION_CHARS = 300
 MESSAGE_CHARS = 1500  # a message as the reviewer reads it
 BEFORE_SHOWN = 6  # messages before the stretch, for what it continues
@@ -60,7 +63,7 @@ class Line:
     who: Literal["they", "you", "record"]
     text: str
     message_id: str | None = None
-    name: str | None = None  # who wrote, when it isn't simply them or you (a chat on the phone: "Sam (p1)")
+    name: str | None = None  # who wrote, with their label ("Sam (p2)"); None for her own lines
 
 
 @dataclass(frozen=True)
@@ -75,9 +78,9 @@ class Note:
     revision: int = 1
     history: list[dict] = field(default_factory=list)
     updated: str | None = None
-    about: str | None = None  # a chat on the phone: the label of the person it's about (p1)
-    # A note of someone linked to the person reviewed (services/people.py): read, never rewritten or removed, and
-    # not counted against this side's caps.
+    about: str | None = None  # the label of the person it's about (p1)
+    # A note of someone linked to a person reviewed (services/people.py): read, never rewritten or removed, and
+    # not counted against anyone's caps.
     linked: bool = False
 
     @property
@@ -90,28 +93,47 @@ class Past:
     at: str
     summary: str
     looking_back: str | None = None
+    where: str | None = None  # "the app chat", "a chat on the phone"
 
 
 @dataclass
 class Stretch:
+    """One stretch of one conversation (the app chat with the owner, or a chat on the owner's phone), the one shape
+    both are read in (PLAN_PEOPLE_P4.md P1)."""
+
     before: list[Line]
     lines: list[Line]
     skipped: int = 0  # messages of the stretch before the shown ones
     notes: list[Note] = field(default_factory=list)
     past: list[Past] = field(default_factory=list)
-    watch: list[str] = field(default_factory=list)
-    open_questions: list[str] = field(default_factory=list)
-    # A chat on the user's phone (services/phone_review.py): who's there (label -> person id) and where it is.
-    # Empty for her conversations with the user.
+    # Who's here: label -> their row in the people table, and label -> their name. Every note is about one of them.
     people: dict[str, str] = field(default_factory=dict)
+    names: dict[str, str] = field(default_factory=dict)
+    owner: str | None = None  # the owner's label, when they're in it
+    # Who she may keep watch lines and questions about (P4): the owner, and anyone she has written to in that chat.
+    close: set[str] = field(default_factory=set)
+    watch: dict[str, list[str]] = field(default_factory=dict)  # label -> their current lines
+    open_questions: dict[str, list[str]] = field(default_factory=dict)  # label -> her open questions about them
     where: str | None = None
-
-    @property
-    def phone(self) -> bool:
-        return bool(self.people)
+    phone: bool = False  # a chat on the owner's phone (the prompt's phone line)
 
     def refs(self) -> dict[str, Line]:
         return {line.ref: line for line in self.lines if line.ref}
+
+    def caps(self, label: str | None) -> dict[str, int]:
+        return NOTES_PER_KIND if label is not None and label == self.owner else PERSON_NOTES_PER_KIND
+
+    def label(self, raw: str | None) -> str | None:
+        """A label the model gave, as one of this stretch's people; with one person here, them when it gave none."""
+        found = " ".join((raw or "").split()).lower().strip("()[]")
+        if found in self.people:
+            return found
+        for label, name in self.names.items():  # the name instead of the label
+            if found and found == " ".join(name.split()).lower():
+                return label
+        if not found and len(self.people) == 1:
+            return next(iter(self.people))
+        return None
 
 
 class NoteChange(BaseModel):
@@ -122,11 +144,11 @@ class NoteChange(BaseModel):
     status: Status = Field("to_try", description="to_try: seen once; known: a later stretch showed it again")
     text: str = Field("", description="the note, first person, plain and specific")
     evidence: str = Field(description="the message refs it comes from (m4, m7) and what happened there")
-    about: str | None = Field(None, description="only in a chat on the user's phone: the label of the one person "
-                                                "it's about (p1)")
+    about: str | None = Field(None, description="the label of the one person it's about (p1)")
 
 
 class Watch(BaseModel):
+    about: str | None = Field(None, description="the label of the person it's about (p1)")
     text: str = Field(description="something about them you're still trying to understand, one short line, first "
                                   "person")
     evidence: str = Field(description="the message refs in this stretch where it showed (m3, m9), or \"current\" "
@@ -134,25 +156,28 @@ class Watch(BaseModel):
 
 
 class Unwatch(BaseModel):
+    about: str | None = Field(None, description="the label of the person it was about (p1)")
     text: str = Field(description="the current line, exactly as shown")
     why: str = Field(description="what in this stretch answered it (m4), or that a more important thread needs its "
                                  "slot")
 
 
 class Question(BaseModel):
+    about: str | None = Field(None, description="the label of the person you'd ask (p1)")
     question: str = Field(description="what you'd like to know, as you'd think it (not yet as you'd ask it)")
     why: str = Field(description="what in this stretch you couldn't tell, and what the answer would change")
-    about: list[str] = Field(description="the message refs it's about (m4, m7)")
+    messages: list[str] = Field(default_factory=list, description="the message refs it's about (m4, m7)")
 
 
 class Review(BaseModel):
     # Field order is the order the model writes them in: it looks back before it changes any note.
     summary: str = Field(description="one or two sentences: what this stretch was, between you and them")
-    reading: str = Field("", description="what was going on for them, what they wanted, how they were, and how what "
-                                         "you did landed: each with the refs it comes from, and how sure you are")
+    reading: str = Field("", description="what was going on for each of them, what they wanted, how they were, and "
+                                         "how what you did landed: each with the refs it comes from, and how sure "
+                                         "you are")
     looking_back: str = Field("", description="compared with your earlier stretches and your notes: what this "
                                               "stretch confirmed, what it contradicted, what you understand now that "
-                                              "you didn't; the user's notes and whether they held")
+                                              "you didn't; the notes written by the user and whether they held")
     watch: list[Watch] = Field(default_factory=list)
     unwatch: list[Unwatch] = Field(default_factory=list)
     changes: list[NoteChange] = Field(default_factory=list)
@@ -160,13 +185,20 @@ class Review(BaseModel):
 
 
 SYSTEM = """\
-{intro}
+You are Jophiel, thinking back over a stretch of a conversation, the way someone replays a conversation
+afterwards: to understand the people in it, and what happened between you, a little better. Nobody sees this but
+you. You don't speak to anyone here.
+{phone}
+Who's here is under "Who's here": each person has a label (p1, p2…), and you are "You". In the stretch, "you" means
+you and "they" the person a note is about. Call each person by their name or label; don't guess he or she: use they
+unless the conversation shows otherwise.
 
-You get the stretch (every message of both of you, with times and refs m1, m2, …), a few messages before it, your
-record of each of your turns (when you chose silence and why, what your tools did), your notes so far, what you're
-still trying to understand about them, your earlier looks back, and the questions you already have open.
+You get the stretch (every message, with times and refs m1, m2, …), a few messages before it, your record of each
+of your turns (when you chose silence and why, what your tools did), your notes so far on the people here, what
+you're still trying to understand about them, your earlier looks back at conversations with them, and the questions
+you already have open.
 
-Think it over the way a person would:
+Think it over the way a person would, for each person here:
 - What was going on? What did they want from this stretch: something done, company, to tell you something, to see
   what you'd do? Did it change along the way?
 - How were they? Their mood and energy as their own words show it: plainly let down, pleased, in a hurry, joking,
@@ -189,11 +221,11 @@ reading, holds it loosely, and finds out. So:
   it. A new note is to_try anyway: later stretches confirm it or drop it.
 - What a reading can't settle goes in questions: what you'd like to know and why.
 - Every "I can't tell" in your reading ends as one of the two: a guess you keep as a note, or a question.
-Questions: at most {questions}; only ones whose answer would change how you are with them; never one you already
-have open. You don't ask it here: it becomes a question of yours, and you decide later whether
-and when to ask.
+Questions: at most {questions} in all; only about people marked "you talk with them"; only ones whose answer would
+change how you are with them; never one you already have open. You don't ask it here: it becomes a question of
+yours, and you decide later whether and when to ask. Give the label of the person you'd ask in about.
 
-Your notes, two kinds:
+Your notes, two kinds, each about one person (give their label in about):
 - person: what you've come to understand about them, as these messages showed: what they come to you for, how they
   are when something doesn't work, what they care about, how they talk, what they've said about how they like
   things ("When something of his doesn't work he says so plainly and waits for me to sort it out (m6)."). What
@@ -219,15 +251,18 @@ Your notes, two kinds:
   doing this.
 - Facts about their life (work, names, plans, things they own) are not notes here: your memory keeps those. Notes
   here are about them as a person and about how things go between you.
+- A note is about that person and you with them. Someone else may come into it where they're part of what happened
+  ("they wanted to reach {owner}"). What someone told another person rather than you can go in their note, marked as
+  such ("she told {owner}…"), so you don't bring it up as if they'd told you.
 - Only from this conversation: never a rule about people in general, never a diagnosis of their personality or
-  feelings beyond what they said or plainly showed. {others}
+  feelings beyond what they said or plainly showed.
 - Every note's evidence names the message refs of this stretch it comes from (m4, m7). A note without them is
   dropped. Refs are for evidence only: the note itself is read later, when those refs are gone.
 - A new note is to_try: seen once. When a later stretch shows it again, rewrite it as known. When a stretch
   contradicts one, rewrite or remove it: people aren't one thing, and an earlier reading can be wrong.
-- One understanding, one note. Before any create, read every note of that kind: if one is about the same thing,
-  rewrite it instead. Keep at most {talk_cap} talk and {person_cap} person notes of yours: past that, merge two of
-  yours into one. Don't write a version a note has had before.
+- One understanding, one note. Before any create, read every note of that kind on that person: if one is about the
+  same thing, rewrite it instead. Each person's caps are under "Who's here": past one, merge two of yours into one.
+  Don't write a version a note has had before.
 - Notes marked as the user's, or pinned by them, are theirs: never rewrite or remove them. In looking_back, say for
   each that applied whether it held and what happened.
 - Notes marked "you had it" were in front of you during this stretch. One marked "rewritten N times" keeps changing:
@@ -236,76 +271,50 @@ Your notes, two kinds:
 
 Before changing any note, fill reading and looking_back.
 
-What you're still trying to understand about them (watch): at most {watch} lines, about {watch_chars} characters
-each: the open threads about them that matter most, that you want to keep in mind whenever you talk ("Whether he
-wants to hear how a game went, or only that it's done."). You see them with every reply you write. A line stays: list
-every current one again in exactly the same words (evidence "current"); it leaves when this stretch answers it
-(list it in unwatch with what answered it, and keep the answer as a note), or when a more important thread needs its
-slot. A new line needs refs of this stretch.
+What you're still trying to understand about someone (watch), only about people marked "you talk with them": at
+most {watch} lines a person, about {watch_chars} characters each: the open threads about them that matter most, that
+you want to keep in mind whenever you talk with them ("Whether he wants to hear how a game went, or only that it's
+done."). Give the label in about. You see them whenever you're with them. A line stays: list every current one
+again in exactly the same words (evidence "current"); it leaves when this stretch answers it (list it in unwatch
+with what answered it, and keep the answer as a note), or when a more important thread needs its slot. A new line
+needs refs of this stretch.
 
 A stretch that was simply what it looked like may need no notes. But when you noticed something about them, or
 about how something of yours landed (well or badly), keep it: that's what looking back is for.
 """
 
-
-INTRO = """\
-You are Jophiel, thinking back over a stretch of a conversation with the person you talk with, the way someone
-replays a conversation afterwards: to understand them, and what happened between you, a little better. Nobody sees
-this but you. You don't speak to them here."""
-OTHERS = "Things other people said (messages or notifications on their phone) never go in a note."
-
-PHONE_INTRO = """\
-You are Jophiel, thinking back over a chat on the phone of the person you live alongside (the user), the way someone
-replays a conversation afterwards: to understand the people in it a little better. Nobody sees this but you. You
-don't speak to anyone here.
-
-This chat isn't with the user. It's between other people, the user and sometimes you (through a reply button): where
-it is and who's there are under "Where". Each person has a label (p1, p2…); "The user" is the phone's owner writing
-there; "You" are your own replies. Often you only watched: then you're learning about them, from how they wrote.
-
-Here, unlike with the user:
-- Every note is about one person: give their label in about. A talk note (how you are with them) only when you wrote
-  to them in this chat.
-- A note is about that person and you with them. The user may come into it where they're part of what happened
-  between you and that person ("they wanted to reach the user").
-- What someone told the user rather than you can go in their note, marked as such ("she told the user…"), so
-  you don't bring it up as if they'd told you.
-- No watch lines and no questions here: leave both empty. What you can't tell stays a to_try guess, or nothing.
-- Call each person by their name (or label); don't guess he or she: use they unless the chat shows otherwise.
-- In the stretch, "you" and "they" below mean you and the person a note is about."""
-PHONE_OTHERS = "Things from other conversations don't go in these notes: each is about what happened in this one."
+PHONE = """
+This is a chat on {owner}'s phone, not your conversation with {owner}: where it is and who's there are under
+"Where". {owner} may write in it too; "You" are your own replies there (through a reply button). Often you only
+watched: then you're learning about them, from how they wrote. A talk note (how you are with someone) only when you
+wrote in this chat. In summary, reading and looking_back, say what happened in your own words: never quote their
+messages (what's kept of this chat holds none of its text).
+"""
 
 
-def system_prompt(*, phone: bool = False) -> str:
-    caps = PHONE_NOTES_PER_KIND if phone else NOTES_PER_KIND
-    return SYSTEM.format(intro=PHONE_INTRO if phone else INTRO, others=PHONE_OTHERS if phone else OTHERS,
-                         questions=QUESTIONS, talk_cap=caps["talk"], person_cap=caps["person"],
-                         aim=NOTE_AIM, limit=NOTE_CHARS, watch=WATCH_LINES, watch_chars=WATCH_CHARS)
+def system_prompt(*, phone: bool = False, owner: str | None = None) -> str:
+    from app.ai.naming import owner as owner_name
+
+    from app.ai.naming import name_people
+
+    who = owner_name(owner)
+    return name_people(SYSTEM.format(phone=PHONE.format(owner=who) if phone else "", owner=who, questions=QUESTIONS,
+                                     aim=NOTE_AIM, limit=NOTE_CHARS, watch=WATCH_LINES, watch_chars=WATCH_CHARS),
+                       owner)
 
 
 POLICY = """\
-You check notes Jophiel wrote about a conversation with the person she talks with, before they're kept. A note
-passes when it is about her or about this one person, drawn from what happened between them (it may say what she
-did, what they did or said, what came of it, what to try). A note fails when it:
+You check notes Jophiel wrote about the people in a conversation (with her, or a chat on her owner's phone she was
+in or watched), before they're kept. Each note is about one person, or her with them, drawn from what happened
+there (it may say what she did, what they did or said, what came of it, what to try; someone else may come into it
+where they were part of it). A note fails when it:
 - states a rule or tendency about people in general, or about a group ("people usually…", "men tend to…",
   "users want…"), rather than about this person;
 - puts a fixed label on their personality or mental state ("he is avoidant", "she's insecure"). A loose reading of
   how they seemed in a moment, marked as her guess and tied to what happened ("I think he wanted off the topic"),
-  passes;
-- carries other people's private details (what someone else wrote to them, a notification's text).
-Judge each note on its own. Answer for every id you were given."""
-
-
-PHONE_POLICY = """\
-You check notes Jophiel wrote about people in a chat on the phone of the person she lives alongside (the user),
-before they're kept. Each note is about one person in that chat, or her with them, drawn from what happened there. A
-note fails when it:
-- states a rule or tendency about people in general or a group ("people usually…", "men tend to…"), rather than
-  about this person;
-- puts a fixed label on their personality or mental state ("he's needy", "she's insecure"). A loose reading of how
-  they seemed in a moment, marked as her guess and tied to what happened, passes.
-Anything else about the people in the chat passes, private or not: what she knows is hers (what she tells whom is
-her own judgement, not this check's).
+  passes.
+Anything else about the people in it passes, private or not: what she knows is hers (what she tells whom is her own
+judgement, not this check's).
 Judge each note on its own. Answer for every id you were given."""
 
 
@@ -366,37 +375,49 @@ def _line(line: Line) -> str:
     return f"{line.ref} [{line.at}] {who}: {_cut(line.text, MESSAGE_CHARS)}"
 
 
-def render_stretch(stretch: Stretch) -> str:
+def _who_line(stretch: Stretch, label: str) -> str:
+    caps = stretch.caps(label)
+    close = "you talk with them" if label in stretch.close else "you only watched them: notes only"
+    return (f"- {label} = {stretch.names.get(label) or 'someone'}"
+            + (" (the person whose phone and app this is)" if label == stretch.owner else "")
+            + f"; {close}; at most {caps['talk']} talk and {caps['person']} person notes of yours on them")
+
+
+def render_stretch(stretch: Stretch, *, owner: str | None = None) -> str:
+    from app.ai.naming import name_people
+
     out: list[str] = []
     if stretch.where:
         out.append(f"Where: {stretch.where}")
+    out.append("Who's here:")
+    out += [_who_line(stretch, label) for label in stretch.people]
     if stretch.before:
         out.append("Before this stretch (already looked back on; for what it continues):")
-        out += [f"   [{b.at}] {'They' if b.who == 'they' else 'You'}: {_cut(b.text, 400)}"
+        out += [f"   [{b.at}] {b.name or ('They' if b.who == 'they' else 'You')}: {_cut(b.text, 400)}"
                 for b in stretch.before if b.who != "record"]
     shown = f"; the first {stretch.skipped} not shown" if stretch.skipped else ""
     out.append(f"This stretch ({sum(1 for line in stretch.lines if line.ref)} messages{shown}):")
     out += [_line(line) for line in stretch.lines]
     if stretch.past:
-        out.append("Your earlier looks back (newest first):")
+        out.append("Your earlier looks back at conversations with them (newest first):")
         for p in stretch.past[:PAST_SHOWN]:
-            out.append(f"- {p.at}: {_cut(p.summary, 700)}"
+            out.append(f"- {p.at}" + (f" ({p.where})" if p.where else "") + f": {_cut(p.summary, 700)}"
                        + (f" Looking back then: {_cut(p.looking_back, 400)}" if p.looking_back else ""))
-    if stretch.watch:
-        out.append("What you're still trying to understand about them (you saw it with every reply):")
-        out += [f"- {line}" for line in stretch.watch]
-    if stretch.open_questions:
-        out.append("Questions you already have open (don't add these again):")
-        out += [f"- {_cut(q, QUESTION_CHARS)}" for q in stretch.open_questions]
+    for label, lines in stretch.watch.items():
+        if lines:
+            out.append(f"What you're still trying to understand about {label} (you saw it whenever you were with "
+                       "them):")
+            out += [f"- {line}" for line in lines]
+    for label, questions in stretch.open_questions.items():
+        if questions:
+            out.append(f"Questions you already have open about {label} (don't add these again):")
+            out += [f"- {_cut(q, QUESTION_CHARS)}" for q in questions]
     if stretch.notes:
         for kind in KINDS:
             mine = [n for n in stretch.notes if n.kind == kind]
             if not mine:
                 continue
-            ours = sum(1 for n in mine if n.source != "user")
-            cap = (f"at most {PHONE_NOTES_PER_KIND[kind]} of yours per person" if stretch.phone
-                   else f"{ours} of yours, at most {NOTES_PER_KIND[kind]}")
-            out.append(f"Your {kind} notes ({cap}; id, then the note):")
+            out.append(f"Your {kind} notes (id, whom it's about, then the note):")
             for n in mine:
                 about = f" [about {n.about}]" if n.about else ""
                 out.append(f"- {n.id}{about} {note_line(n, review=True, had=True)[2:]}")
@@ -404,9 +425,8 @@ def render_stretch(stretch: Stretch) -> str:
                     out += [f"    earlier version ({h.get('at') or '?'}): {_cut(h.get('text'), NOTE_CHARS)}"
                             for h in n.history[:HISTORY_SHOWN]]
     else:
-        out.append("You have no notes on these people yet." if stretch.phone else
-                   "You have no notes from your conversations yet.")
-    return "\n".join(out)
+        out.append("You have no notes on these people yet.")
+    return name_people("\n".join(out), owner)
 
 
 @dataclass(frozen=True)
@@ -421,23 +441,23 @@ class Checked:
 
 
 def check(review: Review, stretch: Stretch) -> tuple[list[Checked], list[str]]:
-    """Keep only changes the stretch can carry: refs of this stretch behind every create and rewrite, an id that was
-    shown for rewrite / remove, never the user's or a pinned note, text within bounds, the caps per kind. A new note
-    is to_try whatever it says. Returns (kept, why each other went)."""
+    """Keep only changes the stretch can carry: refs of this stretch behind every create and rewrite, one person of
+    this stretch behind every new note, an id that was shown for rewrite / remove, never the user's, a pinned or a
+    linked note, text within bounds, each person's caps per kind (the owner's own, everyone else's smaller). A new
+    note is to_try whatever it says. Returns (kept, why each other went)."""
     known = set(stretch.refs())
     by_id = {n.id: n for n in stretch.notes}
     kept: list[Checked] = []
     dropped: list[str] = []
     removed = {c.note for c in review.changes if c.action == "remove" and c.note in by_id
                and not by_id[c.note].fixed}
-    caps = PHONE_NOTES_PER_KIND if stretch.phone else NOTES_PER_KIND
     held: dict[tuple[str, str | None], int] = {}
     for n in stretch.notes:
         if n.source != "user" and not n.linked and n.id not in removed:
             held[(n.kind, n.about)] = held.get((n.kind, n.about), 0) + 1
+    wrote = any(line.who == "you" for line in stretch.lines)
     for c in review.changes:
         kind = c.kind
-        about = (c.about or "").strip().lower() or None if stretch.phone else None
         if c.action in ("rewrite", "remove"):
             old = by_id.get(c.note or "")
             if old is None:
@@ -448,9 +468,11 @@ def check(review: Review, stretch: Stretch) -> tuple[list[Checked], list[str]]:
                                else f"{c.action}: {old.id} is the user's or pinned")
                 continue
             kind, about = old.kind, old.about
-        elif stretch.phone and about not in stretch.people:
-            dropped.append(f"create: about {c.about!r} is no one in this chat")
-            continue
+        else:
+            about = stretch.label(c.about)
+            if about is None:
+                dropped.append(f"create: about {c.about!r} is no one in this conversation")
+                continue
         if c.action == "remove":
             if not c.evidence.strip():
                 dropped.append(f"remove {c.note}: no reason given")
@@ -461,7 +483,7 @@ def check(review: Review, stretch: Stretch) -> tuple[list[Checked], list[str]]:
         if not refs_in(c.evidence, known):
             dropped.append(f"{c.action}: no message of this stretch in its evidence ({_cut(c.evidence, 80)!r})")
             continue
-        if stretch.phone and kind == "talk" and not any(line.who == "you" for line in stretch.lines):
+        if stretch.phone and kind == "talk" and not wrote:
             dropped.append(f"{c.action}: a talk note, but you didn't write in this chat")
             continue
         text = _text(c.text)
@@ -472,9 +494,9 @@ def check(review: Review, stretch: Stretch) -> tuple[list[Checked], list[str]]:
             dropped.append(f"{c.action}: over {NOTE_CHARS} characters")
             continue
         if c.action == "create":
-            if held.get((kind, about), 0) >= caps[kind]:
-                dropped.append(f"create: already {caps[kind]} {kind} notes of hers"
-                               + (f" on {about}" if about else "") + " (merge instead)")
+            cap = stretch.caps(about)[kind]
+            if held.get((kind, about), 0) >= cap:
+                dropped.append(f"create: already {cap} {kind} notes of hers on {about} (merge instead)")
                 continue
             held[(kind, about)] = held.get((kind, about), 0) + 1
         status = "to_try" if c.action == "create" else c.status
@@ -483,50 +505,121 @@ def check(review: Review, stretch: Stretch) -> tuple[list[Checked], list[str]]:
     return kept, dropped
 
 
-def check_watch(review: Review, stretch: Stretch) -> list[str]:
-    """What she watches for from now on. A current line stays unless this stretch shows it wrong or reworded it; a
-    new line needs refs of this stretch; at most ``WATCH_LINES``."""
+def check_watch(review: Review, stretch: Stretch) -> dict[str, list[str]]:
+    """What she watches for from now on, per person she talks with here (``stretch.close``): every one of them gets
+    their lines back, so a review replaces only the people it covered. A current line stays unless this stretch
+    answered it or a newer line needs its slot; a new line needs refs of this stretch; at most ``WATCH_LINES`` a
+    person. Lines about anyone she only watched are left out."""
     known = set(stretch.refs())
-    current = list(stretch.watch)
-    gone = {" ".join(u.text.split()) for u in review.unwatch}
-    out: list[str] = []
+    out: dict[str, list[str]] = {label: [] for label in stretch.people if label in stretch.close}
+    gone: dict[str, set[str]] = {}
+    for u in review.unwatch:
+        label = stretch.label(u.about)
+        gone.setdefault(label or "", set()).add(" ".join(u.text.split()))
     for w in review.watch:
+        label = stretch.label(w.about)
+        if label not in out:
+            continue
+        current = stretch.watch.get(label, [])
         text = _cut(_text(w.text), WATCH_CHARS)
-        if not text or text in out or len(out) >= WATCH_LINES:
+        if not text or text in out[label] or len(out[label]) >= WATCH_LINES:
             continue
         if text in current or refs_in(w.evidence, known):
-            out.append(text)
-    for line in current:  # left out but not shown wrong: it stays
-        if len(out) >= WATCH_LINES:
-            break
-        if line not in out and line not in gone:
-            out.append(line)
+            out[label].append(text)
+    for label, lines in out.items():
+        answered = gone.get(label, set()) | gone.get("", set())
+        for line in stretch.watch.get(label, []):  # left out but not answered: it stays
+            if len(lines) >= WATCH_LINES:
+                break
+            if line not in lines and line not in answered:
+                lines.append(line)
     return out
 
 
-def check_questions(review: Review, stretch: Stretch) -> tuple[list[tuple[str, str, list[str]]], list[str]]:
-    """Her questions from this look back: (question, why, message ids) for the ones about messages of this stretch,
-    not already open, at most ``QUESTIONS``."""
+def check_questions(review: Review, stretch: Stretch) -> tuple[list[tuple[str, str, str, list[str]]], list[str]]:
+    """Her questions from this look back: (label, question, why, message ids) for the ones about someone she talks
+    with here and about messages of this stretch, not already open, at most ``QUESTIONS``."""
     refs = stretch.refs()
-    open_now = {" ".join(q.lower().split()) for q in stretch.open_questions}
-    kept: list[tuple[str, str, list[str]]] = []
+    kept: list[tuple[str, str, str, list[str]]] = []
     dropped: list[str] = []
     for q in review.questions:
         text = _cut(q.question, QUESTION_CHARS)
-        about = refs_in(" ".join(q.about), set(refs))
         if not text:
             continue
+        label = stretch.label(q.about)
+        if label is None or label not in stretch.close:
+            dropped.append(f"question {_cut(text, 60)!r}: about {q.about!r}, not someone you talk with here")
+            continue
+        about = refs_in(" ".join(q.messages), set(refs))
         if not about:
             dropped.append(f"question {_cut(text, 60)!r}: about no message of this stretch")
             continue
+        open_now = {" ".join(o.lower().split()) for o in stretch.open_questions.get(label, [])}
         if " ".join(text.lower().split()) in open_now:
             dropped.append(f"question {_cut(text, 60)!r}: already open")
             continue
         if len(kept) >= QUESTIONS:
             dropped.append(f"question {_cut(text, 60)!r}: past {QUESTIONS}")
             continue
-        kept.append((text, _cut(q.why, 600), [refs[r].message_id for r in about if refs[r].message_id]))
+        kept.append((label, text, _cut(q.why, 600), [refs[r].message_id for r in about if refs[r].message_id]))
     return kept, dropped
+
+
+QUOTE_WORDS = 6  # a run this long of a message's words, verbatim, is a quote
+QUOTE_GONE = "[…]"
+# A word (an apostrophe only inside it, "don't", never a quote mark), or one symbol that isn't punctuation: an emoji
+# and its modifiers each count, so an emoji-only message can be recognised when it's quoted.
+_PUNCT = re.escape("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~“”‘’«»„…—–·•¡¿")
+_WORD = re.compile(rf"\w+(?:['’]\w+)*|[^\w\s{_PUNCT}]", re.UNICODE)
+
+
+def _norm(word: str) -> str:
+    return word.lower().replace("’", "'")
+
+
+def _distinct(word: str) -> bool:
+    """A one-word message worth treating as a quote on its own: a number or code, a long word, or a symbol (an
+    emoji)."""
+    return (len(word) >= 8 or (len(word) >= 3 and any(c.isdigit() for c in word))
+            or not any(c.isalnum() for c in word))
+
+
+def scrub(text: str | None, messages: list[str], *, run: int = QUOTE_WORDS) -> str | None:
+    """``text`` with message text taken out (case and punctuation aside): every verbatim run of ``run`` or more
+    words of a message, and a shorter message reproduced whole (two words or more, or one that's a number, a code
+    or a long word: "my code is 4812", "4812"). What a phone review keeps holds no message text (PLAN_PEOPLE_P4.md)."""
+    if not text:
+        return text
+    grams: set[tuple[str, ...]] = set()
+    for m in messages:
+        words = [_norm(w) for w in _WORD.findall(m or "")]
+        if len(words) >= run:
+            grams |= {tuple(words[i:i + run]) for i in range(len(words) - run + 1)}
+        elif len(words) >= 2 or (len(words) == 1 and _distinct(words[0])):
+            grams.add(tuple(words))  # a short message: quoted when it appears whole
+    if not grams:
+        return text
+    spans = [(w.start(), w.end(), _norm(w.group())) for w in _WORD.finditer(text)]
+    quoted = [False] * len(spans)
+    for size in {len(g) for g in grams}:
+        for i in range(len(spans) - size + 1):
+            if tuple(s[2] for s in spans[i:i + size]) in grams:
+                for k in range(i, i + size):
+                    quoted[k] = True
+    if not any(quoted):
+        return text
+    out, at, i = [], 0, 0
+    while i < len(spans):
+        if not quoted[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(spans) and quoted[j + 1]:
+            j += 1
+        out += [text[at:spans[i][0]], QUOTE_GONE]
+        at, i = spans[j][1], j + 1
+    out.append(text[at:])
+    return "".join(out)
 
 
 def notes_text(notes: list[Note]) -> str | None:

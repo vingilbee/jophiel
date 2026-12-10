@@ -204,7 +204,8 @@ class PhonePersonOut(BaseModel):
     first_seen_at: datetime
     last_seen_at: datetime
     conversations: list[PhonePersonConversationOut] = []
-    notes: list[str] = []  # her notes on them, from looking back over their chats (services/phone_review.py)
+    notes: list[str] = []  # her notes on them, from looking back over their chats (services/conversation_review.py)
+    watch: list[str] = []  # what she's still trying to understand about them
     sent: int = 0
     last_sent_at: datetime | None = None
 
@@ -259,6 +260,24 @@ class PersonMemoryOut(BaseModel):
     always_shown: bool = False  # kept with them, shown whenever she's with them (a request for space)
     let_go: bool = False
     created_at: datetime
+
+
+class PersonReviewOut(BaseModel):
+    """One look back that covered someone (services/conversation_review.py; PLAN_PEOPLE_P4.md)."""
+
+    id: uuid.UUID
+    source: str  # app / phone
+    outcome: str
+    summary: str | None = None
+    looking_back: str | None = None
+    created_at: datetime
+
+
+class PersonLookingBackOut(BaseModel):
+    """What she's still trying to understand about someone, and her looks back that covered them."""
+
+    watch: list[str] = []
+    reviews: list[PersonReviewOut] = []
 
 
 class KnownPersonOut(BaseModel):

@@ -158,7 +158,7 @@ def process(db: Session, claimed: tuple[int, int], *,
             return _settle(db, claimed, "skipped", "feelings are the inner state's")
         if observation.context_id is None or _closed(db, observation.context_id):
             return _settle(db, claimed, "skipped", "the place it was about is closed")
-        candidates = _candidates(db, observation, kind)
+        candidates = _candidates(db, observation, kind, _person(observation.user_id, payload))
         facts = _facts_read(db, observation.user_id, payload)
         view = _thought_view(payload, kind)
         view["about"] = list(_about(db, [m for m in payload.basis.messages]))
@@ -184,16 +184,28 @@ def _closed(db: Session, context_id: uuid.UUID) -> bool:
     return db.scalar(select(MemoryContext.status).where(MemoryContext.id == context_id)) == "closed"
 
 
-def _candidates(db: Session, observation: Observation, kind: str) -> list[Candidate]:
-    """Her open items of that kind in that place, and the recently closed ones (so a repeat of something already
-    answered or let go is recognised instead of added again), each with the messages it is about."""
+def _person(user_id: uuid.UUID, payload: registry.ThoughtConcluded) -> uuid.UUID:
+    """Who the thought is about (PLAN_PEOPLE_P4.md P6): a question from looking back names them; otherwise the
+    owner (their row in the people table has their user id)."""
+    try:
+        return uuid.UUID(payload.person_id) if payload.person_id else user_id
+    except ValueError:
+        return user_id
+
+
+def _candidates(db: Session, observation: Observation, kind: str,
+                person: uuid.UUID | None = None) -> list[Candidate]:
+    """Her open items of that kind in that place with that person, and the recently closed ones (so a repeat of
+    something already answered or let go is recognised instead of added again), each with the messages it is
+    about. A question about Theo is never the same as one about the owner."""
+    person = person or observation.user_id
     rows = list(db.scalars(select(WorkingItem).where(
         WorkingItem.user_id == observation.user_id, WorkingItem.context_id == observation.context_id,
-        WorkingItem.kind == kind, WorkingItem.closed_at.is_(None),
+        WorkingItem.kind == kind, WorkingItem.closed_at.is_(None), WorkingItem.person_id == person,
     ).order_by(WorkingItem.updated_at.desc()).limit(SHOWN)))
     rows += list(db.scalars(select(WorkingItem).where(
         WorkingItem.user_id == observation.user_id, WorkingItem.context_id == observation.context_id,
-        WorkingItem.kind == kind, WorkingItem.closed_at >= _now() - RECENT_CLOSED,
+        WorkingItem.kind == kind, WorkingItem.closed_at >= _now() - RECENT_CLOSED, WorkingItem.person_id == person,
     ).order_by(WorkingItem.closed_at.desc()).limit(SHOWN_CLOSED)))
     # An item on hold (a fact it may depend on is being reconciled) can't be restated or replaced by a thought.
     held = memory_reconcile.held_item_ids(db, observation.user_id)
@@ -281,9 +293,14 @@ def _apply(db: Session, observation: Observation, payload: registry.ThoughtConcl
     # (docs/learning-system/AUDIT-2026-11-04-learning-from-experience.md), so the outcome gathers the approaches she took for it.
     goal = memory_manager.open_goal_of_session(db, observation.session_id)
     serves = goal.id if goal is not None and goal.context_id == observation.context_id else None
+    person = _person(user_id, payload)
+    if person != user_id and not _known(db, user_id, person):
+        return "skipped", "the person it was about is no longer known"
     entry = memory_manager.add_item(db, user_id, kind=kind, text_=text, owner="columbina", epistemic="inferred",
                                     context_id=observation.context_id, parent_id=serves, source=thought,
-                                    reason=payload.reason)
+                                    reason=payload.reason, person_id=person)
+    if payload.phone_conversation_id:  # a question for someone on the phone: asked only in their conversation
+        entry.phone_conversation_id = payload.phone_conversation_id[:128]
     if premise is not None:
         entry.premise_conflict_id = premise.id  # settling the disagreement closes it (memory_conflicts.settle)
     memory_manager.link(db, user_id, role="origin", source=Source("observation", observation.id), item_id=entry.id)
@@ -318,7 +335,8 @@ def _target(db: Session, user_id: uuid.UUID, observation: Observation, kind: str
         target = memory_manager.item(db, user_id, judgement.item[:8], lock=True)
     except MemoryError:
         return None, None
-    if target.kind != kind or target.context_id != observation.context_id:
+    if (target.kind != kind or target.context_id != observation.context_id
+            or target.person_id != _person(user_id, registry.ThoughtConcluded.model_validate(observation.payload))):
         return None, None
     if target.closed_at is not None:
         if judgement.relation == "same":
@@ -327,6 +345,13 @@ def _target(db: Session, user_id: uuid.UUID, observation: Observation, kind: str
             return None, ("skipped", f"already {target.status}: item {target.id}")
         return None, None
     return target, None
+
+
+def _known(db: Session, user_id: uuid.UUID, person: uuid.UUID) -> bool:
+    from app.db.models import MemoryEntity
+
+    return db.scalar(select(MemoryEntity.id).where(MemoryEntity.id == person, MemoryEntity.user_id == user_id)) \
+        is not None
 
 
 def _premise(db: Session, user_id: uuid.UUID, conflict_id: str | None):

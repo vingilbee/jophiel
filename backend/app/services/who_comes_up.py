@@ -102,6 +102,12 @@ def about(db: Session, user_id: uuid.UUID, entity: MemoryEntity, *, with_notes: 
         if found:
             lines.append("  - Your notes on them, from looking back over conversations with them:")
             lines += [f"    - {n}" for n in found]
+        from app.services import conversation_review
+
+        watch = conversation_review.watch_lines(db, user_id, entity.id)
+        if watch:
+            lines.append("  - What you're still trying to understand about them:")
+            lines += [f"    - {_clean(w, 200)}" for w in watch]
     return lines
 
 

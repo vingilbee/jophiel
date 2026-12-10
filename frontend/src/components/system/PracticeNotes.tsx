@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { practiceApi } from '../../api/practice'
+import { useAuth } from '../../hooks/useAuth'
 import type { PracticeNote, PracticeNoteKind } from '../../types/practice'
 
 const BADGE: Record<string, string> = {
@@ -68,6 +69,8 @@ export function PracticeNotes({ kind = 'tool' }: { kind?: PracticeNoteKind }) {
   const [error, setError] = useState<string | null>(null)
   const [place, setPlace] = useState('')
   const [text, setText] = useState('')
+  const { user } = useAuth()
+  const ownerId = user?.id
 
   const load = useCallback(async () => {
     try {
@@ -93,9 +96,12 @@ export function PracticeNotes({ kind = 'tool' }: { kind?: PracticeNoteKind }) {
 
   const byPlace = useMemo(() => {
     const groups = new Map<string, PracticeNote[]>()
-    // Notes on people on their phone (surface phone_person) share these kinds but show under the Phone part's People.
+    // Talk and person notes are on one surface for everyone (place = whom they're about): here only yours; anyone
+    // else's show with them (the Phone part's People).
     const mine = (notes ?? []).filter(
-      (n) => (n.kind ?? 'tool') === kind && (!conversation || n.surface === 'conversation'),
+      (n) =>
+        (n.kind ?? 'tool') === kind &&
+        (!conversation || (n.surface === 'conversation' && (n.person_id ?? n.place) === ownerId)),
     )
     for (const note of mine) {
       const list = groups.get(note.place) ?? []
@@ -103,7 +109,7 @@ export function PracticeNotes({ kind = 'tool' }: { kind?: PracticeNoteKind }) {
       groups.set(note.place, list)
     }
     return [...groups.entries()]
-  }, [notes, kind])
+  }, [notes, kind, conversation, ownerId])
 
   return (
     <section className="mt-12 mb-10">

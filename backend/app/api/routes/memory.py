@@ -15,6 +15,8 @@
     GET /api/memory/people/{id}/review  everything held about one person on the phone: her notes, what they asked
     GET /api/memory/everyone  everyone she knows besides the owner, with how and how much (erase one above)
     GET /api/memory/people/{id}/memories  everything she remembers about one person or that they told her
+    GET /api/memory/people/{id}/looking-back  what she's still trying to understand about them, and her looks back
+                                  that covered them (app and phone; the owner's id for the owner)
     GET /api/memory/person-links  the people she found to be one person (services/people.py), newest first
     POST /api/memory/person-links/{id}/undo  undo one: each side keeps exactly what it had
 """
@@ -30,7 +32,8 @@ from app.db.models import PhonePerson, User
 from app.db.session import get_db
 from app.schemas.memory import (
     ManagerStateOut, MemoryContextOut, MemoryCorrectionOut, MemoryEventOut, ObservationAdapterOut, ObservationOut, ObservationsOut,
-    KnownPersonOut, ObservationSourceOut, PersonLinkOut, PersonLinkUndoIn, PersonMemoryOut, PhonePeopleOut, PhonePersonOut,
+    KnownPersonOut, ObservationSourceOut, PersonLinkOut, PersonLinkUndoIn, PersonLookingBackOut, PersonMemoryOut,
+    PersonReviewOut, PhonePeopleOut, PhonePersonOut,
     PhonePersonReviewOut,
     RecallOut, RecallReceiptOut, WorkingItemOut, WorkingMemoryOut,
 )
@@ -140,6 +143,25 @@ def person_memories(person_id: uuid.UUID, user: User = Depends(get_current_user)
     if found is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     return [PersonMemoryOut.model_validate(row) for row in found]
+
+
+@router.get("/people/{person_id}/looking-back", response_model=PersonLookingBackOut)
+def person_looking_back(person_id: uuid.UUID, user: User = Depends(get_current_user),
+                        db: Session = Depends(get_db)) -> PersonLookingBackOut:
+    """What she's still trying to understand about one person (the owner too: their user id), and her looks back
+    that covered them, app and phone."""
+    from app.services import conversation_review
+
+    entity_id = person_id
+    phone = db.get(PhonePerson, person_id)
+    if phone is not None and phone.user_id == user.id:
+        entity_id = phone.entity_id
+    if people_service.who(db, user.id, entity_id) is None and entity_id != user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+    return PersonLookingBackOut(
+        watch=conversation_review.watch_lines(db, user.id, entity_id),
+        reviews=[PersonReviewOut.model_validate(r, from_attributes=True)
+                 for r in conversation_review.reviews_of(db, user.id, entity_id)])
 
 
 @router.get("/person-links", response_model=list[PersonLinkOut])

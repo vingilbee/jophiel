@@ -104,13 +104,15 @@ def to_owner(db: Session, user_id: uuid.UUID, item_ids: list[uuid.UUID]) -> list
     return [i for i in item_ids if i not in theirs]
 
 
-def open_with(db: Session, user_id: uuid.UUID, entity_ids) -> list[WorkingItem]:
-    """Her open promises to these people (a ``linked`` set)."""
+def open_with(db: Session, user_id: uuid.UUID, entity_ids, *,
+              kinds: tuple[str, ...] = ("commitment",)) -> list[WorkingItem]:
+    """What's open of hers with these people (a ``linked`` set): her promises by default; ``kinds`` adds or picks
+    others (``question``: her questions for them, from looking back: PLAN_PEOPLE_P4.md P6)."""
     ids = [e for e in entity_ids if e is not None]
     if not ids:
         return []
     return list(db.scalars(select(WorkingItem).where(
-        WorkingItem.user_id == user_id, WorkingItem.kind == "commitment", WorkingItem.owner == "columbina",
+        WorkingItem.user_id == user_id, WorkingItem.kind.in_(kinds), WorkingItem.owner == "columbina",
         WorkingItem.closed_at.is_(None), WorkingItem.person_id.in_(ids)).order_by(WorkingItem.created_at)))
 
 

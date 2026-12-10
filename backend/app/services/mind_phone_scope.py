@@ -70,10 +70,17 @@ def _with_them(db, ev, person: PhonePerson, room: PhoneConversation | None, name
     if remembered:
         out.append("- What you remember of them (or that they told you):")
         out += [f"  - {m}" for m in remembered]
-    open_items = person_promises.open_with(db, ev.user_id, linked)
-    if open_items:
+    open_items = person_promises.open_with(db, ev.user_id, linked, kinds=("commitment", "question"))
+    promised = [e for e in open_items if e.kind == "commitment"]
+    if promised:
         out.append("- What's open with them (kept only by words that reach them here):")
-        out += [f'  - You promised them [{memory_manager.ref(e)}]: {e.text}' for e in open_items]
+        out += [f'  - You promised them [{memory_manager.ref(e)}]: {e.text}' for e in promised]
+    asked = [e for e in open_items if e.kind == "question"]
+    if asked:
+        out.append("- Questions of yours for them (whether and when to ask is yours; when you ask one in a reply "
+                   "there, mark it asked with update_item, and answered when they answer it):")
+        out += [f'  - [{memory_manager.ref(e)}] {e.text}' + (" (asked, waiting for their answer)"
+                                                              if e.status == "asked" else "") for e in asked]
     return out
 
 
@@ -153,6 +160,12 @@ def wake_text(ev) -> str:
     info: dict[str, Any] = ev.wake or {}
     r, inp = info.get("result") or {}, info.get("input") or {}
     owner = owner_name(ev)
+    if ev.phone_follow_up is not None and str(inp.get("origin") or "").startswith("question:"):
+        # A question of hers for them, from looking back, while their message is there to answer (open_questions).
+        return "\n".join([f"[wake:{str(info.get('work_id') or '')[:8]}] a question of yours for someone on "
+                          f"{owner}'s phone, from looking back over a chat with them, while their message is there "
+                          "to reply to:", str(inp.get("about") or ""),
+                          "Whether to ask it now, later, or not at all is yours."])
     if ev.phone_follow_up is not None:
         lines = [f"[wake:{str(info.get('work_id') or '')[:8]}] came due: a follow-up you set with someone on "
                  f"{owner}'s phone."]
