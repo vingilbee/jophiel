@@ -199,9 +199,11 @@ def _questions(db: Session, user_id: uuid.UUID, statuses: tuple[str, ...],
                asked_by: uuid.UUID | None = None, meant_in: uuid.UUID | None = None) -> list[WorkingItem]:
     """Her questions in these states, at most ``SHOWN``: first the ones ``asked_by`` (her message just before) asked,
     then the asked ones waiting on an answer (newest asked first), then the rest, newest first. So a question they
-    may be answering is never pushed out by newer ones."""
+    may be answering is never pushed out by newer ones. Only the owner's: this reads the app chat, where no one
+    else is asked or answers (a question for someone on the phone is theirs, PLAN_PEOPLE_P4.md)."""
     rows = list(db.scalars(select(WorkingItem).where(
         WorkingItem.user_id == user_id, WorkingItem.kind == "question", WorkingItem.owner == "columbina",
+        WorkingItem.person_id == user_id,  # the owner's row in the people table has their user id
         WorkingItem.status.in_(statuses)).order_by(WorkingItem.updated_at.desc()).limit(200)))
     just = set()
     if asked_by is not None and rows:

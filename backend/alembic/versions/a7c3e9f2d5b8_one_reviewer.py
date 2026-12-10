@@ -60,10 +60,12 @@ def upgrade() -> None:
     )
     op.execute("""
         INSERT INTO person_watch (user_id, person_id, lines, review_id, updated_at)
-        SELECT DISTINCT ON (r.user_id) r.user_id, r.user_id, r.watch, r.id, r.created_at
-        FROM conversation_reviews r JOIN memory_entities e ON e.id = r.user_id
-        WHERE r.outcome = 'reviewed' AND jsonb_array_length(r.watch) > 0
-        ORDER BY r.user_id, r.created_at DESC
+        SELECT newest.user_id, newest.user_id, newest.watch, newest.id, newest.created_at
+        FROM (SELECT DISTINCT ON (r.user_id) r.user_id, r.watch, r.id, r.created_at
+              FROM conversation_reviews r
+              WHERE r.outcome = 'reviewed'
+              ORDER BY r.user_id, r.created_at DESC) newest  -- the newest review decides, an empty watch included
+        JOIN memory_entities e ON e.id = newest.user_id
     """)
 
     op.execute("UPDATE practice_notes SET surface = 'conversation', place = person_id::text "

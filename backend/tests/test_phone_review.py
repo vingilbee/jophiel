@@ -102,14 +102,63 @@ def test_every_chat_she_sees_waits_on_a_trail_then_is_reviewed_once(trail):
 
 def test_a_phone_review_keeps_no_message_text_in_its_row_or_trace(trail, monkeypatch, tmp_path):
     monkeypatch.setattr(review, "TRACE_PATH", str(tmp_path / "trace.jsonl"))
-    report(trail, band(message("e_b1", "Rina", "p_rina", "my secret plan is pineapple pizza")))
-    judge, _ = scripted(summary="a plan")
-    assert review.run_once(now=later(), judge=judge, policy=keep_all)
+    report(trail, band(message("e_b1", "Rina", "p_rina", "my secret plan is pineapple pizza on the roof tonight")))
+    judge, seen = scripted(summary='Rina said "My secret plan is pineapple pizza on the roof" and I stayed out.',
+                           looking_back="She wrote: my secret plan is pineapple pizza on the roof tonight!")
+    seen_reading = {}
+
+    def quoting(text):
+        result = judge(text)
+        seen_reading["prompt"] = text
+        return result.model_copy(update={"reading": "the plan is pineapple pizza on the roof tonight, she says"})
+
+    assert review.run_once(now=later(), judge=quoting, policy=keep_all)
     trace = (tmp_path / "trace.jsonl").read_text()
     assert "pineapple" not in trace and '"source": "phone"' in trace
     with trail.db() as db:
         row = db.scalar(select(ConversationReview))
-        assert "pineapple" not in " ".join(str(v) for v in (row.summary, row.looking_back, row.changes, row.watch))
+        kept = " ".join(str(v) for v in (row.summary, row.looking_back, row.changes, row.watch))
+        assert "pineapple" not in kept
+        assert row.summary.startswith('Rina said "[…]" and I stayed out.')  # her own words stay
+    assert C.system_prompt(phone=True).count("never quote their") == 1
+
+
+def test_a_message_arriving_during_the_review_is_the_next_stretchs_alone(trail):
+    report(trail, band(message("e_b1", "Rina", "p_rina", "I'll bring snacks")))
+    texts = []
+
+    def judge(text):
+        texts.append(text)
+        if len(texts) == 1:  # while the model thinks: a new message, and another worker looking
+            report(trail, band(message("e_b1", "Rina", "p_rina", "I'll bring snacks"),
+                               message("e_b2", "Budi", "p_budi", "I'll drive"), revision=2))
+            again = phone_review.take(trail.bus, trail.user, "c_band")
+            assert [e["event"] for e in again] == ["e_b2"]  # never e_b1 twice
+            trail.bus.zadd(phone_review._due_key(trail.user), {"c_band": 0})  # left for the next run
+        return C.Review(summary="s")
+
+    assert review.run_once(now=later(), judge=judge, policy=keep_all)
+    assert "I'll bring snacks" in texts[0] and "I'll drive" not in texts[0]
+    report(trail, band(message("e_b1", "Rina", "p_rina", "I'll bring snacks"),
+                       message("e_b2", "Budi", "p_budi", "I'll drive"),
+                       message("e_b3", "Budi", "p_budi", "at 8"), revision=3))
+    assert review.run_once(now=later(), judge=judge, policy=keep_all)
+    assert "at 8" in texts[1] and "I'll bring snacks" not in texts[1] and "I'll drive" not in texts[1]
+
+
+def test_a_question_for_someone_else_is_never_read_in_the_app_chat(trail):
+    from app.services import memory_manager, open_questions
+
+    report(trail, chat("n_theo", "c_theo", "Theo", [message("e_t1", "Theo", "p_theo", "hey")]))
+    with trail.db() as db:
+        people.owner_entity(db, trail.user)
+        mine = memory_manager.add_item(db, trail.user, kind="question", text_="Is the user free?", owner="columbina",
+                                       epistemic="inferred", person_id=trail.user)
+        theirs = memory_manager.add_item(db, trail.user, kind="question", text_="Is Theo ok?", owner="columbina",
+                                         epistemic="inferred", person_id=entity(trail, "Theo"))
+        db.commit()
+        assert [q.id for q in open_questions._questions(db, trail.user, ("open",))] == [mine.id]
+        assert theirs.id
 
 
 def test_her_own_reply_reads_as_hers_and_the_owners_as_theirs(trail):
@@ -127,11 +176,16 @@ def test_her_own_reply_reads_as_hers_and_the_owners_as_theirs(trail):
     assert "p1 = Rina" in text and "you talk with them" in text  # she wrote to Rina
 
 
-def test_a_chat_with_no_one_else_in_it_isnt_reviewed(trail):
-    report(trail, chat("n_note", "c_self", "Me", [owner("e_o1", "remember milk")]))
-    judge, seen = scripted()
+def test_a_chat_where_only_the_owner_wrote_is_still_about_them(trail):
+    report(trail, chat("n_note", "c_self", "Me", [owner("e_o1", "remember milk"), owner("e_o2", "and eggs")]))
+    judge, seen = scripted(C.NoteChange(action="create", kind="person", about="p1",
+                                        text="They keep shopping lists in a chat to themselves.", evidence="m1, m2"))
     assert review.run_once(now=later(), judge=judge, policy=keep_all)
-    assert seen == {}  # nothing to learn about anyone else: no model call
+    assert "p1 = " in seen["text"] and "(p1): remember milk" in seen["text"]
+    [note] = notes(trail)
+    assert note.person_id == trail.user  # about the owner, read with the app chat's notes
+    with trail.db() as db:
+        assert db.scalar(select(ConversationReview)).people == [trail.user]
 
 
 def test_switching_notifications_off_wipes_the_trails(trail):

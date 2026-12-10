@@ -10,8 +10,9 @@ review itself is services/conversation_review.py). This module keeps the trail a
   the notification sense off. Every chat she sees (the user's decision), whether or not she wrote there.
 - **When it's due** (``due``): quiet ``conversation_review_quiet_seconds``, or at
   ``conversation_review_max_messages`` unreviewed messages, as in the app.
-- **Taking it** (``take``): what the review hasn't read, off the due list in one step (a worker that finds it
-  already off gets nothing).
+- **Taking it** (``take``): what the review hasn't read, off the due list and marked reviewed in one server-side
+  step (a worker that finds it already off gets nothing; a message arriving during the review is the next
+  stretch's alone).
 - **Reading it** (``rows_for``): the trail's messages with her own sends there by time, the reviewer's and the
   memory writer's one reading.
 """
@@ -145,27 +146,32 @@ def entries(client: redis.Redis, user_id, conversation: str, events: list[str] |
     return parse({e: v for e, v in zip(events, client.hmget(key, events)) if v is not None})
 
 
+# One step on the server: off the due list, and every entry not yet reviewed marked reviewed as it's taken, so a
+# message arriving while the model thinks (it puts the conversation back on the due list) is the next stretch's
+# alone, and another worker never takes these again.
+_TAKE = """
+if redis.call('ZREM', KEYS[3], ARGV[1]) == 0 then return {} end
+local raw = redis.call('HGETALL', KEYS[1])
+local out = {}
+for i = 1, #raw, 2 do
+  if raw[i + 1] ~= ARGV[3] and redis.call('SISMEMBER', KEYS[2], raw[i]) == 0 then
+    redis.call('SADD', KEYS[2], raw[i])
+    out[#out + 1] = raw[i]
+    out[#out + 1] = raw[i + 1]
+  end
+end
+if #out > 0 then redis.call('EXPIRE', KEYS[2], ARGV[2]) end
+return out
+"""
+
+
 def take(client: redis.Redis, user_id, conversation: str) -> list[dict]:
-    """What the review hasn't read of one conversation's trail, taken off its due list in one step: nothing when
-    another worker took it first. The entries stay for the memory writer until ``prune`` lets them go."""
-    with client.pipeline() as pipe:  # MULTI: read and take off the list together
-        pipe.hgetall(_trail_key(user_id, conversation))
-        pipe.smembers(_reviewed_key(user_id, conversation))
-        pipe.zrem(_due_key(user_id), conversation)
-        raw, reviewed, removed = pipe.execute()
-    if not removed:
-        return []
-    done = {_text(e) for e in reviewed or ()}
-    return [e for e in parse(raw) if e["event"] not in done]
-
-
-def reviewed(client: redis.Redis, user_id, conversation: str, events: list[str]) -> None:
-    if not events:
-        return
-    with client.pipeline() as pipe:
-        pipe.sadd(_reviewed_key(user_id, conversation), *events)
-        pipe.expire(_reviewed_key(user_id, conversation), _keep())
-        pipe.execute()
+    """What the review hasn't read of one conversation's trail, taken off its due list and marked reviewed in one
+    step (``_TAKE``): nothing when another worker took it first. The entries stay for the memory writer until
+    ``prune`` lets them go. A review that fails afterwards loses its stretch, as before."""
+    flat = client.eval(_TAKE, 3, _trail_key(user_id, conversation), _reviewed_key(user_id, conversation),
+                       _due_key(user_id), conversation, _keep(), TOMBSTONE)
+    return parse(dict(zip(flat[0::2], flat[1::2])))
 
 
 def prune(client: redis.Redis, user_id, conversation: str) -> int:

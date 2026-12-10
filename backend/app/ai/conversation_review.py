@@ -287,7 +287,8 @@ PHONE = """
 This is a chat on {owner}'s phone, not your conversation with {owner}: where it is and who's there are under
 "Where". {owner} may write in it too; "You" are your own replies there (through a reply button). Often you only
 watched: then you're learning about them, from how they wrote. A talk note (how you are with someone) only when you
-wrote in this chat.
+wrote in this chat. In summary, reading and looking_back, say what happened in your own words: never quote their
+messages (what's kept of this chat holds none of its text).
 """
 
 
@@ -562,6 +563,48 @@ def check_questions(review: Review, stretch: Stretch) -> tuple[list[tuple[str, s
             continue
         kept.append((label, text, _cut(q.why, 600), [refs[r].message_id for r in about if refs[r].message_id]))
     return kept, dropped
+
+
+QUOTE_WORDS = 6  # a run this long of a message's words, verbatim, is a quote
+QUOTE_GONE = "[…]"
+_WORD = re.compile(r"[\w'’]+", re.UNICODE)
+
+
+def _norm(word: str) -> str:
+    return word.lower().replace("’", "'")
+
+
+def scrub(text: str | None, messages: list[str], *, run: int = QUOTE_WORDS) -> str | None:
+    """``text`` with every verbatim run of ``run`` or more words from any of ``messages`` taken out (case and
+    punctuation aside): what a phone review keeps holds no message text (PLAN_PEOPLE_P4.md)."""
+    if not text:
+        return text
+    grams: set[tuple[str, ...]] = set()
+    for m in messages:
+        words = [_norm(w) for w in _WORD.findall(m or "")]
+        grams |= {tuple(words[i:i + run]) for i in range(len(words) - run + 1)}
+    if not grams:
+        return text
+    spans = [(w.start(), w.end(), _norm(w.group())) for w in _WORD.finditer(text)]
+    quoted = [False] * len(spans)
+    for i in range(len(spans) - run + 1):
+        if tuple(s[2] for s in spans[i:i + run]) in grams:
+            for k in range(i, i + run):
+                quoted[k] = True
+    if not any(quoted):
+        return text
+    out, at, i = [], 0, 0
+    while i < len(spans):
+        if not quoted[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(spans) and quoted[j + 1]:
+            j += 1
+        out += [text[at:spans[i][0]], QUOTE_GONE]
+        at, i = spans[j][1], j + 1
+    out.append(text[at:])
+    return "".join(out)
 
 
 def notes_text(notes: list[Note]) -> str | None:

@@ -513,6 +513,10 @@ def review(db: Session, row: ConversationReview, *, stretch: C.Stretch | None = 
     dropped += linked
     watch = C.check_watch(result, stretch)
     questions, unasked = C.check_questions(result, stretch)
+    if stretch.phone:  # what's kept of a chat on the phone holds none of its text
+        said = [line.text for line in stretch.lines if line.ref]
+        result = result.model_copy(update={k: C.scrub(getattr(result, k), said) or ""
+                                           for k in ("summary", "reading", "looking_back")})
     trace.update(outcome="reviewed", summary=result.summary, reading=result.reading,
                  looking_back=result.looking_back, watch={stretch.people[k]: v for k, v in watch.items()},
                  dropped=dropped + refused + unasked)
@@ -602,8 +606,7 @@ def _run_phone(now: datetime | None, judge, policy) -> bool:
             record = {"at": _now().isoformat(), "source": "phone", "user_id": user,
                       "outcome": f"failed: {type(exc).__name__}: {str(exc)[:200]}"}
         finally:
-            phone_review.reviewed(client, user, conversation, [e["event"] for e in taken])
-            phone_review.prune(client, user, conversation)
+            phone_review.prune(client, user, conversation)  # taken = reviewed: marked when taken
         _trace(record)
         log.info("conversation review: %s", {k: record.get(k) for k in ("source", "messages", "outcome")})
         return True
@@ -617,8 +620,8 @@ def _review_phone(user_id: uuid.UUID, conversation: str, entries: list[dict], *,
         base = {"at": _now().isoformat(), "source": "phone", "user_id": str(user_id),
                 "phone_conversation": str(room.id) if room is not None else None,
                 "messages": len(stretch.lines), "people": len(stretch.people)}
-        if not any(label != stretch.owner for label in stretch.people):
-            return {**base, "outcome": "nothing"}  # only the owner and her: nobody else to learn about here
+        if not stretch.people:
+            return {**base, "outcome": "nothing"}  # only her own sends: nobody to learn about here
         row = _claim_phone(db, user_id, conversation, entries)
         if row is None:
             return {**base, "outcome": "taken"}
@@ -628,10 +631,6 @@ def _review_phone(user_id: uuid.UUID, conversation: str, entries: list[dict], *,
         except Exception:
             _failed(db, row.id)
             raise
-        # No message text from the phone in its trace: what it read in counts, and what it changed.
-        record.pop("reading", None)
-        record.pop("looking_back", None)
-        record.pop("summary", None)
         record["phone_conversation"] = base["phone_conversation"]
         return record
 
