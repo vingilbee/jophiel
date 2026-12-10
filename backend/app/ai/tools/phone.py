@@ -515,8 +515,8 @@ def build_reply_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, targets
     carry out (``services/person_promises.kept_by_reply``)."""
     from app.services import person_promises, phone_replies
 
-    def on_sent(conversation: str, text: str) -> str:
-        return person_promises.kept_by_reply(user_id, conversation, text, evaluation=evaluation)
+    def on_sent(conversation: str, recipient, text: str) -> str:
+        return person_promises.kept_by_reply(user_id, conversation, recipient, text, evaluation=evaluation)
 
     where = ("the conversation this follow-up is for, through its notification (its handle is in \"Now\" when "
              "one is there)" if follow_up is not None else

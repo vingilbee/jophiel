@@ -633,6 +633,10 @@ class PhoneOutbound(Base):
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="sending", server_default="sending")
     echo_event_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     attempt_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    # The person a reply of hers answered (the one the wake was bound to), in a group too: the promises its
+    # delivery can keep are theirs in this conversation (services/person_promises.py).
+    recipient_person_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("phone_people.id", ondelete="SET NULL", name="fk_phone_outbound_recipient"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

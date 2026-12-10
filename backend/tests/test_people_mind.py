@@ -134,11 +134,11 @@ def test_a_reply_keeps_only_the_promises_of_the_conversation_it_reached(db_env):
         db.flush()
         assert person_promises.name(db, user.id, dm.person_id) == "Rina"
         assert person_promises.to_owner(db, user.id, [dm.id, owners.id]) == [owners.id]
-        user_id, ids = user.id, (dm.id, named.id, owners.id)
+        user_id, rina_id, ids = user.id, rina.id, (dm.id, named.id, owners.id)
         db.commit()
     # Delivered in the band chat: Rina is there, but the promise was made in her DM.
-    assert person_promises.kept_by_reply(user_id, "c_band", "here's the setlist", judge=kept_all) == ""
-    said = person_promises.kept_by_reply(user_id, "c_rina", "here's the setlist", judge=kept_all)
+    assert person_promises.kept_by_reply(user_id, "c_band", rina_id, "here's the setlist", judge=kept_all) == ""
+    said = person_promises.kept_by_reply(user_id, "c_rina", rina_id, "here's the setlist", judge=kept_all)
     assert said.startswith("Kept, now that it reached them") and "setlist" in said
     with db_env.db() as db:
         assert db.get(WorkingItem, ids[0]).closed_at is not None
@@ -149,13 +149,13 @@ def test_a_promise_the_check_cant_read_stays_open(db_env):
     with db_env.db() as db:
         user = _user(db)
         rina = member(db, user, "Rina", "s_rina", "c_rina")
-        item_id, user_id = promise(db, user, "send Rina the setlist", rina, "c_rina").id, user.id
+        item_id, user_id, rina_id = promise(db, user, "send Rina the setlist", rina, "c_rina").id, user.id, rina.id
         db.commit()
 
     def broken(task):
         raise RuntimeError("down")
 
-    assert person_promises.kept_by_reply(user_id, "c_rina", "here it is", judge=broken) == ""
+    assert person_promises.kept_by_reply(user_id, "c_rina", rina_id, "here it is", judge=broken) == ""
     with db_env.db() as db:
         assert db.get(WorkingItem, item_id).closed_at is None
 
@@ -171,7 +171,8 @@ def test_a_late_done_receipt_keeps_what_the_reply_carried_out_once(db_env):
         item_id = promise(db, user, "send Rina the setlist", rina, "c_rina").id
         action = uuid.uuid4()
         db.add(PhoneOutbound(id=action, user_id=user.id, conversation_id="c_rina", notification_key="n_rina",
-                             revision=1, text="here's the setlist", asked_by="her", status="unknown"))
+                             revision=1, text="here's the setlist", asked_by="her", status="unknown",
+                             recipient_person_id=rina.id))
         db.commit()
     assert phone_people.settle_outbound(action, "done") is True
     assert phone_people.settle_outbound(action, "done") is False  # settles once
@@ -207,7 +208,7 @@ def test_every_promise_is_read_in_batches_with_the_wakes_own_first(db_env):
         user = _user(db)
         rina = member(db, user, "Rina", "s_rina", "c_rina")
         items = [promise(db, user, f"promise {n}", rina, "c_rina") for n in range(promise_check.MAX + 3)]
-        ids, user_id = [i.id for i in items], user.id
+        ids, user_id, rina_id = [i.id for i in items], user.id, rina.id
         db.commit()
     newest = ids[-1]
     batches: list[list[str]] = []
@@ -216,13 +217,99 @@ def test_every_promise_is_read_in_batches_with_the_wakes_own_first(db_env):
         batches.append([p["owed"] for p in task["promises"]])
         return kept_all(task)
 
-    said = person_promises.kept_by_reply(user_id, "c_rina", "all done", judge=judge,
+    said = person_promises.kept_by_reply(user_id, "c_rina", rina_id, "all done", judge=judge,
                                          evaluation=wake(user_id, item=newest))
     assert [len(b) for b in batches] == [promise_check.MAX, 3]
     assert f"promise {promise_check.MAX + 2}" in batches[0]  # the wake's own, read first
     assert said.count("[") == len(ids)
     with db_env.db() as db:
         assert all(db.get(WorkingItem, i).closed_at is not None for i in ids)
+
+
+# --------------------------------------------------------------------------- #
+# Second review: the bound recipient, and every way a reply is first known as sent
+# --------------------------------------------------------------------------- #
+
+def test_a_reply_to_one_group_member_keeps_only_their_promise(db_env):
+    with db_env.db() as db:
+        user = _user(db)
+        rina = member(db, user, "Rina", "s_rina", "c_band")
+        sari = member(db, user, "Sari", "s_sari", "c_band")
+        hers = promise(db, user, "send the setlist", rina, "c_band")
+        other = promise(db, user, "send the setlist", sari, "c_band")
+        user_id, rina_id, ids = user.id, rina.id, (hers.id, other.id)
+        db.commit()
+    seen: list[dict] = []
+    said = person_promises.kept_by_reply(user_id, "c_band", rina_id, "Rina, here's the setlist",
+                                         judge=lambda task: seen.append(task) or kept_all(task))
+    assert said.startswith("Kept") and [p["owed"] for t in seen for p in t["promises"]] == ["send the setlist"]
+    assert person_promises.kept_by_reply(user_id, "c_band", None, "here's the setlist", judge=kept_all) == ""
+    with db_env.db() as db:
+        assert db.get(WorkingItem, ids[0]).closed_at is not None
+        assert db.get(WorkingItem, ids[1]).closed_at is None  # Sari's, in the same group, stays open
+
+
+def test_the_send_records_who_it_answered_for_a_group_reply_too(db_env):
+    with db_env.db() as db:
+        user = _user(db)
+        rina = member(db, user, "Rina", "s_rina", "c_band")
+        user_id, rina_id = user.id, rina.id
+        db.commit()
+    action = phone_people.claim_outbound(user_id, "reply:c_band:e1", key="n_band", conversation_id="c_band",
+                                         revision=1, text="hi", person_id=None, recipient_person_id=rina_id)
+    with db_env.db() as db:
+        row = db.get(PhoneOutbound, action)
+        assert row.person_id is None and row.recipient_person_id == rina_id
+
+
+def test_timeout_then_echo_then_late_receipt_keeps_the_promise_once_and_its_wake_stays_cancelled(
+        db_env, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from app.db.models import CoordinatorWork
+    from app.services import coordinator, phone_actions, phone_notifications
+    from tests.db_support import create_conversation
+
+    with db_env.db() as db:
+        user = _user(db)
+        rina = member(db, user, "Rina", "s_rina", "c_rina")
+        item = promise(db, user, "send Rina the setlist", rina, "c_rina")
+        chat = create_conversation(db, user)
+        follow_up = coordinator.schedule_wake(
+            db, user_id=user.id, conversation_id=chat.id, about="send Rina the setlist",
+            due_at=datetime.now(timezone.utc) + timedelta(hours=1), item_id=item.id, asked_by="user")
+        action = uuid.uuid4()
+        db.add(PhoneOutbound(id=action, user_id=user.id, conversation_id="c_rina", notification_key="n_rina",
+                             revision=1, text="here's the setlist", asked_by="her", status="sending",
+                             recipient_person_id=rina.id))
+        user_id, item_id, wake_id = user.id, item.id, follow_up.id
+        db.commit()
+    seen: list[dict] = []
+    judge = lambda task: seen.append(task) or kept_all(task)  # noqa: E731
+    completion = person_promises.kept_by_late_receipt
+    monkeypatch.setattr(person_promises, "kept_by_late_receipt",
+                        lambda action_id: completion(action_id, judge=judge, background=False))
+    monkeypatch.setattr(phone_actions, "_record_activity", lambda *a, **k: None)
+
+    # 1. No answer before the timeout: unknown, nothing kept.
+    assert phone_people.settle_outbound(action, "unconfirmed") is False
+    assert seen == []
+    # 2. Its echo comes back on the phone: first known as sent, so what it carried out is read.
+    echo = phone_notifications.Notification(
+        key="n_rina", revision=2, app="WhatsApp", package="com.whatsapp", title="Rina", text=None,
+        conversation="Rina", conversation_id="c_rina", conversation_identity="shortcut", is_group=False,
+        messages=[{"sender_id": "owner", "sender": "You", "text": "here's the setlist", "event_id": "e_echo"}])
+    assert phone_people.ingest(user_id, [(echo, echo.messages)])
+    assert len(seen) == 1
+    # 3. The phone's late done for the same reply: already sent, so nothing runs again.
+    phone_actions._record_late(None, user_id, uuid.uuid4(), action, "reply_notification",
+                               {"status": "done", "text": "sent"})
+    assert len(seen) == 1
+    with db_env.db() as db:
+        assert db.get(PhoneOutbound, action).status == "sent"
+        assert db.get(WorkingItem, item_id).closed_at is not None
+        wake = db.get(CoordinatorWork, wake_id)
+        assert wake.status == "cancelled" and wake.error_code == "item_closed"  # the follow-up won't fire
 
 
 def test_forgetting_someone_closes_what_was_open_with_them(db_env):

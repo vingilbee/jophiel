@@ -12,8 +12,9 @@ there; when that can't be told, the tool says so (``Unbound``). Otherwise the ow
 (``person``: resolved by services/people.py, never matched on names to decide who's who).
 
 A promise bound to someone on the phone keeps its conversation (``working_items.phone_conversation_id``): a reply
-keeps it only when it was delivered in that conversation, whether the phone said done at once or late
-(``kept_by_reply``; idempotent: a promise already kept is never read again).
+keeps it only when it was delivered in that conversation to that person (``phone_outbound.recipient_person_id``),
+whenever it's first known as sent: the phone's done at once, a late done, or its echo (``kept_by_reply``;
+idempotent: a promise already kept is never read again).
 """
 from __future__ import annotations
 
@@ -113,12 +114,15 @@ def open_with(db: Session, user_id: uuid.UUID, entity_ids) -> list[WorkingItem]:
         WorkingItem.closed_at.is_(None), WorkingItem.person_id.in_(ids)).order_by(WorkingItem.created_at)))
 
 
-def open_in(db: Session, user_id: uuid.UUID, conversation_id: str) -> list[uuid.UUID]:
-    """Her open promises bound to this phone conversation, oldest first."""
+def open_in(db: Session, user_id: uuid.UUID, conversation_id: str, entity_ids) -> list[uuid.UUID]:
+    """Her open promises to these people (a ``linked`` set) bound to this phone conversation, oldest first."""
+    ids = [e for e in entity_ids if e is not None]
+    if not ids:
+        return []
     return list(db.scalars(select(WorkingItem.id).where(
         WorkingItem.user_id == user_id, WorkingItem.kind == "commitment", WorkingItem.owner == "columbina",
-        WorkingItem.closed_at.is_(None), WorkingItem.phone_conversation_id == conversation_id)
-        .order_by(WorkingItem.created_at)))
+        WorkingItem.closed_at.is_(None), WorkingItem.phone_conversation_id == conversation_id,
+        WorkingItem.person_id.in_(ids)).order_by(WorkingItem.created_at)))
 
 
 def _first(evaluation) -> uuid.UUID | None:
@@ -130,18 +134,22 @@ def _first(evaluation) -> uuid.UUID | None:
         return None
 
 
-def kept_by_reply(user_id: uuid.UUID, conversation_id: str | None, text: str, *, evaluation=None,
-                  judge=None) -> str:
-    """Words the phone delivered in ``conversation_id``: the promises bound to that conversation these words carry
-    out are kept now, read by the promise check (fails closed: a promise it can't read stays open). The promise this
+def kept_by_reply(user_id: uuid.UUID, conversation_id: str | None, recipient: uuid.UUID | None, text: str, *,
+                  evaluation=None, judge=None) -> str:
+    """Words the phone delivered in ``conversation_id`` to ``recipient`` (the phone person the reply was bound to):
+    the promises to them (and anyone linked to them) bound to that conversation these words carry out are kept now;
+    another member's in the same group never are. No recipient known: none, read by the promise check (fails closed: a promise it can't read stays open). The promise this
     wake is for is read first, then the rest in batches of ``promise_check.MAX``, so none is skipped. Idempotent: a
     promise already kept isn't read again. Returns a line for her, or ""."""
-    from app.services import memory_manager, promise_check
+    from app.services import memory_manager, people, promise_check
 
-    if not conversation_id or not (text or "").strip():
+    if not conversation_id or recipient is None or not (text or "").strip():
         return ""
     with SessionLocal() as db:
-        ids = open_in(db, user_id, conversation_id)
+        person = db.get(PhonePerson, recipient)
+        if person is None or person.user_id != user_id or person.entity_id is None:
+            return ""
+        ids = open_in(db, user_id, conversation_id, people.linked(db, user_id, person.entity_id))
     if not ids:
         return ""
     first = _first(evaluation)
@@ -165,9 +173,10 @@ def kept_by_reply(user_id: uuid.UUID, conversation_id: str | None, text: str, *,
 
 
 def kept_by_late_receipt(action_id: uuid.UUID, *, judge=None, background: bool = True) -> None:
-    """A reply of hers the phone said was done only after she'd moved on: the same completion as one done at once
-    (``kept_by_reply``, idempotent), run when the reply settles to sent. In the background by default: the
-    receipt's request never waits on a model."""
+    """A reply of hers first known as sent after she'd moved on, by the phone's late done or by its echo coming back
+    (services/phone_actions.py ``_record_late``, services/phone_people.py ``ingest``): the same completion as one
+    done at once (``kept_by_reply``, idempotent), for the person it was bound to. In the background by default: the
+    request that brought the news never waits on a model."""
     from app.db.models import PhoneOutbound
 
     def run() -> None:
@@ -176,8 +185,9 @@ def kept_by_late_receipt(action_id: uuid.UUID, *, judge=None, background: bool =
                 row = db.get(PhoneOutbound, action_id)
                 if row is None or row.asked_by != "her" or row.status != "sent":
                     return
-                user_id, conversation_id, text = row.user_id, row.conversation_id, row.text
-            kept_by_reply(user_id, conversation_id, text, judge=judge)
+                user_id, conversation_id, recipient, text = (row.user_id, row.conversation_id,
+                                                             row.recipient_person_id, row.text)
+            kept_by_reply(user_id, conversation_id, recipient, text, judge=judge)
         except Exception:  # noqa: BLE001 - bookkeeping never changes what was sent
             log.exception("person_promises: a late receipt's promises couldn't be read")
 

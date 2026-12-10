@@ -215,9 +215,10 @@ reviewer and memory writer keep what's about the owner too. A request for space 
 person (`services/person_promises.py`): `note_commitment` / `note_intention` / `come_back_to` take a person (on a phone
 wake, the sender and conversation the wake is bound to, else a tool error: never the owner or the newest sender); one
 to someone on the phone keeps its conversation (migration `e2b7d4a9c1f6`, `working_items.phone_conversation_id`) and
-is kept only by a reply delivered there, done at once (`reply_notification`'s `on_sent`) or late
-(`phone_actions._record_late`), read by the promise check with the wake's own promise first and then every other in
-batches; never by her words to the owner. Who comes up
+is kept only by a reply to that person delivered there (migration `f3c8e5b1a7d2`, `phone_outbound.recipient_person_id`:
+who it answered, in a group too), whenever it's first known as sent: done at once (`reply_notification`'s `on_sent`),
+a late done (`phone_actions._record_late`) or its echo (`phone_people.ingest`); read by the promise check with the
+wake's own promise first and then every other in batches, idempotent; never by her words to the owner. Who comes up
 (`services/who_comes_up.py`): the person she's with plus anyone a message names, their memories and notes in her
 moment. Her prompts name people (`app/ai/naming.py`): "the user" reads as the owner by name ("your owner" without one)
 in the prompt and her tools' descriptions; app chat "You're speaking with {owner}", phone "This is {owner}'s phone.

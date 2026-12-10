@@ -176,10 +176,10 @@ def _held(why: str) -> str:
 
 def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, text: str, attempt_key: str, *,
          model: Callable | None = None, now: float | None = None,
-         on_sent: Callable[[str, str], str] | None = None) -> str:
+         on_sent: Callable[[str, uuid.UUID | None, str], str] | None = None) -> str:
     """Send her ``text`` to ``target`` once for ``attempt_key``, if it passes every check. Returns what happened,
-    in words her mind reads. ``on_sent(conversation id, text)``: when the phone took it (its answer says done),
-    what her words carried out (promises bound to that conversation), said back after the outcome. A done that
+    in words her mind reads. ``on_sent(conversation id, recipient, text)``: when the phone took it (its answer says
+    done), what her words carried out (promises to that recipient bound to that conversation), said back after the outcome. A done that
     comes late is read the same way (services/phone_actions.py ``_record_late``)."""
     draft = " ".join((text or "").split())
     if not draft:
@@ -216,7 +216,8 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
         return _held("who you're answering changed during the check")
     claim = phone_people.claim_outbound(
         user_id, attempt_key, key=target.key, conversation_id=target.conversation_id, revision=target.revision,
-        text=draft, person_id=None if target.is_group else fresh.recipient_person_id)
+        text=draft, person_id=None if target.is_group else fresh.recipient_person_id,
+        recipient_person_id=fresh.recipient_person_id)
     if claim is None:
         return ("A reply for this was already sent or attempted (it's never sent twice). " + NOTHING_SENT)
     n = phone_notifications.find(user_id, target.handle)
@@ -228,7 +229,7 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
     if on_sent is not None and outcome.status == "done":
         try:
             # Only the promises bound to this conversation: the one the phone delivered it in.
-            note = on_sent(target.conversation_id, draft)
+            note = on_sent(target.conversation_id, fresh.recipient_person_id, draft)
         except Exception:  # noqa: BLE001 - bookkeeping never changes what was sent
             log.exception("phone_replies: what a sent reply carried out couldn't be recorded")
             note = ""
@@ -242,7 +243,7 @@ def send(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, target: Target, te
 
 def reply(user_id: uuid.UUID, chat_conversation_id: uuid.UUID, handle: str, text: str, *,
           targets: list[dict] | None = None, follow_up: dict | None = None, wake_id: str | None = None,
-          model: Callable | None = None, on_sent: Callable[[str, str], str] | None = None) -> str:
+          model: Callable | None = None, on_sent: Callable[[str, uuid.UUID | None, str], str] | None = None) -> str:
     """Her reply on a wake: to one of the messages that woke her (``targets``), or her follow-up come due
     (``follow_up``, once per due occurrence ``wake_id``)."""
     if follow_up is not None:

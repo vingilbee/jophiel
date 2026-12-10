@@ -107,6 +107,9 @@ def echo_id(message: dict) -> str:
 # Ingestion
 # --------------------------------------------------------------------------- #
 
+SENT_BY_ECHO = "phone_people.sent_by_echo"  # session info: replies of hers its echoes settled as sent
+
+
 def ingest(user_id: uuid.UUID | str, snapshots: Iterable[tuple[Any, list[dict]]], *,
            now: float | None = None) -> bool:
     """Record who wrote in these posted snapshots, in order, in one transaction of its own. Each is
@@ -121,10 +124,17 @@ def ingest(user_id: uuid.UUID | str, snapshots: Iterable[tuple[Any, list[dict]]]
         with SessionLocal.begin() as db:
             for notification, fresh in snapshots:
                 _ingest_one(db, user, notification, at, fresh)
-        return True
+            sent = list(db.info.pop(SENT_BY_ECHO, []))
     except Exception:  # noqa: BLE001 - the phone's report never fails because of this
         log.warning("phone_people: could not record who wrote for user %s", user_id, exc_info=True)
         return False
+    # Replies of hers first known as sent from their echo (committed now): what they carried out is read, as for one
+    # the phone said was done (services/person_promises.py, idempotent).
+    if sent:
+        from app.services import person_promises
+        for action_id in sent:
+            person_promises.kept_by_late_receipt(action_id)
+    return True
 
 
 def _ingest_one(db: Session, user_id: uuid.UUID, n: Any, now: datetime, fresh_owner: list[dict]) -> None:
@@ -230,10 +240,13 @@ def _match_echoes(db: Session, user_id: uuid.UUID, conversation_id: str, message
         try:
             with db.begin_nested():
                 row.echo_event_id = event
-                if row.status == "unknown":
+                first_sent = row.status == "unknown"
+                if first_sent:
                     row.status = "sent"
                 row.settled_at = row.settled_at or now
                 db.flush()
+            if first_sent and row.asked_by == "her":
+                db.info.setdefault(SENT_BY_ECHO, []).append(row.id)
         except IntegrityError:
             continue
 
@@ -266,15 +279,17 @@ def record_outbound(user_id: uuid.UUID, action_id: uuid.UUID, *, key: str, conve
 
 
 def claim_outbound(user_id: uuid.UUID, attempt_key: str, *, key: str, conversation_id: str, revision: int,
-                   text: str, person_id: uuid.UUID | None) -> uuid.UUID | None:
+                   text: str, person_id: uuid.UUID | None,
+                   recipient_person_id: uuid.UUID | None = None) -> uuid.UUID | None:
     """Claim one attempt of hers (affinity B3, services/phone_replies.py) before it's published: the ``sending``
     row, under ``attempt_key``. Returns its action id, or None when that attempt was already claimed (or the claim
-    couldn't be written: then nothing is sent). ``person_id`` only for a direct chat."""
+    couldn't be written: then nothing is sent). ``person_id`` only for a direct chat; ``recipient_person_id``: the
+    person it answers, in a group too (whose promises its delivery may keep)."""
     try:
         with SessionLocal.begin() as db:
             claimed = db.scalar(insert(PhoneOutbound).values(
                 id=uuid.uuid4(), user_id=user_id, conversation_id=conversation_id, person_id=person_id,
-                notification_key=key, revision=revision, text=text, asked_by="her", status="sending",
+                recipient_person_id=recipient_person_id, notification_key=key, revision=revision, text=text, asked_by="her", status="sending",
                 attempt_key=attempt_key[:300],
             ).on_conflict_do_nothing(index_elements=["user_id", "attempt_key"],
                                      index_where=PhoneOutbound.attempt_key.is_not(None))
