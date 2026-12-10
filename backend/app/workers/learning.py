@@ -51,12 +51,6 @@ def conversation_review_once() -> bool:
     return conversation_review.run_once()
 
 
-def phone_review_once() -> bool:
-    from app.services import phone_review
-
-    return phone_review.run_once()
-
-
 def memory_writer_once() -> bool:
     from app.services import memory_writer
 

@@ -17,7 +17,7 @@ is stored here.
   whether she has spoken with them, the other conversations they share with the user (titles only). Never a label
   or a score.
 - **"How do you feel about Rina?"** (``read_person``): what she knows of that person (her notes from looking back
-  over their chats, services/phone_review.py), on the user's reply turns.
+  over their chats, services/conversation_review.py), on the user's reply turns.
 - **B2** (services/phone_relationships.py): requests for space, memories of that person shown by ``read_person``.
 - **Inspection** (``inspect`` / ``delete_person``): ``/api/memory/people``. Deleting a person forgets them
   (services/people.py ``forget``): keys, memberships, her notes on them, their row in the people table and its
@@ -532,9 +532,11 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
                 return "\n".join(lines)
             person = people[0]
             k = found[person.id]
-            from app.services import phone_review
-            notes = phone_review.note_lines(db, user_id, person.id)
-            from app.services import people
+            from app.services import conversation_review, people, person_promises
+            notes = conversation_review.note_lines(db, user_id, person.entity_id)
+            watch = conversation_review.watch_lines(db, user_id, person.entity_id)
+            questions = [e.text for e in person_promises.open_with(
+                db, user_id, people.linked(db, user_id, person.entity_id, owner_side=False), kinds=("question",))]
             links = people.link_lines(db, user_id, person.entity_id)
             sent = db.scalars(select(PhoneOutbound).where(
                 PhoneOutbound.user_id == user_id, PhoneOutbound.person_id == person.id,
@@ -560,6 +562,12 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
         lines.extend(f"- {line}" for line in notes)
     else:
         lines.append("You have no notes on them yet: you haven't looked back over a chat with them.")
+    if watch:
+        lines.append("What you're still trying to understand about them:")
+        lines.extend(f"- {line}" for line in watch)
+    if questions:
+        lines.append("Questions of yours for them, not asked yet or waiting on their answer (asking is your call):")
+        lines.extend(f"- {_clean(q, 300)}" for q in questions)
     if space:
         lines.append("What they've asked of you: " + "; ".join(_clean(m.content, 300) for m in space))
     if sent:
@@ -588,7 +596,7 @@ def inspect(db: Session, user_id: uuid.UUID, *, limit: int = 100, offset: int = 
     people = list(db.scalars(query.order_by(PhonePerson.last_seen_at.desc(), PhonePerson.id)
                              .limit(limit).offset(offset)))
     found = _known(db, user_id, people)
-    from app.services import phone_review
+    from app.services import conversation_review
     keys: dict[uuid.UUID, list[str]] = {}
     for person_id, identity in db.execute(select(PhonePersonKey.person_id, PhonePersonKey.identity).where(
             PhonePersonKey.user_id == user_id, PhonePersonKey.person_id.in_([p.id for p in people]))):
@@ -601,7 +609,8 @@ def inspect(db: Session, user_id: uuid.UUID, *, limit: int = 100, offset: int = 
             "in_contacts": person.in_contacts, "status": person.status, "identities": keys.get(person.id, []),
             "first_seen_at": person.first_seen_at, "last_seen_at": person.last_seen_at,
             "conversations": [{"title": s.title, "is_group": s.is_group, "app": s.app} for s in k.conversations],
-            "notes": phone_review.note_lines(db, user_id, person.id),
+            "notes": conversation_review.note_lines(db, user_id, person.entity_id),
+            "watch": conversation_review.watch_lines(db, user_id, person.entity_id),
             "sent": k.sent, "last_sent_at": k.last_sent_at,
         })
     return out, total

@@ -20,7 +20,10 @@ against those questions and a written policy (``_POLICY``): which ones her reply
 answers. Code checks every id it returns against the ones shown and moves states forward only, so a retry or a
 repeated read changes nothing. No word or topic matching in code.
 
-**Following one up** (``hand_over``, the mind worker's conversation sweep): a question of hers that is still unasked,
+**Following one up** (``hand_over``, the mind worker's conversation sweep). A question for someone on the phone
+(PLAN_PEOPLE_P4.md P7) is offered only while their conversation has a live notification whose newest message is
+theirs (her only way to write there): a wake bound to that follow-up, due at once; otherwise it waits (and she sees it
+whenever she's with them). For the owner: a question of hers that is still unasked,
 new (created within ``WATCH_HOURS``, never handed over: the backlog is marked handed over by migration), with its
 conversation quiet (nothing being answered there) wakes her mind once in that conversation. At most one such wake per
 quiet stretch per conversation and one in flight per user. Whether to ask, wait (``come_back_to``) or let it go is
@@ -396,6 +399,28 @@ def _quiet(db: Session, conversation_id: uuid.UUID) -> tuple[bool, datetime | No
     return True, since
 
 
+def _hand_over_on_phone(db: Session, entry: WorkingItem, conversation_id: uuid.UUID, now: datetime) -> str | None:
+    """A question of hers for someone on the phone (PLAN_PEOPLE_P4.md P7): she can write to them only through a live
+    notification's reply, so it's offered only while their conversation has one whose newest message is theirs: a
+    wake bound to that follow-up, due now. None while there's no such notification (it stays eligible)."""
+    from app.services import coordinator, phone_replies
+
+    try:
+        follow_up = phone_replies.live_follow_up(entry.user_id, entry.phone_conversation_id, entry.person_id)
+    except Exception:  # noqa: BLE001 - unknown is never a chance to write
+        log.warning("open questions: the phone couldn't be read for a question", exc_info=True)
+        return None
+    if follow_up is None:
+        return None
+    work = coordinator.schedule_wake(
+        db, user_id=entry.user_id, conversation_id=conversation_id, about=entry.text, due_at=now,
+        origin=f"question:{entry.id}", asked_by="mind", phone_follow_up=follow_up)
+    work.input = {**work.input, "wake": "question", "premise": {"item": str(entry.id), "revision": entry.revision}}
+    entry.offered_at = now
+    db.commit()
+    return f"offered while their message is there ({str(work.id)[:8]})"
+
+
 def hand_over(db: Session, now: datetime | None = None) -> list[str]:
     """Each user with a new, unasked question of hers and a quiet conversation: one question wakes her mind there,
     once. Returns what happened."""
@@ -417,13 +442,19 @@ def hand_over(db: Session, now: datetime | None = None) -> list[str]:
         if entry.id in held[entry.user_id]:
             continue
         if db.scalar(select(CoordinatorWork.id).where(
-                CoordinatorWork.user_id == entry.user_id, CoordinatorWork.kind == "mind",
+                CoordinatorWork.user_id == entry.user_id, CoordinatorWork.kind.in_(("mind", "wake")),
                 CoordinatorWork.status.in_(("queued", "waiting_for_memory", "running")),
                 CoordinatorWork.input["wake"].astext == "question").limit(1)) is not None:
             busy_users.add(entry.user_id)
             continue  # one in flight per user
         conversation_id = conversation_of(db, entry)
         if conversation_id is None:
+            continue
+        if entry.phone_conversation_id and entry.person_id not in (None, entry.user_id):
+            outcome = _hand_over_on_phone(db, entry, conversation_id, now)
+            if outcome is not None:
+                seen.add(entry.user_id)
+                out.append(f"question {entry.id.hex[:6]}: {outcome}")
             continue
         quiet, since = _quiet(db, conversation_id)
         if not quiet:

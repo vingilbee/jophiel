@@ -10,6 +10,7 @@ import { PART_BY_ID } from './anatomy'
 import type { PartAnatomy } from './anatomy'
 import { GoalCard } from './GoalCard'
 import { LearningDetails } from './LearningDetails'
+import { LookingBack } from './LookingBack'
 import { PeopleKnown } from './PeopleKnown'
 import { PersonLinks } from './PersonLinks'
 import { PlaceLayouts } from './PlaceLayouts'
@@ -19,6 +20,7 @@ import { ago, join, words } from './format'
 import { NodeGlyph } from './NodeGlyph'
 import { STATE_WORD } from './nodeStates'
 import { useTrace } from './trace'
+import { useAuth } from '../../hooks/useAuth'
 import type { TraceTarget } from './trace'
 
 const REFRESH_MS = 10_000
@@ -105,6 +107,7 @@ export function PartPage({ part, status, signals, anchor, onClose }: {
             <Feed part={part.id} anchor={anchor} />
             {part.id === 'learning' && <PracticeNotes kind="talk" />}
             {part.id === 'learning' && <PracticeNotes kind="person" />}
+            {part.id === 'learning' && <OwnerLookingBack />}
             {part.id === 'learning' && <PeopleKnown />}
             {part.id === 'learning' && <PersonLinks />}
             {part.id === 'learning' && <PracticeNotes kind="strategy" />}
@@ -654,7 +657,7 @@ function sectionsFor(part: keyof PartFeeds, data: PartFeeds[keyof PartFeeds], tr
         },
         {
           id: 'people', sub: 'people', title: 'People',
-          hint: 'Who she has met through the phone, and what she has come to know of each from looking back over the chats they were in (every chat she sees, kept only until it is reviewed). She reads a person\'s notes only when writing to that person, or when you ask her about them.',
+          hint: 'Who she has met through the phone, and what she has come to know of each from looking back over the chats they were in (every chat she sees, kept only until it is reviewed), with what she is still trying to understand about the people she writes to. She reads them when she is with that person, or when they come up.',
           body: (
             <Timeline empty="No one yet.">
               {f.people.map((p) => (
@@ -666,6 +669,11 @@ function sectionsFor(part: keyof PartFeeds, data: PartFeeds[keyof PartFeeds], tr
                     </ul>
                   ) : (
                     <p className="mt-1 text-[13px] text-[#8C97A3]">No notes yet.</p>
+                  )}
+                  {(p.watch ?? []).length > 0 && (
+                    <ul className="mt-1 space-y-0.5 text-[13px] text-[#8C97A3]">
+                      {(p.watch ?? []).map((line, i) => <li key={i}>Still trying to understand: {line}</li>)}
+                    </ul>
                   )}
                 </Entry>
               ))}
@@ -722,4 +730,16 @@ function sectionsFor(part: keyof PartFeeds, data: PartFeeds[keyof PartFeeds], tr
       }]
     }
   }
+}
+
+
+/** What she's still trying to understand about you, and her looks back that covered you (app and phone). */
+function OwnerLookingBack() {
+  const { user } = useAuth()
+  if (!user) return null
+  return (
+    <section className="mb-10">
+      <LookingBack personId={user.id} title="Her looking back on you" />
+    </section>
+  )
 }

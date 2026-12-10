@@ -294,6 +294,30 @@ def follow_up_for(user_id: uuid.UUID, handle: str) -> dict:
             "sender_id": target.sender_id, "event_id": target.event_id}
 
 
+def live_follow_up(user_id: uuid.UUID, conversation_id: str, entity_id: uuid.UUID) -> dict | None:
+    """A follow-up with someone (their row in the people table) in one conversation, by stable ids, while it can
+    be written: a live notification there whose newest message is theirs, strongly identified
+    (PLAN_PEOPLE_P4.md P7: a question for them is offered only then). None otherwise."""
+    for n in phone_notifications.live(user_id) or []:
+        if n.conversation_id != conversation_id:
+            continue
+        target = target_from_live(n)
+        if target is None:
+            continue
+        try:
+            person_id = _person_for(user_id, target.conversation_id, target.sender_id)
+            with SessionLocal() as db:
+                person = db.get(PhonePerson, person_id) if person_id is not None else None
+                entity = person.entity_id if person is not None else None
+        except SQLAlchemyError:
+            return None
+        if entity is None or entity != entity_id:
+            continue
+        return {"person_id": str(person_id), "conversation_id": target.conversation_id, "is_group": target.is_group,
+                "sender_id": target.sender_id, "event_id": target.event_id}
+    return None
+
+
 def follow_up_target(user_id: uuid.UUID, follow_up: dict, handle: str | None) -> Target | str:
     """The reply opportunity for a follow-up come due, or why there's none: a live notification of the same
     conversation whose newest message is the same person's, strongly identified."""

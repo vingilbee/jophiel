@@ -133,35 +133,49 @@ the code no longer gives; "Her life" is what she's done). The base prompt no lon
 who doesn't volunteer what she lacks. Her moments: `note_moment` (phone hands) keeps her own line on what stood out,
 beside the turn's steps (`phone_control.note_moment`, same memory and wipe), shown in what she did lately (every
 moment in the window) and a stopped turn's read-back. No migration.
-Looking back over conversations (2026-11-30, `PLAN_CONVERSATION_LEARNING.md`): migration `c3f8a1d6e9b2`
-(`conversation_reviews`, `practice_notes.kind` `talk` / `person` on surface and place `conversation`; every existing
-conversation marked `backlog`, so reviews start from now). A stretch of a conversation (messages after the newest
-review's `through_sequence`) is reviewed once quiet `conversation_review_quiet_seconds` (20 min) or at
-`conversation_review_max_messages` (40), claimed by inserting its row (`conversation-review` worker). One call
-(luna, `medium`) over every message (heard text, refs m1…), her record of each turn (silences and why, tools in one
-line), her notes, past reviews, watch lines and open questions; `app/ai/conversation_review.check` keeps notes only
-with refs of the stretch (new = to_try, the user's and pinned untouched, talk 10 / person 20 of hers), and a check
-model reads each against a written policy (only this person, no rules about people, no diagnosis; fails closed).
-No general knowledge (the user's decision). It's for understanding (what was going on, what they wanted, how they
-were, how what she did landed), not judging her style (the user's decision). Watch lines are what she's still trying
-to understand about them. Her questions from it become `MindThought` (trigger `look_back`) handed
-to memory as `thought_concluded`: she decides whether to ask. Her notes go in the standing prompt, her watch lines
-(≤3) in every moment. Trace `var/conversation_reviews.jsonl`; the System page's Learning part edits the notes.
-A talk note is one message of theirs she'll see coming and the move she makes with it (not replying written as
-such; help only from their asking; the move, never her words): measured 2026-12-04 on the sim's chats, vague "next
-time" notes didn't change her replies and help notes made her offer help nobody asked for.
-People on the phone, looked back on (2026-11-30): migration `d4b9e2a6f1c8` (drops `phone_affinities`,
-`phone_exchanges`, `phone_relationship_evidence`, `phone_affinity_shadows`; not reversible). `note_exchange` and the
-familiarity / warmth / initiative labels are gone (the user's decision); requests for space, what the user authorized
-and the outgoing check stay. Every chat notification's messages (every chat she sees, the user's decision) go on a
-short-lived trail in Redis per conversation (`phone_review:trail:*`, `phone_review_trail_seconds`, wiped with the
-notification sense; never Postgres); once quiet, the `phone-review` worker reviews it with the same reviewer in its
-phone form (`system_prompt(phone=True)`: people p1…, "The user", her replies; a note about one person each
-(`about`), talk notes only where she wrote; no watch lines or questions) and `PHONE_POLICY` (only the user's privacy: nothing about
-them beyond naming them; anything about the people in the chat may stay, the user's decision; fails closed). Notes: `practice_notes` surface `phone_person`, place = person id, 5 talk
-/ 8 person each; read only where that person is concerned (`relationship_lines` on a wake that can write to them,
-`read_person`), forgotten with the person. Trace `var/phone_reviews.jsonl`. Tests keep the trail off unless they
-give their own Redis (`tests/conftest.py`).
+Looking back over conversations (2026-11-30, `PLAN_CONVERSATION_LEARNING.md`; one reviewer for the app chat and
+chats on the phone since 2026-12-10, `PLAN_PEOPLE_P4.md`): migrations `c3f8a1d6e9b2` (`conversation_reviews`; every
+existing conversation marked `backlog`), `d4b9e2a6f1c8` (the affinity readings and labels dropped, not reversible),
+`a7c3e9f2d5b8` (below). Two sources, one stretch (`app/ai/conversation_review.Stretch`): the app chat (messages after
+the newest review's `through_sequence`, the owner its one person) and a chat on the phone (every chat notification's
+messages, every chat she sees, the user's decision, on a short-lived Redis trail per conversation,
+`phone_review:trail:*`, `phone_review_trail_seconds`, wiped with the notification sense, never Postgres;
+`services/phone_review.py` keeps only the trail). Each person has a label (p1…), the owner too by name; due once quiet
+`conversation_review_quiet_seconds` (20 min) or at `conversation_review_max_messages` (40), app first, on the one
+`conversation-review` worker. Every review is a `conversation_reviews` row inserted first (`source` app / phone; a
+phone stretch is taken off its due list in one Redis step, then claimed by `claim_key`; `people` = everyone it
+covered, so past reviews are read per person; a phone row and its trace keep no message text). One call (luna,
+`medium`, one prompt with a phone line when it's on the phone) over every message (heard text, refs m1…), her record
+of each turn (silences and why, tools in one line), her notes on the people there, past reviews with them, their
+watch lines and her open questions; `app/ai/conversation_review.check` keeps notes only with refs of the stretch, each
+about one person (`about`; new = to_try, the user's, pinned and linked untouched; caps per person: the owner talk 10
+/ person 20, anyone else 5 / 8; on the phone talk notes only where she wrote), and a check model reads each against
+the one written policy (no rules about people, no fixed labels; anything about the people in it may stay, the
+owner's decision; fails closed). No general knowledge (the user's decision). It's for understanding (what was going
+on, what they wanted, how they were, how what she did landed), not judging her style (the user's decision). Notes:
+`practice_notes` surface `conversation`, place = the person's `memory_entities` id. Watch lines (what she's still
+trying to understand, ≤3 a person, `person_watch`) and questions only for people she talks with there: the owner and
+anyone she has written to in that chat (a `phone_outbound` to them); someone she only watched gets notes only; a
+review replaces only the watch lines of the people it covered. Her questions become `MindThought` (trigger
+`look_back`) handed to memory as `thought_concluded` with `person_id` (and a phone person's
+`phone_conversation_id`): `thought_memory` keeps them as that person's working items; she decides whether to ask. A
+question for someone on the phone is offered (`open_questions.hand_over`, a follow-up wake bound to them) only while
+their conversation has a live notification whose newest message is theirs (her hands stay off non-owner wakes);
+otherwise she sees it whenever she's with them (`person_promises.open_with(kinds=…)`), marks it asked / answered
+herself (`update_item`; no consumer reads phone replies). Where she reads them: the owner's notes in the standing
+prompt (the app chat's and a group's alike) and their watch lines in every moment; someone else's notes and watch
+lines where they're concerned (`relationship_lines` on a wake that can write to them, `read_person`, `who_comes_up`
+when named). Forgetting someone takes their notes, watch lines and place in her reviews (a phone review that covered
+only them goes). Trace `var/conversation_reviews.jsonl` (`source`); the System page's Learning part edits the owner's
+notes and shows what she's still trying to understand about each person and the reviews that covered them
+(`GET /api/memory/people/{id}/looking-back`). Tests keep the trail off unless they give their own Redis
+(`tests/conftest.py`). A talk note is one message of theirs she'll see coming and the move she makes with it (not
+replying written as such; help only from their asking; the move, never her words): measured 2026-12-04 on the sim's
+chats, vague "next time" notes didn't change her replies and help notes made her offer help nobody asked for.
+One reviewer (2026-12-10, `PLAN_PEOPLE_P4.md`): migration `a7c3e9f2d5b8` (`conversation_reviews.source` /
+`phone_conversation_id` / `claim_key` / `people`, `conversation_id` nullable; `person_watch`, the owner's backfilled
+from their newest review; talk / person notes moved to surface `conversation`, place = entity id). `PHONE_POLICY`, the
+`phone-review` worker and `var/phone_reviews.jsonl` are gone.
 People table (2026-12-05, `PLAN_PEOPLE_P1.md`): migration `a1d5f8c3e7b9`. `memory_entities` is the one people
 table: the owner has a row (`is_owner`, id = their user id, named from `users.name`, made at signup and on first need),
 every fact with no one named points at it (backfilled; `models._fact_person` fills it on insert; `entity_id` stays
@@ -469,6 +483,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   coordinator (background thinking and her mind's wakes), desktop (gameplay driver) + agent_events (Jophiel on game events)
                        #   + game_learning (reflection on ended game sessions), all three when DESKTOP_AGENT_ENABLED;
                        #   learning (raw-capture retention) + practice (her practice notes from her phone hands)
+                       #   + conversation-review (one reviewer: app chat and chats on the phone)
                        #   (runner.py starts one thread per queue: `python -m app.workers`)
     main.py             # FastAPI app entrypoint
   /desktop_controller   # desktop agent action contract + controller core (0.12: discovery.py finds the relay by mDNS,

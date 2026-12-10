@@ -133,6 +133,10 @@ class ThoughtConcluded(_Payload):
     premise_conflict: str | None = None  # the unresolved disagreement it was about (its problem's conflict)
     # Her judgment of the effort (progress, cause, check, if_supported, leaves_unknown), when she had one.
     assessment: dict[str, str] | None = None
+    # Who it's about (PLAN_PEOPLE_P4.md P6: a question from looking back), their row in the people table; and, for
+    # someone on the phone, the conversation it can be asked in. None: the owner.
+    person_id: str | None = None
+    phone_conversation_id: str | None = Field(default=None, max_length=128)
 
 
 class LearningFollowUp(_Payload):

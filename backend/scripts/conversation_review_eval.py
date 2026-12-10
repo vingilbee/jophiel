@@ -214,8 +214,9 @@ def stretch(rows: list[tuple[int, str, str]]) -> C.Stretch:
             lines.append(C.Line(None, at, "record", text))
         else:
             n += 1
-            lines.append(C.Line(f"m{n}", at, who, text, f"msg-{n}"))
-    return C.Stretch(before=[], lines=lines)
+            lines.append(C.Line(f"m{n}", at, who, text, f"msg-{n}", name="Sam (p1)" if who == "they" else None))
+    return C.Stretch(before=[], lines=lines, people={"p1": "owner"}, names={"p1": "Sam"}, owner="p1", close={"p1"},
+                     where="your conversation with Sam in the app")
 
 
 def review(case: tuple[str, str, list]) -> str:
@@ -225,11 +226,11 @@ def review(case: tuple[str, str, list]) -> str:
         (f"{line.ref} {'They' if line.who == 'they' else 'You'}: {line.text}" if line.ref else f"   ({line.text})")
         for line in st.lines), "```", ""]
     try:
-        result = S._judge(C.render_stretch(st))
+        result = S._judge(C.render_stretch(st, owner="Sam"), system=C.system_prompt(owner="Sam"))
     except Exception as exc:  # noqa: BLE001
         return "\n".join(out + [f"**Failed:** {type(exc).__name__}: {exc}", ""])
     kept, dropped = C.check(result, st)
-    kept, refused = S._passing(kept, S._policy)
+    kept, refused = S._passing(kept, S._policy, st.names)
     questions, unasked = C.check_questions(result, st)
     watch = C.check_watch(result, st)
     out += [f"**Summary:** {result.summary}", "", f"**Reading:** {result.reading}", ""]
@@ -238,9 +239,10 @@ def review(case: tuple[str, str, list]) -> str:
     else:
         out += ["**Notes:** none", ""]
     if questions:
-        out += ["**Questions for later:**"] + [f"- {q}  \n  _why: {w}_" for q, w, _ in questions] + [""]
-    if watch:
-        out += ["**Still trying to understand:**"] + [f"- {w}" for w in watch] + [""]
+        out += ["**Questions for later:**"] + [f"- {q}  \n  _why: {w}_" for _, q, w, _ in questions] + [""]
+    lines = [w for ws in watch.values() for w in ws]
+    if lines:
+        out += ["**Still trying to understand:**"] + [f"- {w}" for w in lines] + [""]
     if dropped or refused or unasked:
         out += ["**Dropped by the checks:**"] + [f"- {d}" for d in dropped + refused + unasked] + [""]
     return "\n".join(out)

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { peopleApi } from '../../api/people'
 import type { KnownPerson, PersonMemory } from '../../types/people'
+import { LookingBack } from './LookingBack'
 
 /** Everyone she knows besides you. Erasing someone is your privacy switch: what's about them and what they told her
  *  goes for good (her own sent text stays). Asking her to forget something is different: she lets it go. */
@@ -106,6 +107,7 @@ export function PeopleKnown() {
               </button>
             </p>
             {open === person.id && <PersonMemories found={memories[person.id]} />}
+            {open === person.id && <LookingBack personId={person.id} />}
           </li>
         ))}
       </ul>

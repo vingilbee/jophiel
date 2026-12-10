@@ -18,6 +18,8 @@ export interface PracticeNote {
   revision: number
   /** Pinned by you: her reviews read it but never rewrite or remove it. */
   pinned: boolean
+  /** Talk and person notes: whom it's about (the people table; yours is your user id). */
+  person_id?: string | null
   created_at: string
   updated_at: string
 }

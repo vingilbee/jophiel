@@ -404,7 +404,7 @@ def _phone(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
     known = {p.id: p for p in people}
     known.update({p.id: p for p in db.scalars(select(PhonePerson).where(
         PhonePerson.id.in_([i for i in person_ids if i is not None and i not in known] or [uuid.uuid4()])))})
-    from app.services import phone_review
+    from app.services import conversation_review
     said_in = {m.id: next((src.get("phone") for src in m.sources or [] if src.get("phone")), None) for m in space}
     conv_titles = {c.conversation_id: c.title for c in db.scalars(select(PhoneConversation).where(
         PhoneConversation.user_id == user_id,
@@ -426,7 +426,8 @@ def _phone(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
         "checks": _phone_checks(user_id),
         "people": [{"id": str(p.id), "name": _person_name(p), "contact": p.in_contacts, "status": p.status,
                     "at": _iso(p.last_seen_at),
-                    "notes": [_clip(line, 400) for line in phone_review.note_lines(db, user_id, p.id)]}
+                    "notes": [_clip(line, 400) for line in conversation_review.note_lines(db, user_id, p.entity_id)],
+                    "watch": [_clip(line, 200) for line in conversation_review.watch_lines(db, user_id, p.entity_id)]}
                    for p in people],
         "space": [{"id": str(m.id), "at": _iso(m.created_at), "person": _person_name(by_entity.get(m.entity_id)),
                    "conversation": conv_titles.get(said_in.get(m.id)), "scope": "memory", "topic": None,

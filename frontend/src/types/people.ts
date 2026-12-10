@@ -24,6 +24,23 @@ export interface PersonLink {
   undone_reason: string | null
 }
 
+/** One look back that covered someone (backend services/conversation_review.py): in the app chat or a chat on
+ *  your phone. */
+export interface PersonReview {
+  id: string
+  source: 'app' | 'phone'
+  outcome: string
+  summary: string | null
+  looking_back: string | null
+  created_at: string
+}
+
+/** What she's still trying to understand about someone, and her looks back that covered them. */
+export interface PersonLookingBack {
+  watch: string[]
+  reviews: PersonReview[]
+}
+
 /** Someone she knows besides you (backend people.everyone). */
 export interface KnownPerson {
   id: string

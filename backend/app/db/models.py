@@ -22,7 +22,7 @@ import uuid
 from datetime import date, datetime
 
 from sqlalchemy import DDL, BigInteger, Boolean, LargeBinary, CheckConstraint, Computed, Date, DateTime, FetchedValue, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint, event, func, text
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -3504,14 +3504,30 @@ class ConversationReview(Base):
         UniqueConstraint("conversation_id", "through_sequence", name="uq_conversation_reviews_through"),
         Index("ix_conversation_reviews_user", "user_id", "created_at"),
         Index("ix_conversation_reviews_conversation", "conversation_id", "through_sequence"),
+        Index("uq_conversation_reviews_phone_claim", "user_id", "phone_conversation_id", "claim_key", unique=True,
+              postgresql_where=text("phone_conversation_id IS NOT NULL")),
+        Index("ix_conversation_reviews_people", "people", postgresql_using="gin"),
+        CheckConstraint(
+            "(source = 'app' AND conversation_id IS NOT NULL AND through_sequence IS NOT NULL) "
+            "OR (source = 'phone' AND phone_conversation_id IS NOT NULL AND claim_key IS NOT NULL)",
+            name="ck_conversation_reviews_source"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"),
-                                                       nullable=False)
-    from_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    through_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # One reviewer (PLAN_PEOPLE_P4.md, migration a7c3e9f2d5b8): ``app`` (a conversation in the app, by sequence) or
+    # ``phone`` (a chat on the phone, by its opaque id; claimed by ``claim_key``, a hash of the trail entries it took;
+    # no message text is kept). ``people``: everyone it covered (``memory_entities`` ids): past reviews are read per
+    # person.
+    source: Mapped[str] = mapped_column(String(8), nullable=False, default="app", server_default="app")
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"),
+                                                              nullable=True)
+    phone_conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    claim_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    people: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUID(as_uuid=True)), nullable=False, default=list,
+                                                    server_default=text("'{}'::uuid[]"))
+    from_sequence: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    through_sequence: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     outcome: Mapped[str] = mapped_column(String(24), nullable=False)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     looking_back: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -3519,6 +3535,27 @@ class ConversationReview(Base):
     changes: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     questions: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class PersonWatch(Base):
+    """What she's still trying to understand about one person (PLAN_PEOPLE_P4.md P5, migration a7c3e9f2d5b8): at
+    most three lines, replaced only by a review that covered them (services/conversation_review.py); read with the
+    owner in every app moment, with someone on the phone when she's with them, and when someone is named. Goes with
+    the person (cascade)."""
+
+    __tablename__ = "person_watch"
+    __table_args__ = (
+        ForeignKeyConstraint(["person_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             name="fk_person_watch_person", ondelete="CASCADE"),
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    person_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    lines: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    review_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("conversation_reviews.id", ondelete="SET NULL"),
+                                                        nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(),
+                                                 onupdate=func.now())
 
 
 class StrategyReview(Base):
@@ -3794,16 +3831,14 @@ class TrajectoryChunk(Base):
 
 @event.listens_for(PracticeNote, "before_insert")
 def _note_person(mapper, connection, target) -> None:
-    """A talk or person note is about someone: the app chat's are the owner's, the phone's that phone person's
-    (``place`` = the phone person's id), when the writer didn't say."""
-    from sqlalchemy import cast as sa_cast, select as sa_select
-
+    """A talk or person note is about someone (``place`` = their row in the people table; the owner's for an older
+    place), when the writer didn't say."""
     if target.person_id is not None or target.kind not in ("talk", "person") or target.user_id is None:
         return
-    if target.surface == "conversation":
+    if target.surface != "conversation":
+        return
+    try:  # one surface for everyone (PLAN_PEOPLE_P4.md P11): place = the person's row in the people table
+        target.person_id = uuid.UUID(str(target.place))
+    except ValueError:  # the owner's, written before people had places
         ensure_owner_row(connection, target.user_id)
         target.person_id = target.user_id
-    elif target.surface == "phone_person":
-        target.person_id = connection.execute(sa_select(PhonePerson.entity_id).where(
-            PhonePerson.user_id == target.user_id,
-            sa_cast(PhonePerson.id, String) == target.place)).scalar()

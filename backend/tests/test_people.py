@@ -20,7 +20,7 @@ from app.db.models import (
     MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PhonePerson, PracticeNote, SemanticMemory,
     User,
 )
-from app.services import conversation_review, memory_entities, people, phone_people, phone_review
+from app.services import conversation_review, memory_entities, people, phone_people
 from app.services.people import PeopleError
 from tests.db_support import database, db_env  # noqa: F401
 
@@ -151,7 +151,7 @@ def test_link_unlink_round_trip_moves_nothing(database) -> None:
         db.flush()
         rina = _phone(db, user, "Rina")
         fact = _fact(db, user, "Nora lives in Toronto", entity_id=nora.id)
-        note = PracticeNote(user_id=user.id, surface="phone_person", place=str(rina.id), kind="person",
+        note = PracticeNote(user_id=user.id, surface="conversation", place=str(rina.entity_id), kind="person",
                             text="Rina writes late at night")
         db.add(note)
         db.flush()
@@ -163,7 +163,7 @@ def test_link_unlink_round_trip_moves_nothing(database) -> None:
         again, made_again = people.link(db, user.id, rina.entity_id, nora.id, basis="seen", reason="again")
         assert again.id == row.id and not made_again
         # Reading Rina's notes reads Nora's side too; nothing moved.
-        assert {n.id for n in phone_review._note_rows(db, user.id, [str(rina.id)])} == {note.id}
+        assert {n.id for n in _phone_notes(db, user.id, rina)} == {note.id}
         assert fact.entity_id == nora.id and note.person_id == rina.entity_id
 
         people.unlink(db, user.id, nora.id, rina.entity_id, reason="different people")
@@ -278,6 +278,15 @@ def test_the_tool_asks_back_when_a_name_fits_two(database, monkeypatch) -> None:
     assert said.startswith("Linked:")
 
 
+def _owner_notes(db, user_id):
+    return people.note_rows(db, user_id, people.linked(db, user_id, user_id), ("talk", "person"))
+
+
+def _phone_notes(db, user_id, phone):
+    return people.note_rows(db, user_id, people.linked(db, user_id, phone.entity_id, owner_side=False),
+                            ("talk", "person"))
+
+
 # --------------------------------------------------------------------------- #
 # Notes by person
 # --------------------------------------------------------------------------- #
@@ -289,19 +298,19 @@ def test_notes_by_person_and_linked_reading(database) -> None:
         talk = PracticeNote(user_id=user.id, surface="conversation", place="conversation", kind="talk",
                             text="When they say goodnight, I let it end")
         rina = _phone(db, user, "Rina")
-        phone_note = PracticeNote(user_id=user.id, surface="phone_person", place=str(rina.id), kind="person",
+        phone_note = PracticeNote(user_id=user.id, surface="conversation", place=str(rina.entity_id), kind="person",
                                   text="Rina is training for a marathon")
         tool_note = PracticeNote(user_id=user.id, surface="phone", place="WhatsApp", kind="tool", text="x")
         db.add_all([talk, phone_note, tool_note])
         db.flush()
         assert talk.person_id == user.id and phone_note.person_id == rina.entity_id and tool_note.person_id is None
-        assert [n.id for n in conversation_review._note_rows(db, user.id)] == [talk.id]
+        assert [n.id for n in _owner_notes(db, user.id)] == [talk.id]
         link, _ = people.link(db, user.id, user.id, rina.entity_id, basis="seen", reason="the user's second phone")
-        assert {n.id for n in conversation_review._note_rows(db, user.id)} == {talk.id, phone_note.id}
-        # A phone read never takes the owner's notes in.
-        assert [n.id for n in phone_review._note_rows(db, user.id, [str(rina.id)])] == [phone_note.id]
+        assert {n.id for n in _owner_notes(db, user.id)} == {talk.id, phone_note.id}
+        # A read about anyone else never takes the owner's notes in.
+        assert [n.id for n in _phone_notes(db, user.id, rina)] == [phone_note.id]
         people.undo_link(db, user.id, link.id, reason="")
-        assert [n.id for n in conversation_review._note_rows(db, user.id)] == [talk.id]
+        assert [n.id for n in _owner_notes(db, user.id)] == [talk.id]
 
 
 # --------------------------------------------------------------------------- #
@@ -497,7 +506,7 @@ def test_the_app_reviewer_never_rewrites_a_linked_phone_note(db_env) -> None:
     with db_env.db() as db:
         user = _user(db)
         rina = _phone(db, user, "Rina", conversation="chat-1")
-        phone_note = PracticeNote(user_id=user.id, surface="phone_person", place=str(rina.id), kind="person",
+        phone_note = PracticeNote(user_id=user.id, surface="conversation", place=str(rina.entity_id), kind="person",
                                   text="Rina is training for a marathon")
         db.add(phone_note)
         conv = Conversation(user_id=user.id)
@@ -530,7 +539,7 @@ def test_the_app_reviewer_never_rewrites_a_linked_phone_note(db_env) -> None:
         assert created.person_id == user_id
         people.undo_link(db, user_id, link_id, reason="")
         db.commit()
-        lines = phone_review.note_lines(db, user_id, rina.id)
+        lines = conversation_review.note_lines(db, user_id, rina.entity_id)
         assert len(lines) == 1 and "Rina is training for a marathon" in lines[0]
 
 
@@ -626,9 +635,11 @@ def test_a_linked_note_frees_no_slot_and_cannot_be_removed() -> None:
     """P2: at the cap, removing a read-only linked note to make room is refused, and the new note with it."""
     from app.ai import conversation_review as C
 
-    full = [C.Note(f"n{i}", "talk", "known", f"note {i}") for i in range(C.NOTES_PER_KIND["talk"])]
-    linked = C.Note("n-linked", "talk", "known", "from their phone", linked=True)
-    stretch = C.Stretch(before=[], lines=[C.Line("m1", "Dec 5 10:00", "they", "hi", "id-1")], notes=[*full, linked])
+    full = [C.Note(f"n{i}", "talk", "known", f"note {i}", about="p1") for i in range(C.NOTES_PER_KIND["talk"])]
+    linked = C.Note("n-linked", "talk", "known", "from their phone", linked=True, about="p1")
+    who = {"people": {"p1": "owner"}, "names": {"p1": "Vincent"}, "owner": "p1", "close": {"p1"}}
+    stretch = C.Stretch(before=[], lines=[C.Line("m1", "Dec 5 10:00", "they", "hi", "id-1")], notes=[*full, linked],
+                        **who)
     review = C.Review(summary="s", changes=[
         C.NoteChange(action="remove", note="n-linked", kind="talk", evidence="merged"),
         C.NoteChange(action="create", kind="talk", text="one more", evidence="m1")])
@@ -636,7 +647,7 @@ def test_a_linked_note_frees_no_slot_and_cannot_be_removed() -> None:
     assert kept == []
     assert any("linked person's, read only" in d for d in dropped) and any("merge instead" in d for d in dropped)
     # Linked notes don't count against this side's cap either.
-    room = C.Stretch(before=[], lines=stretch.lines, notes=[*full[:-1], linked])
+    room = C.Stretch(before=[], lines=stretch.lines, notes=[*full[:-1], linked], **who)
     kept, _ = C.check(C.Review(summary="s", changes=[review.changes[1]]), room)
     assert [c.action for c in kept] == ["create"]
 
@@ -688,18 +699,18 @@ def test_two_linked_speakers_in_a_group_each_keep_their_own_cap(database) -> Non
         user = _user(db)
         rina, ri = _phone(db, user, "Rina", conversation="group"), _phone(db, user, "Ri", conversation="group")
         people.link(db, user.id, rina.entity_id, ri.entity_id, basis="seen", reason="old and new number")
-        cap = C.PHONE_NOTES_PER_KIND["person"]
+        cap = C.PERSON_NOTES_PER_KIND["person"]
         for i in range(cap):
-            db.add(PracticeNote(user_id=user.id, surface="phone_person", place=str(ri.id), kind="person",
+            db.add(PracticeNote(user_id=user.id, surface="conversation", place=str(ri.entity_id), kind="person",
                                 text=f"Ri note {i}"))
         db.flush()
         key = {k.person_id: k.sender_id for k in db.scalars(select(PhonePersonKey))}
         at = NOW.isoformat()
         entries = [{"event": "e1", "sender_id": key[rina.id], "text": "hi all", "at": at, "seq": 1},
                    {"event": "e2", "sender_id": key[ri.id], "text": "hey", "at": at, "seq": 2}]
-        stretch, _ = phone_review.stretch_for(db, user.id, "group", entries)
+        stretch, _ = conversation_review.phone_stretch(db, user.id, "group", entries)
         label = {pid: lab for lab, pid in stretch.people.items()}
-        rina_label, ri_label = label[str(rina.id)], label[str(ri.id)]
+        rina_label, ri_label = label[str(rina.entity_id)], label[str(ri.entity_id)]
         assert {n.about for n in stretch.notes} == {ri_label} and not any(n.linked for n in stretch.notes)
         review = C.Review(summary="s", changes=[
             C.NoteChange(action="create", kind="person", text="Ri says hey", evidence="m2", about=ri_label),
