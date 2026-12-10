@@ -312,6 +312,55 @@ def test_timeout_then_echo_then_late_receipt_keeps_the_promise_once_and_its_wake
         assert wake.status == "cancelled" and wake.error_code == "item_closed"  # the follow-up won't fire
 
 
+def test_an_echo_before_the_timeout_with_no_receipt_keeps_the_promise_once(db_env, monkeypatch):
+    """Third review: the phone posts her reply while it's still in flight; the receipt is lost and the dispatch
+    times out. The early echo is what shows it was sent: the promise closes once and its follow-up stays cancelled."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.db.models import CoordinatorWork
+    from app.services import coordinator, phone_notifications
+    from tests.db_support import create_conversation
+
+    with db_env.db() as db:
+        user = _user(db)
+        rina = member(db, user, "Rina", "s_rina", "c_rina")
+        item = promise(db, user, "send Rina the setlist", rina, "c_rina")
+        chat = create_conversation(db, user)
+        follow_up = coordinator.schedule_wake(
+            db, user_id=user.id, conversation_id=chat.id, about="send Rina the setlist",
+            due_at=datetime.now(timezone.utc) + timedelta(hours=1), item_id=item.id, asked_by="user")
+        action = uuid.uuid4()
+        db.add(PhoneOutbound(id=action, user_id=user.id, conversation_id="c_rina", notification_key="n_rina",
+                             revision=1, text="here's the setlist", asked_by="her", status="sending",
+                             recipient_person_id=rina.id))
+        user_id, rina_id, item_id, wake_id = user.id, rina.id, item.id, follow_up.id
+        db.commit()
+    seen: list[dict] = []
+    judge = lambda task: seen.append(task) or kept_all(task)  # noqa: E731
+    completion = person_promises.kept_by_late_receipt
+    monkeypatch.setattr(person_promises, "kept_by_late_receipt",
+                        lambda action_id: completion(action_id, judge=judge, background=False))
+
+    # 1. The echo, while the reply is still sending: it's matched, marked sent, and what it carried out is read.
+    echo = phone_notifications.Notification(
+        key="n_rina", revision=2, app="WhatsApp", package="com.whatsapp", title="Rina", text=None,
+        conversation="Rina", conversation_id="c_rina", conversation_identity="shortcut", is_group=False,
+        messages=[{"sender_id": "owner", "sender": "You", "text": "here's the setlist", "event_id": "e_echo"}])
+    assert phone_people.ingest(user_id, [(echo, echo.messages)])
+    assert len(seen) == 1
+    # 2. The dispatch times out with no receipt: the reply stays sent, nothing runs again.
+    assert phone_people.settle_outbound(action, "unconfirmed") is False
+    # A done that came in time after all (the send's own on_sent) reads nothing: the promise is already kept.
+    assert person_promises.kept_by_reply(user_id, "c_rina", rina_id, "here's the setlist", judge=judge) == ""
+    assert len(seen) == 1
+    with db_env.db() as db:
+        row = db.get(PhoneOutbound, action)
+        assert row.status == "sent" and row.echo_event_id == "e_echo"
+        assert db.get(WorkingItem, item_id).closed_at is not None
+        wake = db.get(CoordinatorWork, wake_id)
+        assert wake.status == "cancelled" and wake.error_code == "item_closed"
+
+
 def test_forgetting_someone_closes_what_was_open_with_them(db_env):
     from app.services import people
 

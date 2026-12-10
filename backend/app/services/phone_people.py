@@ -219,7 +219,9 @@ def _match_echoes(db: Session, user_id: uuid.UUID, conversation_id: str, message
                   now: datetime) -> None:
     """Her replies coming back as ``owner`` messages newly shown in this conversation: matched only when exactly
     one of her sends fits. An owner message seen in an earlier snapshot is never matched later (it was there
-    before the send, or already judged)."""
+    before the send, or already judged), so a reply still in flight (``sending``: the phone posted it before its
+    receipt came back) is matched too: the echo shows it was sent, and a timeout after it never makes it unknown.
+    A reply first known as sent this way has what it carried out read once it's committed (``ingest``)."""
     for message in messages:
         if message.get("sender_id") != OWNER_SENDER or not _normalized(message.get("text")):
             continue
@@ -230,7 +232,7 @@ def _match_echoes(db: Session, user_id: uuid.UUID, conversation_id: str, message
         at = _message_at(message, now)
         rows = db.scalars(select(PhoneOutbound).where(
             PhoneOutbound.user_id == user_id, PhoneOutbound.conversation_id == conversation_id,
-            PhoneOutbound.status.in_(("sent", "unknown")), PhoneOutbound.echo_event_id.is_(None),
+            PhoneOutbound.status.in_(("sending", "sent", "unknown")), PhoneOutbound.echo_event_id.is_(None),
             PhoneOutbound.created_at >= at - ECHO_WINDOW, PhoneOutbound.created_at <= at + CLOCK_SKEW,
         ).with_for_update()).all()
         same = [row for row in rows if _normalized(row.text) == _normalized(message.get("text"))]
@@ -240,7 +242,7 @@ def _match_echoes(db: Session, user_id: uuid.UUID, conversation_id: str, message
         try:
             with db.begin_nested():
                 row.echo_event_id = event
-                first_sent = row.status == "unknown"
+                first_sent = row.status in ("sending", "unknown")
                 if first_sent:
                     row.status = "sent"
                 row.settled_at = row.settled_at or now
