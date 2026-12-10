@@ -567,30 +567,40 @@ def check_questions(review: Review, stretch: Stretch) -> tuple[list[tuple[str, s
 
 QUOTE_WORDS = 6  # a run this long of a message's words, verbatim, is a quote
 QUOTE_GONE = "[…]"
-_WORD = re.compile(r"[\w'’]+", re.UNICODE)
+_WORD = re.compile(r"\w+(?:['’]\w+)*", re.UNICODE)  # an apostrophe only inside a word ("don't"), never a quote mark
 
 
 def _norm(word: str) -> str:
     return word.lower().replace("’", "'")
 
 
+def _distinct(word: str) -> bool:
+    """A one-word message worth treating as a quote on its own: a number or code, or a long word."""
+    return len(word) >= 8 or (len(word) >= 3 and any(c.isdigit() for c in word))
+
+
 def scrub(text: str | None, messages: list[str], *, run: int = QUOTE_WORDS) -> str | None:
-    """``text`` with every verbatim run of ``run`` or more words from any of ``messages`` taken out (case and
-    punctuation aside): what a phone review keeps holds no message text (PLAN_PEOPLE_P4.md)."""
+    """``text`` with message text taken out (case and punctuation aside): every verbatim run of ``run`` or more
+    words of a message, and a shorter message reproduced whole (two words or more, or one that's a number, a code
+    or a long word: "my code is 4812", "4812"). What a phone review keeps holds no message text (PLAN_PEOPLE_P4.md)."""
     if not text:
         return text
     grams: set[tuple[str, ...]] = set()
     for m in messages:
         words = [_norm(w) for w in _WORD.findall(m or "")]
-        grams |= {tuple(words[i:i + run]) for i in range(len(words) - run + 1)}
+        if len(words) >= run:
+            grams |= {tuple(words[i:i + run]) for i in range(len(words) - run + 1)}
+        elif len(words) >= 2 or (len(words) == 1 and _distinct(words[0])):
+            grams.add(tuple(words))  # a short message: quoted when it appears whole
     if not grams:
         return text
     spans = [(w.start(), w.end(), _norm(w.group())) for w in _WORD.finditer(text)]
     quoted = [False] * len(spans)
-    for i in range(len(spans) - run + 1):
-        if tuple(s[2] for s in spans[i:i + run]) in grams:
-            for k in range(i, i + run):
-                quoted[k] = True
+    for size in {len(g) for g in grams}:
+        for i in range(len(spans) - size + 1):
+            if tuple(s[2] for s in spans[i:i + size]) in grams:
+                for k in range(i, i + size):
+                    quoted[k] = True
     if not any(quoted):
         return text
     out, at, i = [], 0, 0

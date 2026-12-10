@@ -25,6 +25,7 @@ chats on the phone, PLAN_PEOPLE_P4.md; the contract is app/ai/conversation_revie
 """
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import json
@@ -505,6 +506,15 @@ def review(db: Session, row: ConversationReview, *, stretch: C.Stretch | None = 
     judge = judge or functools.partial(_judge, system=C.system_prompt(phone=stretch.phone, owner=owner))
     result = judge(C.render_stretch(stretch, owner=owner))
     kept, dropped = C.check(result, stretch)
+    if stretch.phone:  # what's kept of a chat on the phone holds none of its text, wherever it's kept
+        said = [line.text for line in stretch.lines if line.ref]
+
+        def keep(text):
+            return C.scrub(text, said) or ""
+
+        result = result.model_copy(update={k: keep(getattr(result, k)) for k in ("summary", "reading",
+                                                                                  "looking_back")})
+        kept = [dataclasses.replace(c, text=keep(c.text), evidence=keep(c.evidence)) for c in kept]
     from app.services import people
     rows = {str(r.id): r for r in people.note_rows(
         db, row.user_id, {e for p in own for e in _linked(db, row.user_id, p)}, C.KINDS)}
@@ -513,10 +523,9 @@ def review(db: Session, row: ConversationReview, *, stretch: C.Stretch | None = 
     dropped += linked
     watch = C.check_watch(result, stretch)
     questions, unasked = C.check_questions(result, stretch)
-    if stretch.phone:  # what's kept of a chat on the phone holds none of its text
-        said = [line.text for line in stretch.lines if line.ref]
-        result = result.model_copy(update={k: C.scrub(getattr(result, k), said) or ""
-                                           for k in ("summary", "reading", "looking_back")})
+    if stretch.phone:
+        watch = {label: [keep(line) for line in lines] for label, lines in watch.items()}
+        questions = [(label, keep(q), keep(why), ids) for label, q, why, ids in questions]
     trace.update(outcome="reviewed", summary=result.summary, reading=result.reading,
                  looking_back=result.looking_back, watch={stretch.people[k]: v for k, v in watch.items()},
                  dropped=dropped + refused + unasked)
@@ -631,8 +640,13 @@ def _review_phone(user_id: uuid.UUID, conversation: str, entries: list[dict], *,
         except Exception:
             _failed(db, row.id)
             raise
-        record["phone_conversation"] = base["phone_conversation"]
-        return record
+        # The phone's trace is counts and what changed, never narrative: everything written stays in the database,
+        # scrubbed, where the owner can read and erase it.
+        return {**base, **{k: record.get(k) for k in ("outcome", "notes", "past", "applied")},
+                "changes": [{k: c.get(k) for k in ("action", "note", "kind", "status", "about")}
+                            for c in record.get("changes") or []],
+                "watch": {person: len(lines) for person, lines in (record.get("watch") or {}).items()},
+                "questions": len(record.get("questions") or []), "dropped": len(record.get("dropped") or [])}
 
 
 # --------------------------------------------------------------------------- #

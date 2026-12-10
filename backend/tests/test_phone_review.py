@@ -100,26 +100,44 @@ def test_every_chat_she_sees_waits_on_a_trail_then_is_reviewed_once(trail):
     assert "Rina offers to bring food" not in phone_people.read_person(trail.user, "Budi")  # hers only
 
 
-def test_a_phone_review_keeps_no_message_text_in_its_row_or_trace(trail, monkeypatch, tmp_path):
+def test_a_phone_review_keeps_no_message_text_anywhere_it_writes(trail, monkeypatch, tmp_path):
+    from app.db.models import MindThought
+
     monkeypatch.setattr(review, "TRACE_PATH", str(tmp_path / "trace.jsonl"))
-    report(trail, band(message("e_b1", "Rina", "p_rina", "my secret plan is pineapple pizza on the roof tonight")))
-    judge, seen = scripted(summary='Rina said "My secret plan is pineapple pizza on the roof" and I stayed out.',
-                           looking_back="She wrote: my secret plan is pineapple pizza on the roof tonight!")
-    seen_reading = {}
+    long = "my secret plan is pineapple pizza on the roof tonight"
+    report(trail, chat("n_theo", "c_theo", "Theo", [message("e_t1", "Theo", "p_theo", long)]))
+    send(trail, "Sounds fun", conversation="c_theo")  # she wrote to him: watch lines and questions are open
+    report(trail, chat("n_theo", "c_theo", "Theo", [message("e_t1", "Theo", "p_theo", long),
+                                                    owner("e_o1", "Sounds fun"),
+                                                    message("e_t2", "Theo", "p_theo", "my code is 4812")], revision=2))
+    judge, _ = scripted(
+        C.NoteChange(action="create", kind="person", about="p1", text="Theo told me my code is 4812.",
+                     evidence="m3: he wrote 'my code is 4812'"),
+        C.NoteChange(action="create", kind="talk", about="p1", text="When he shares a plan I answer briefly.",
+                     evidence=f"m1-m2: '{long}'"),
+        summary="Theo said my code is 4812 and that My secret plan is pineapple pizza on the roof.",
+        looking_back="New: he shares codes like 4812.",
+        watch=[C.Watch(about="p1", text="Why he wrote my code is 4812.", evidence="m3")],
+        questions=[C.Question(about="p1", question="Why tell me my code is 4812?", why=f"he wrote '{long}'",
+                              messages=["m3"])])
 
     def quoting(text):
-        result = judge(text)
-        seen_reading["prompt"] = text
-        return result.model_copy(update={"reading": "the plan is pineapple pizza on the roof tonight, she says"})
+        return judge(text).model_copy(update={"reading": "the plan is pineapple pizza on the roof tonight, he says"})
 
     assert review.run_once(now=later(), judge=quoting, policy=keep_all)
     trace = (tmp_path / "trace.jsonl").read_text()
-    assert "pineapple" not in trace and '"source": "phone"' in trace
+    assert "pineapple" not in trace and "my code is 4812" not in trace and '"source": "phone"' in trace
+    assert '"summary"' not in trace and '"reading"' not in trace  # counts and what changed only
     with trail.db() as db:
         row = db.scalar(select(ConversationReview))
-        kept = " ".join(str(v) for v in (row.summary, row.looking_back, row.changes, row.watch))
-        assert "pineapple" not in kept
-        assert row.summary.startswith('Rina said "[…]" and I stayed out.')  # her own words stay
+        theo = entity(trail, "Theo")
+        written = [row.summary, row.looking_back, row.changes, row.watch, row.questions,
+                   [(n.text, n.evidence) for n in notes(trail)], db.get(PersonWatch, (trail.user, theo)).lines,
+                   [(t.text, t.question, t.thinking) for t in db.scalars(select(MindThought))]]
+        kept = " ".join(str(v) for v in written)
+        assert "pineapple" not in kept and "my code is 4812" not in kept
+        assert row.summary.startswith("Theo said […] and that […]")  # her own words stay
+        assert "4812" in row.looking_back  # not a whole message, not a long run: her own sentence stays
     assert C.system_prompt(phone=True).count("never quote their") == 1
 
 
