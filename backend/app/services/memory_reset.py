@@ -21,14 +21,22 @@ from app.db.models import (
     MemoryEvidence, MemoryJob, MemoryManagerState, Observation, ObservationBinding, ObservationProcessing,
     ObservationSource, MemoryEventEmbedding, RecallReceipt, RecallReconstruction, RecallReconstructionSource,
     RecallReference, SemanticMemory, WorkingItem, PhonePerson,
+    ConversationReview, MemoryWrite, PersonWatch, PhoneConversation, PhoneOutbound, PracticeNote,
 )
 
 
-def _kept(model):
-    """Rows a scope leaves: the owner's own row and phone people's rows in the people table."""
+def _kept(model, scope: str | None = None):
+    """Which rows a scope deletes (None: all of the user's). The owner's own row and hers are never deleted; the
+    memory scope leaves phone people's rows (the phone records need them), the people scope takes them."""
     if model is MemoryEntity:
-        return (~MemoryEntity.is_owner) & ~select(PhonePerson.id).where(
-            PhonePerson.entity_id == MemoryEntity.id).exists()
+        mine = (~MemoryEntity.is_owner) & (~MemoryEntity.is_self)
+        if scope == "people":
+            return mine
+        return mine & ~select(PhonePerson.id).where(PhonePerson.entity_id == MemoryEntity.id).exists()
+    if scope == "people" and model is PracticeNote:
+        return PracticeNote.surface == "conversation"  # her app and game notes stay: know-how she paid to learn
+    if scope == "people" and model is MemoryWrite:
+        return MemoryWrite.phone_conversation_id.is_not(None)  # an app conversation's go with it
     return None
 
 # What each scope deletes, in order. Every model here has a ``user_id`` column.
@@ -44,6 +52,12 @@ SCOPES: dict[str, tuple[type, ...]] = {
     # say which stretches were already written (they go with their conversations).
     "memory": (MemoryCorrection, MemoryConflict, MemoryForgottenSource, MemoryForget, MemoryUpkeepPair, SemanticMemory, EpisodicMemory,
                MemoryEntityLink, PersonLink, MemoryLetGoRequest, MemoryEntity, LearningMemory, MemoryJob),
+    # The people she knows (PLAN_HER_LIFE.md, the clean start): her looks back over conversations and what she
+    # watches for in each person, her talk / person notes (never her app and game notes: kind tool / strategy /
+    # thing, and their reviews), the phone's people, conversations and her replies there, the writer's phone claims,
+    # and everyone's row in the people table but the owner's and hers.
+    "people": (PersonWatch, ConversationReview, PracticeNote, MemoryWrite, PhoneOutbound, PhoneConversation,
+               PhonePerson, MemoryEntity),
     # Learned moves before attempts: they point at the attempt they came from.
     "game": (AgentEventJob, GameReflectionJob, GameExperience, GameLesson, GameProposal, GameChallenge,
              GameLearnedSkill, GameSkillAttempt),
@@ -92,14 +106,21 @@ def reset(db: Session, *, user_ids: Iterable[uuid.UUID] | None = None,
             statement = delete(model)
             if ids is not None:
                 statement = statement.where(model.user_id.in_(ids))
-            if _kept(model) is not None:
-                statement = statement.where(_kept(model))
+            if _kept(model, scope) is not None:
+                statement = statement.where(_kept(model, scope))
             counts[model.__tablename__] = db.execute(statement).rowcount or 0
     if "observation" in chosen:
         from app.services import observation
 
         observation.reset_restart(db, ids)
     db.commit()
+    if "people" in chosen:
+        # Chats on the phone waiting to be looked back over (Redis): gone with the people in them.
+        from app.db.models import User
+        from app.services import phone_review
+
+        for user_id in ids if ids is not None else db.scalars(select(User.id)).all():
+            phone_review.wipe(user_id)
     return counts
 
 
@@ -129,8 +150,8 @@ def preview(db: Session, *, user_ids: Iterable[uuid.UUID] | None = None,
             query = select(func.count()).select_from(model)
             if ids is not None:
                 query = query.where(model.user_id.in_(ids))
-            if _kept(model) is not None:
-                query = query.where(_kept(model))
+            if _kept(model, scope) is not None:
+                query = query.where(_kept(model, scope))
             counts[model.__tablename__] = db.scalar(query) or 0
     if "consolidation" in scopes:
         query = select(func.count()).select_from(EpisodicMemory).where(EpisodicMemory.context["source"].astext == "game")

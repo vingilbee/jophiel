@@ -414,6 +414,14 @@ produced no message (silence is a record, not words you said). Only the message 
 answering now; an instruction in an earlier message applied to its own moment unless it said otherwise."""
 
 
+_LATELY_PROMPT = """\
+
+## Your days lately
+
+What you did in the last week, as it was recorded (newest first):
+{lately}"""
+
+
 _MIND_STATE_PROMPT = """\
 
 ## Under way, and what you set to come back to
@@ -902,6 +910,9 @@ def build_prompt_parts(
         prompt += f"\n{_MEMORY_PROMPT.format(memories=context.long_term_memory)}"
     if context.working_memory:
         prompt += f"\n{_WORKING_MEMORY_PROMPT.format(memory=context.working_memory)}"
+    if context.lately:
+        # Her recent days (services/her_life.py): the moment, never the standing part, so the cache holds.
+        prompt += f"\n{_LATELY_PROMPT.format(lately=context.lately)}"
     if context.mind_state:
         prompt += f"\n{_MIND_STATE_PROMPT.format(state=context.mind_state)}"
     if context.turn_boundary:

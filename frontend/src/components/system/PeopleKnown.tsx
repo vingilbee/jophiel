@@ -3,8 +3,10 @@ import { peopleApi } from '../../api/people'
 import type { KnownPerson, PersonMemory } from '../../types/people'
 import { LookingBack } from './LookingBack'
 
-/** Everyone she knows besides you. Erasing someone is your privacy switch: what's about them and what they told her
- *  goes for good (her own sent text stays). Asking her to forget something is different: she lets it go. */
+/** Everyone she knows besides you, after her own row (what she keeps about herself). Erasing someone is your privacy
+ *  switch: what's about them and what they told her goes for good (her own sent text stays). Asking her to forget
+ *  something is different: she lets it go. Her own row is never erased whole: you erase her memories one at a time,
+ *  and never rewrite them (her words stay hers). */
 export function PeopleKnown() {
   const [people, setPeople] = useState<KnownPerson[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -40,6 +42,19 @@ export function PeopleKnown() {
     void load()
   }, [load])
 
+  const eraseHers = async (person: KnownPerson, memory: PersonMemory) => {
+    try {
+      await peopleApi.eraseHerMemory(person.id, memory.id)
+      setMemories((m) => {
+        const had = m[person.id]
+        return Array.isArray(had) ? { ...m, [person.id]: had.filter((x) => x.id !== memory.id) } : m
+      })
+      setPeople((p) => p && p.map((x) => (x.id === person.id ? { ...x, memories: Math.max(0, x.memories - 1) } : x)))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'That did not work.')
+    }
+  }
+
   const erase = async (person: KnownPerson) => {
     setBusy(true)
     try {
@@ -67,7 +82,7 @@ export function PeopleKnown() {
           <li key={person.id} className="rounded-md border border-[#1C2228] bg-[#0B0E11] px-3 py-2 text-[13px]">
             <div className="flex items-baseline justify-between gap-3">
               <span className="text-[#C9D1D9]">{person.text}</span>
-              {confirming === person.id ? (
+              {person.is_self ? null : confirming === person.id ? (
                 <span className="flex shrink-0 gap-3 text-[12px]">
                   <button
                     type="button"
@@ -96,7 +111,12 @@ export function PeopleKnown() {
               )}
             </div>
             <p className="mt-1 text-[12px] text-[#8C97A3]">
-              {person.how === 'talked' ? 'writes to you on your phone' : 'only talked about'} ·{' '}
+              {person.is_self
+                ? 'what she keeps about herself'
+                : person.how === 'talked'
+                  ? 'writes to you on your phone'
+                  : 'only talked about'}{' '}
+              ·{' '}
               <button
                 type="button"
                 className="hover:text-[#C9D1D9] hover:underline"
@@ -106,8 +126,14 @@ export function PeopleKnown() {
                 {person.memories} {person.memories === 1 ? 'memory' : 'memories'}
               </button>
             </p>
-            {open === person.id && <PersonMemories found={memories[person.id]} />}
-            {open === person.id && <LookingBack personId={person.id} />}
+            {open === person.id && (
+              <PersonMemories
+                found={memories[person.id]}
+                hers={person.is_self}
+                onErase={person.is_self ? (m) => void eraseHers(person, m) : undefined}
+              />
+            )}
+            {open === person.id && !person.is_self && <LookingBack personId={person.id} />}
           </li>
         ))}
       </ul>
@@ -115,7 +141,15 @@ export function PeopleKnown() {
   )
 }
 
-function PersonMemories({ found }: { found: PersonMemory[] | 'error' | undefined }) {
+function PersonMemories({
+  found,
+  hers,
+  onErase,
+}: {
+  found: PersonMemory[] | 'error' | undefined
+  hers: boolean
+  onErase?: (memory: PersonMemory) => void
+}) {
   if (found === undefined) return <p className="mt-2 text-[12px] text-[#8C97A3]">Reading…</p>
   if (found === 'error') return <p className="mt-2 text-[12px] text-[#FF8A80]">Could not read them.</p>
   if (found.length === 0) return <p className="mt-2 text-[12px] text-[#8C97A3]">Nothing yet.</p>
@@ -125,10 +159,25 @@ function PersonMemories({ found }: { found: PersonMemory[] | 'error' | undefined
         <li key={m.id} className={`text-[12px] ${m.let_go ? 'text-[#5C6670]' : 'text-[#C9D1D9]'}`}>
           {m.text}
           <span className="ml-1 text-[#8C97A3]">
-            {m.told_by ? `· told by ${m.told_by}` : '· she saw it'}
+            {hers && m.basis === 'said'
+              ? '· in her own words'
+              : m.told_by
+                ? `· told by ${m.told_by}`
+                : hers
+                  ? '· from a record of it'
+                  : '· she saw it'}
             {m.always_shown && ' · kept with them'}
             {m.let_go && ' · let go'}
           </span>
+          {onErase && (
+            <button
+              type="button"
+              className="ml-2 text-[#8C97A3] hover:text-[#FF8A80]"
+              onClick={() => onErase(m)}
+            >
+              Erase
+            </button>
+          )}
         </li>
       ))}
     </ul>

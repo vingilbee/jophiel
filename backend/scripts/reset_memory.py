@@ -14,6 +14,8 @@ observation (what sources reported, its processing and source state; capture res
 Resetting working alone keeps observations but skips any memory hadn't taken in, so none are replayed.
 recall (what replies were given from memory, and memory-event embeddings; rebuilt in the background).
 capture (raw decision captures),
+people (the people she knows: her looks back over conversations, watch lines, talk / person notes, the phone's
+people, conversations and her replies there; never the owner's row or hers, never her app and game notes),
 assessment (learning's retrospective assessments, with their revisions, links and uses).
 consolidation (shared assessments/lessons/jobs, legacy game products/jobs, trial products,
 game episodes and pending learning receipts; preserve capture, game evidence and generated skills).

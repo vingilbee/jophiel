@@ -37,6 +37,7 @@ def create_user(db: Session, *, name: str, email: str, password: str) -> User:
     from app.services import people
 
     people.owner_entity(db, user.id)
+    people.self_entity(db, user.id)  # and hers beside it (PLAN_HER_LIFE.md)
     db.commit()
     db.refresh(user)
     return user

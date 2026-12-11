@@ -27,7 +27,7 @@ from app.db.models import ChatJob, ChatMessage, User
 from app.db.session import SessionLocal
 from app.services import desktop_control, desktop_game, game_correction, security_activity
 from app.services import asset_store, chat as chat_service, google_account
-from app.services import memory_manager
+from app.services import her_life, memory_manager
 from app.services import heard
 from app.services import image_store, long_term_memory as memory_service
 from app.services import recall_references
@@ -212,6 +212,7 @@ async def _generate(job: ChatJob) -> None:
         asyncio.to_thread(_phone_recent, job.user_id, job.turn_id),
         asyncio.to_thread(_places, job.user_id),
         asyncio.to_thread(_talk_learning, job.user_id),
+        asyncio.to_thread(her_life.lately, job.user_id, zone=payload.get("zone")),
     ))
     try:
         mind, wake_text, info = await _prepare_mind(job, payload, user, claim_token)
@@ -227,7 +228,7 @@ async def _generate(job: ChatJob) -> None:
     recall_turn = mind.recall_turn
     # After her memory check (a new message closes thinking for earlier ones), so these read what it left.
     (game, (desktop, desktop_usable, desktop_commands), security, files, picture, personality_page, phone,
-     phone_recent, places, (talk_notes, talk_watch)), \
+     phone_recent, places, (talk_notes, talk_watch), lately), \
         (working_memory, now, mind_state) = await asyncio.gather(
             early_reads,
             asyncio.gather(
@@ -306,6 +307,7 @@ async def _generate(job: ChatJob) -> None:
         places=places if phone is not None else None,
         talk_notes=talk_notes,
         talk_watch=talk_watch,
+        lately=lately,
         zone=payload.get("zone"),
         turn_id=job.turn_id,
         conversation_id=job.conversation_id,

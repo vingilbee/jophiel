@@ -673,10 +673,20 @@ def review(user_id: uuid.UUID, surface: str, taken: dict, *, judge=_judge) -> di
             changed.append({"action": c.action, "note": c.note, "place": c.place, "tool": c.tool,
                             "status": c.status, "text": c.text, "evidence": c.evidence})
         tallies = [t.model_dump() for t in result.tallies]
-        db.add(PracticeReview(user_id=user_id, surface=surface, places=places, summary=result.summary,
-                              result=result.result or None, user_notes=result.user_notes or None,
-                              tallies=tallies, changes=changed,
-                              watch=[{"place": p, "text": t} for p, lines in sorted(watch.items()) for t in lines]))
+        review_row = PracticeReview(id=uuid.uuid4(), user_id=user_id, surface=surface, places=places,
+                                    summary=result.summary, result=result.result or None,
+                                    user_notes=result.user_notes or None, tallies=tallies, changes=changed,
+                                    watch=[{"place": p, "text": t} for p, lines in sorted(watch.items())
+                                           for t in lines])
+        db.add(review_row)
+        db.flush()
+        # The session is part of her life (PLAN_HER_LIFE.md): one episode about her, in this same transaction.
+        from app.services import her_life
+        try:
+            with db.begin_nested():
+                her_life.keep_session(db, review_row)
+        except Exception:  # noqa: BLE001 - her life never costs the review its notes
+            log.exception("practice: the session couldn't be kept as part of her life")
         db.commit()
     if plans or result.play:  # her strategy review looks at the same play next, with this verdict on her hands
         from app.services import strategy

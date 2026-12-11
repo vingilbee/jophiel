@@ -41,15 +41,17 @@ export interface PersonLookingBack {
   reviews: PersonReview[]
 }
 
-/** Someone she knows besides you (backend people.everyone). */
+/** Someone she knows besides you (backend people.everyone); her own row comes first (is_self). */
 export interface KnownPerson {
   id: string
   text: string
-  /** talked: writes to you on the phone; heard: only talked about. */
-  how: 'talked' | 'heard'
+  /** talked: writes to you on the phone; heard: only talked about; self: what she keeps about herself. */
+  how: 'talked' | 'heard' | 'self'
   phone: boolean
   /** What she keeps about them or that they told her. */
   memories: number
+  /** Her own row: never erased whole; you erase her memories one at a time, never rewrite them. */
+  is_self: boolean
 }
 
 /** One memory about someone or that they told her (backend people.memories_of). */

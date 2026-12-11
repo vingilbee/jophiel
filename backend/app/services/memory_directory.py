@@ -151,6 +151,11 @@ def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: st
         }
         s = recall._Search(db, recall.RecallRequest(user_id=user_id, query="", purpose="explicit_search", now=now))
         s.contexts.update(contexts)
+        # What she keeps about herself is hers, not part of the rundown of what she knows (PLAN_HER_LIFE.md).
+        from app.db.models import self_id
+        mine = self_id(user_id)
+        facts = [f for f in facts if f.entity_id != mine]
+        episodes = [e for e in episodes if e.entity_id != mine]
         records = ([recall._fact_record(f) for f in facts] + [recall._episode_record(e) for e in episodes]
                    + [recall._item_record(i, s) for i in items])
         records = recall.annotate(db, records)

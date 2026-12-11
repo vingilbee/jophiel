@@ -145,6 +145,16 @@ def person_memories(person_id: uuid.UUID, user: User = Depends(get_current_user)
     return [PersonMemoryOut.model_validate(row) for row in found]
 
 
+@router.delete("/people/{person_id}/memories/{memory_id}", status_code=status.HTTP_204_NO_CONTENT)
+def erase_her_memory(person_id: uuid.UUID, memory_id: uuid.UUID, user: User = Depends(get_current_user),
+                     db: Session = Depends(get_db)) -> Response:
+    """Erase one memory she keeps about herself (her own row only; PLAN_HER_LIFE.md): never rewritten, only erased."""
+    if not people_service.is_self(user.id, person_id) or not people_service.erase_own_memory(db, user.id, memory_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.get("/people/{person_id}/looking-back", response_model=PersonLookingBackOut)
 def person_looking_back(person_id: uuid.UUID, user: User = Depends(get_current_user),
                         db: Session = Depends(get_db)) -> PersonLookingBackOut:

@@ -48,7 +48,7 @@ def named_in(db: Session, user_id: uuid.UUID, text: str, *, besides: set[uuid.UU
         return []
     people = list(db.scalars(select(MemoryEntity).where(
         MemoryEntity.user_id == user_id, MemoryEntity.kind == "person", MemoryEntity.status == "active",
-        MemoryEntity.is_owner.is_(False)).order_by(MemoryEntity.updated_at.desc()).limit(500)))
+        MemoryEntity.is_owner.is_(False), MemoryEntity.is_self.is_(False)).order_by(MemoryEntity.updated_at.desc()).limit(500)))
     phones = {p.entity_id: p for p in db.scalars(select(PhonePerson).where(
         PhonePerson.entity_id.in_([e.id for e in people])))} if people else {}
     found = []

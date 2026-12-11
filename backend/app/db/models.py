@@ -787,6 +787,9 @@ class MemoryEntity(Base):
                                             server_default=text("'{}'::jsonb"))
     # The owner's own row: one per user, kind person, id = user_id (services/people.py ``owner_entity``).
     is_owner: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    # Her own row (PLAN_HER_LIFE.md, migration b4f8d2e6a9c1): one per user, kind person, id ``self_id(user_id)``.
+    # What she keeps about herself points at it; nothing that lists the people she knows shows it as one of them.
+    is_self: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
@@ -796,6 +799,8 @@ class MemoryEntity(Base):
                         name="ck_memory_entities_kind"),
         CheckConstraint("NOT is_owner OR (id = user_id AND kind = 'person')", name="ck_memory_entities_owner"),
         Index("uq_memory_entities_owner", "user_id", unique=True, postgresql_where=text("is_owner")),
+        CheckConstraint("NOT is_self OR (kind = 'person' AND NOT is_owner)", name="ck_memory_entities_self"),
+        Index("uq_memory_entities_self", "user_id", unique=True, postgresql_where=text("is_self")),
         CheckConstraint("status IN ('active', 'deleted')", name="ck_memory_entities_status"),
         CheckConstraint("coalesce(btrim(name), '') <> '' OR coalesce(btrim(relation), '') <> ''",
                         name="ck_memory_entities_named"),
@@ -2126,6 +2131,25 @@ def ensure_owner_row(connection, user_id: uuid.UUID) -> None:
     name = " ".join((name or "").split()) or "the owner"
     connection.execute(pg_insert(MemoryEntity.__table__).values(
         id=user_id, user_id=user_id, kind="person", name=name, is_owner=True, metadata={"names": [name]},
+    ).on_conflict_do_nothing())
+
+
+SELF_NAMESPACE = uuid.UUID("6f1d3c2a-8e4b-4f7a-9c5d-2b8e1a4f6c3d")  # the migration b4f8d2e6a9c1 has the same
+SELF_NAME = "Jophiel"
+
+
+def self_id(user_id: uuid.UUID) -> uuid.UUID:
+    """Her own row's id in this account's people table (PLAN_HER_LIFE.md): fixed from the account's, no lookup."""
+    return uuid.uuid5(SELF_NAMESPACE, str(user_id))
+
+
+def ensure_self_row(connection, user_id: uuid.UUID) -> None:
+    """Her own row in the people table, made if it isn't there (the migration made one for every account then)."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    connection.execute(pg_insert(MemoryEntity.__table__).values(
+        id=self_id(user_id), user_id=user_id, kind="person", name=SELF_NAME, is_self=True,
+        metadata={"names": [SELF_NAME]},
     ).on_conflict_do_nothing())
 
 

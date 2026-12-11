@@ -412,7 +412,7 @@ def _episode_record(episode: EpisodicMemory) -> MemoryRecord:
         context_id=None, context_label=SOURCE_LABELS.get(ctx.get("game") or "") if ctx.get("game") else None,
         occurred_at=_utc(episode.event_at), occurred_until=None, scheduled_at=None,
         recorded_at=_utc(episode.created_at), updated_at=None, status=episode.status,
-        epistemic="inferred" if source == "game" else "unknown", evidence=None,
+        epistemic="inferred" if source in ("game", "session") else "unknown", evidence=None,
         fingerprint=_fingerprint("episode", episode.id, episode.status, episode.summary), matched=(),
         applicability="past" if episode.status == "active" else "no_longer_current",
         lifecycle=None if episode.status == "active" else episode.status, time=memory_time.span(episode))
@@ -1243,7 +1243,9 @@ def render_legacy(result: RecallResult) -> str | None:
             from app.services import memory_time
 
             lines[-1] += f" (when: {memory_time.describe(record.time, datetime.now(timezone.utc))})"
-        if record.told_by:
+        if record.told_by == "you":
+            lines[-1] += " (you said it yourself)"
+        elif record.told_by:
             lines[-1] += f" ({'you were there, with' if record.basis == 'saw' else 'told by'} {record.told_by})"
         if record.let_go:
             lines[-1] += f" (let go: {record.let_go} asked you to; don't bring it up or pass it on)"
