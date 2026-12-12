@@ -54,15 +54,17 @@ def mentioned(entity: MemoryEntity, text: str) -> bool:
 
 
 def label(entity: MemoryEntity) -> str:
-    """How she reads it: "their sister Nora", "their dog Pretzel", "Leo"."""
+    """How she reads it: "their sister Nora", "their dog Pretzel", "Leo"; her own row is "you"."""
+    if entity.is_self:
+        return "you"
     if entity.relation and entity.name:
         return f"their {entity.relation} {entity.name}"
     return entity.name or f"their {entity.relation}"
 
 
 def _talked_about():
-    """Rows the user talks about: not the owner's own, not one made for someone on the phone."""
-    return (~MemoryEntity.is_owner) & ~select(PhonePerson.id).where(PhonePerson.entity_id == MemoryEntity.id).exists()
+    """Rows the user talks about: not the owner's own, not hers, not one made for someone on the phone."""
+    return (~MemoryEntity.is_owner) & (~MemoryEntity.is_self) & ~select(PhonePerson.id).where(PhonePerson.entity_id == MemoryEntity.id).exists()
 
 
 def known(db: Session, user_id: uuid.UUID, text: str) -> list[MemoryEntity]:

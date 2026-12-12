@@ -237,6 +237,25 @@ wake's own promise first and then every other in batches, idempotent; never by h
 moment. Her prompts name people (`app/ai/naming.py`): "the user" reads as the owner by name ("your owner" without one)
 in the prompt and her tools' descriptions; app chat "You're speaking with {owner}", phone "This is {owner}'s phone.
 You're writing to {person}…". System page: each person's memories (`GET /api/memory/people/{id}/memories`).
+Her own life, piece 1 (2026-12-11, `PLAN_HER_LIFE.md`): migration `b4f8d2e6a9c1` (`memory_entities.is_self`: her own
+row beside the owner's, one per account, id `models.self_id(user_id)`, made at signup; `people.self_entity`). Nothing
+that lists the people she knows shows it (`people._people` / `resolve`, `_talked_about`, `who_comes_up`, links), nothing
+erases it (`forget`, `memory_reset`); an unnamed memory still goes to the owner. The memory writer sees her as `me`:
+from her own words only opinions and tastes (`preference` / `fact`, `said`, told by her; an event, a time, the past, a
+goal or a plan about her from her words alone is dropped in `check`); someone else's claim about her is `told` by them
+until a message of hers agrees (both cited); a changed mind is the same key, old wording kept as history. Her facts
+stay out of the owner's corrections, the extractor's KNOWN, upkeep merges and `what_i_know`. Her events come only from
+records: each new `practice_reviews` row becomes one episode about her (`saw`, source `{"practice": id}`, in the
+review's transaction; `services/her_life.py` `keep_session`), and `saw` episodes with people are read as her life,
+never saved twice. Each turn's moment carries "Your days lately" (`her_life.lately`: ≤4 lines, last 7 days, newest
+first; only episodes about her she saw herself and her game sessions, never someone's claim about her or what she only
+watched); recall names her "you" ("You said it yourself"). An event about her she agreed with stays told by whoever
+said it; a key only she has is never the owner's (`long_term_memory.by_key`). System page: her row first in people she knows, erase per
+memory only (`DELETE /api/memory/people/{self}/memories/{id}`), never rewrite. The clean start: `memory_reset` scope
+`people` (reviews, watch lines, talk / person notes, phone people, conversations and replies; never her tool /
+strategy / thing notes or `practice_reviews`; each person through `people.forget`, so nothing about them is left
+pointing at no one), never in a reset with no scope named (`memory_reset.DEFAULT`); `reset_memory.py --all
+--clean-start` — run once on the dev DB only with the owner's go-ahead.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -451,6 +470,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   (shown as file + pages when read back; a deleted file is said to be, never an error);
                        #   memory_directory.py: her rundown by area (what_i_know), built when read;
                        #   memory_upkeep.py: duplicate facts merged on the memory worker;
+                       #   her_life.py: her own life (her sessions as episodes about her, her recent days per turn);
                        #   phone app (frontend-phone/PLAN_PHASE_0-3.md): phone_devices.py (a signed-in phone, one per
                        #   bearer session), presence.py (is the user at any app: per-socket, Redis),
                        #   phone_state.py (what the phone reports about itself, latest value per field, Redis; phase 8: media,

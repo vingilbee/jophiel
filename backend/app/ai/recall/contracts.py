@@ -195,6 +195,9 @@ _SUSPECTED = {"open": "You suspected (not confirmed)", "supported": "You suspect
               "disproved": "You suspected, later shown wrong", "unresolved": "You suspected, never settled"}
 
 
+SELF_WORD = "you"  # how a memory about her, or her own word, names her (services/memory_entities.label)
+
+
 def origin_label(record: MemoryRecord) -> str | None:
     """Where a memory came from and how sure it is, in her words: what the user told her, what she
     observed, what she suspected or decided. Her own reasoning is never put as a fact."""
@@ -219,6 +222,11 @@ def origin_label(record: MemoryRecord) -> str | None:
         return ("Your own words (you, Jophiel, said this to them: quote it as \"I said\")"
                 if record.subkind == "columbina" else
                 "The user's own words (they wrote this to you: quote it as \"you said\")")
+    # About her (PLAN_HER_LIFE.md): her own words, or a record of something she did.
+    if record.ref.kind in ("fact", "episode") and record.told_by == SELF_WORD:
+        return "You said it yourself (your own view)"
+    if record.ref.kind == "episode" and record.basis == "saw" and not record.told_by and SELF_WORD in record.about:
+        return "You did this yourself (from a record of it)"
     if record.ref.kind in ("fact", "episode") and record.basis == "saw" and record.told_by:
         return f"You were there, with {record.told_by}"
     if record.ref.kind in ("fact", "episode") and record.told_by:

@@ -19,7 +19,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.db.models import ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryJob, SemanticMemory
+from app.db.models import ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryJob, SemanticMemory, self_id
 from app.db.session import SessionLocal
 from app.schemas.long_term_memory import MemoryCandidate, MemoryExtraction, TurnCheck
 from app.services import memory_time
@@ -211,7 +211,9 @@ def _known_facts(db: Session, user_id: uuid.UUID, text: str = "",
         select(SemanticMemory)
         # Let go (services/memory_let_go.py): never checked against, so it never wakes her to ask about it.
         .where(SemanticMemory.user_id == user_id, SemanticMemory.status == "active",
-               SemanticMemory.let_go_at.is_(None))
+               SemanticMemory.let_go_at.is_(None),
+               # Hers (PLAN_HER_LIFE.md): her own words, never corrected or disputed by someone else's.
+               or_(SemanticMemory.entity_id.is_(None), SemanticMemory.entity_id != self_id(user_id)))
         .order_by(SemanticMemory.last_confirmed_at.desc())
         .limit(2000)
     ).all())
@@ -549,9 +551,15 @@ def by_key(db: Session, user_id: uuid.UUID, key: str, entity_id: uuid.UUID | Non
     per-turn extractor ever made) it is that one, whoever it's about, as it was before keys were per person."""
     rows = list(db.scalars(select(SemanticMemory).where(
         SemanticMemory.user_id == user_id, SemanticMemory.normalized_key == key)))
-    if len(rows) <= 1:
-        return rows[0] if rows else None
     wanted = entity_id or user_id
+    if len(rows) <= 1:
+        row = rows[0] if rows else None
+        # Hers and anyone else's never stand in for each other (PLAN_HER_LIFE.md): the owner's correction of
+        # "favorite movie" never rewrites her own.
+        mine = self_id(user_id)
+        if row is not None and mine in (row.entity_id, wanted) and (row.entity_id or user_id) != wanted:
+            return None
+        return row
     return next((r for r in rows if (r.entity_id or user_id) == wanted), None)
 
 

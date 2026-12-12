@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     EpisodicMemory, MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PhonePerson, PracticeNote,
-    SemanticMemory, ensure_owner_row,
+    SemanticMemory, ensure_owner_row, ensure_self_row, self_id,
 )
 
 BASES = ("owner", "seen", "claimed")
@@ -65,6 +65,19 @@ def owner_entity(db: Session, user_id: uuid.UUID) -> MemoryEntity:
     entity = db.get(MemoryEntity, user_id)
     assert entity is not None and entity.is_owner
     return entity
+
+
+def self_entity(db: Session, user_id: uuid.UUID) -> MemoryEntity:
+    """Her own row (PLAN_HER_LIFE.md), made if it isn't there yet. Never one of the people she knows: nothing that
+    lists people shows it, nothing erases it; what she keeps about herself points at it."""
+    ensure_self_row(db.connection(), user_id)
+    entity = db.get(MemoryEntity, self_id(user_id))
+    assert entity is not None and entity.is_self
+    return entity
+
+
+def is_self(user_id: uuid.UUID, entity_id: uuid.UUID | None) -> bool:
+    return entity_id is not None and entity_id == self_id(user_id)
 
 
 def is_owner(user_id: uuid.UUID, entity_id: uuid.UUID | None) -> bool:
@@ -113,6 +126,8 @@ class Who:
 
         if self.entity.is_owner:
             return "the user"
+        if self.entity.is_self:
+            return "you"
         if self.phone is not None:
             name = phone_people._clean(self.phone.display_name, 40) or "someone"
             return f'"{name}" on their phone [{phone_people.handle(self.phone.id)}]'
@@ -134,8 +149,10 @@ def who(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> Who | None:
 
 
 def _people(db: Session, user_id: uuid.UUID) -> list[MemoryEntity]:
+    """The people she knows (the owner among them); never her own row."""
     return list(db.scalars(select(MemoryEntity).where(
-        MemoryEntity.user_id == user_id, MemoryEntity.kind == "person", MemoryEntity.status == "active")
+        MemoryEntity.user_id == user_id, MemoryEntity.kind == "person", MemoryEntity.status == "active",
+        ~MemoryEntity.is_self)
         .order_by(MemoryEntity.updated_at.desc())))
 
 
@@ -269,7 +286,7 @@ def _check_person(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> Memo
     if is_owner(user_id, entity_id):
         return owner_entity(db, user_id)
     entity = db.get(MemoryEntity, entity_id)
-    if entity is None or entity.user_id != user_id or entity.status != "active":
+    if entity is None or entity.user_id != user_id or entity.status != "active" or entity.is_self:
         raise PeopleError("that isn't someone you know")
     if entity.kind != "person":
         raise PeopleError(f"{entity.name or entity.relation} isn't a person")
@@ -403,10 +420,9 @@ def link_lines(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, owner_s
 
 def everyone(db: Session, user_id: uuid.UUID, *, limit: int = 500) -> list[dict]:
     """Everyone she knows besides the owner, newest first, in words, with how she knows them and how much she keeps
-    about them or from them: the System page, where the owner can erase one (``forget``)."""
-    rows = [e for e in _people(db, user_id) if not e.is_owner][:limit]
-    if not rows:
-        return []
+    about them or from them: the System page, where the owner can erase one (``forget``). Her own row first
+    (PLAN_HER_LIFE.md: what she keeps about herself, read there and erased one memory at a time, never whole)."""
+    rows = [self_entity(db, user_id), *[e for e in _people(db, user_id) if not e.is_owner][:limit]]
     ids = [e.id for e in rows]
     how = known_how(db, user_id, ids)
     counts: dict[uuid.UUID, int] = {i: 0 for i in ids}
@@ -416,8 +432,12 @@ def everyone(db: Session, user_id: uuid.UUID, *, limit: int = 500) -> list[dict]
                 or_(model.entity_id.in_(ids), model.told_by_entity_id.in_(ids)))):
             for who_ in {about, told} & set(ids):
                 counts[who_] += 1
-    return [{"id": w.id, "text": w.text(), "how": how.get(w.id, "heard"), "phone": w.phone is not None,
-             "memories": counts[w.id]} for w in _who(db, rows)]
+    return [{"id": w.id, "text": SELF_LABEL if w.entity.is_self else w.text(),
+             "how": "self" if w.entity.is_self else how.get(w.id, "heard"), "phone": w.phone is not None,
+             "memories": counts[w.id], "is_self": w.entity.is_self} for w in _who(db, rows)]
+
+
+SELF_LABEL = "Jophiel (herself)"
 
 
 def memories_of(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, limit: int = 300) -> list[dict] | None:
@@ -439,13 +459,26 @@ def memories_of(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, limit:
                          "told_by": r.told_by_entity_id, "basis": r.basis,
                          "always_shown": bool(getattr(r, "always_shown", False)),
                          "let_go": r.let_go_at is not None, "created_at": r.created_at})
-    names = {w.id: w.text() for w in _who(db, list(db.scalars(select(MemoryEntity).where(
+    names = {w.id: "Jophiel" if w.entity.is_self else w.text() for w in _who(db, list(db.scalars(select(MemoryEntity).where(
         MemoryEntity.id.in_(list(tellers))))))} if tellers else {}
     for row in rows:
         row["about"] = names.get(row["about"]) if row["about"] else None
         row["told_by"] = names.get(row["told_by"]) if row["told_by"] else None
     rows.sort(key=lambda r: r["created_at"], reverse=True)
     return rows[:limit]
+
+
+def erase_own_memory(db: Session, user_id: uuid.UUID, memory_id: uuid.UUID) -> bool:
+    """The owner erases one memory she keeps about herself (PLAN_HER_LIFE.md, agreed 8): gone for good, in the
+    caller's transaction. Only hers: a memory about anyone else is erased with its person. Never rewritten."""
+    mine = self_id(user_id)
+    for model in (SemanticMemory, EpisodicMemory):
+        row = db.scalar(select(model).where(model.id == memory_id, model.user_id == user_id, model.entity_id == mine))
+        if row is not None:
+            db.delete(row)
+            db.flush()
+            return True
+    return False
 
 
 def inspect(db: Session, user_id: uuid.UUID, *, include_undone: bool = True, limit: int = 200) -> list[dict]:
@@ -511,6 +544,8 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
 
     if is_owner(user_id, entity_id):
         raise PeopleError("the user can't be forgotten as a person")
+    if is_self(user_id, entity_id):
+        raise PeopleError("she can't be forgotten as a person: erase what she keeps about herself one memory at a time")
     entity = db.scalar(select(MemoryEntity).where(MemoryEntity.id == entity_id, MemoryEntity.user_id == user_id))
     if entity is None:
         return False

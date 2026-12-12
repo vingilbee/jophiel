@@ -342,10 +342,12 @@ def test_everyone_she_knows_is_listed_and_someone_only_heard_of_can_be_erased(da
         _fact(db, user, "Nora lives in Porto.", entity_id=nora.id)
         db.commit()
         listed = people.everyone(db, user.id)
+        # Her own row comes first (PLAN_HER_LIFE.md), then everyone she knows.
         assert [(p["text"], p["how"], p["memories"]) for p in listed] == [
-            (people.who(db, user.id, nora.id).text(), "heard", 1)]
+            (people.SELF_LABEL, "self", 0), (people.who(db, user.id, nora.id).text(), "heard", 1)]
         assert route.forget_person(nora.id, user=user, db=db).status_code == 204
-        assert people.everyone(db, user.id) == [] and db.scalars(select(SemanticMemory)).all() == []
+        assert [p["is_self"] for p in people.everyone(db, user.id)] == [True]
+        assert db.scalars(select(SemanticMemory)).all() == []
         with pytest.raises(route.HTTPException) as owner:
             route.forget_person(user.id, user=user, db=db)
         assert owner.value.status_code == 409

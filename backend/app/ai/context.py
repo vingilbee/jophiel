@@ -184,6 +184,9 @@ class AgentRuntimeContext:
     # else's phone conversation.
     talk_notes: str | None = None
     talk_watch: str | None = None
+    # Her recent days (services/her_life.lately, PLAN_HER_LIFE.md): a few lines from the last week, in this turn's
+    # moment. None when there's nothing: then no section.
+    lately: str | None = None
     zone: str | None = None
     # Phase 9: this reply turn's use of the phone screen (app/ai/tools/phone_control.PhoneControl), set when her
     # phone-control tools are built; finished when the turn ends.

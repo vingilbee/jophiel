@@ -1,6 +1,7 @@
 """Wipe Columbina's memory of users, to test memory and learning from a blank state.
 
-    uv run python scripts/reset_memory.py --all                      # everyone, every scope
+    uv run python scripts/reset_memory.py --all                      # everyone, every scope but people
+    uv run python scripts/reset_memory.py --all --clean-start        # every scope, people too (owner's go-ahead)
     uv run python scripts/reset_memory.py --user me@example.com      # one user
     uv run python scripts/reset_memory.py --user me@example.com --scope game
     uv run python scripts/reset_memory.py --all --dry-run            # counts only
@@ -14,6 +15,9 @@ observation (what sources reported, its processing and source state; capture res
 Resetting working alone keeps observations but skips any memory hadn't taken in, so none are replayed.
 recall (what replies were given from memory, and memory-event embeddings; rebuilt in the background).
 capture (raw decision captures),
+people (the people she knows, each forgotten whole with what was about them or told by them: her looks back over
+conversations, watch lines, talk / person notes, the phone's people, conversations and her replies there; never the
+owner's row or hers, never her app and game notes; only when named, or with --clean-start),
 assessment (learning's retrospective assessments, with their revisions, links and uses).
 consolidation (shared assessments/lessons/jobs, legacy game products/jobs, trial products,
 game episodes and pending learning receipts; preserve capture, game evidence and generated skills).
@@ -43,11 +47,13 @@ def main() -> int:
     who.add_argument("--user", action="append", metavar="EMAIL", help="a user's email (repeatable)")
     who.add_argument("--all", action="store_true", help="every user")
     parser.add_argument("--scope", action="append", choices=sorted(memory_reset.SCOPES),
-                        help="what to delete (repeatable; default: everything)")
+                        help="what to delete (repeatable; default: everything but people)")
+    parser.add_argument("--clean-start", action="store_true",
+                        help="every scope, the people she knows too (PLAN_HER_LIFE.md: once, with the owner's go-ahead)")
     parser.add_argument("--dry-run", action="store_true", help="print counts, delete nothing")
     parser.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     args = parser.parse_args()
-    scopes = args.scope or list(memory_reset.SCOPES)
+    scopes = list(memory_reset.SCOPES) if args.clean_start else (args.scope or list(memory_reset.DEFAULT))
 
     with SessionLocal() as db:
         user_ids = None

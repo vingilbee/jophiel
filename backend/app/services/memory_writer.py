@@ -388,6 +388,8 @@ def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
     owner = people_service.owner_entity(db, user_id)
     people = _People()
     people.add(W.OWNER_REF, owner.id, owner.name or "the owner", "talked")
+    me = people_service.self_entity(db, user_id)  # her, what she keeps about herself (PLAN_HER_LIFE.md)
+    people.add(W.SELF_REF, me.id, me.name or "Jophiel", "talked")
 
     def line(m: ChatMessage, ref: str | None) -> W.Message | None:
         text = _heard(m, cuts.get(m.id, False))
@@ -439,7 +441,9 @@ def phone_stretch(db: Session, row: MemoryWrite, entries: list[dict]) -> W.Stret
     user_id = row.user_id
     room, persons, rows = phone_review.rows_for(db, user_id, row.phone_conversation_id, entries)
     people = _People()
-    speakers: dict[uuid.UUID, set[uuid.UUID]] = {}
+    me = people_service.self_entity(db, user_id)  # her, what she keeps about herself (PLAN_HER_LIFE.md)
+    people.add(W.SELF_REF, me.id, me.name or "Jophiel", "talked")
+    speakers: dict[uuid.UUID, set[uuid.UUID]] = {me.id: {me.id}}
     lines: list[W.Message] = []
     for r in rows:
         who = None
@@ -456,12 +460,14 @@ def phone_stretch(db: Session, row: MemoryWrite, entries: list[dict]) -> W.Stret
         if who is not None:
             people.spoke(who)
     for entity_id in speakers:
-        speakers[entity_id] = people_service.linked(db, user_id, entity_id, owner_side=False)
+        if entity_id != me.id:
+            speakers[entity_id] = people_service.linked(db, user_id, entity_id, owner_side=False)
     # People she's only heard of in this conversation: what was told her here about someone not writing now.
     for entity in db.scalars(select(MemoryEntity).join(SemanticMemory, SemanticMemory.entity_id == MemoryEntity.id)
                              .where(SemanticMemory.user_id == user_id, SemanticMemory.status == "active",
                                     SemanticMemory.sources.contains([{"phone": row.phone_conversation_id}]),
-                                    MemoryEntity.status == "active", ~MemoryEntity.is_owner)
+                                    MemoryEntity.status == "active", ~MemoryEntity.is_owner,
+                                    ~MemoryEntity.is_self)
                              .distinct().limit(NAMED_SHOWN)):
         if entity.id not in people.by_entity:
             from app.services import memory_entities

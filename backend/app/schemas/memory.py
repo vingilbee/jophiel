@@ -286,9 +286,10 @@ class KnownPersonOut(BaseModel):
 
     id: uuid.UUID
     text: str
-    how: str  # talked (writes on the phone) / heard (only talked about)
+    how: str  # talked (writes on the phone) / heard (only talked about) / self (her own row, PLAN_HER_LIFE.md)
     phone: bool
     memories: int
+    is_self: bool = False  # her own row: shown first, never erased whole, her memories erased one at a time
 
 
 class PersonLinkUndoIn(BaseModel):

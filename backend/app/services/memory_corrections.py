@@ -248,8 +248,11 @@ def gather(db: Session, row: MemoryCorrection) -> list[Candidate]:
     items = [i for i in db.scalars(select(WorkingItem).where(
         WorkingItem.user_id == user_id, WorkingItem.closed_at.is_(None),
     ).order_by(WorkingItem.updated_at.desc()).limit(SCANNED)) if i.context_id in open_contexts]
+    from app.db.models import self_id
     facts = list(db.scalars(select(SemanticMemory).where(
         SemanticMemory.user_id == user_id, SemanticMemory.status == "active",
+        # Hers (PLAN_HER_LIFE.md): her words change only when she says otherwise, never by someone's correction.
+        or_(SemanticMemory.entity_id.is_(None), SemanticMemory.entity_id != self_id(user_id)),
     ).order_by(SemanticMemory.last_confirmed_at.desc()).limit(SCANNED)))
     # Made or already revised by the correcting message itself (a plan it updated): one writer per change.
     from_correction = set(db.scalars(select(MemoryEvidence.item_id).where(

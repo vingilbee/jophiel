@@ -141,8 +141,11 @@ def candidate_pairs(db: Session, user_id: uuid.UUID) -> list[tuple[SemanticMemor
                                                MemoryForget.status == "pending").limit(1)) is not None:
         return []
     naive_now = _now().replace(tzinfo=None)
+    from app.db.models import self_id
     facts = list(db.scalars(select(SemanticMemory).where(
         SemanticMemory.user_id == user_id, SemanticMemory.status == "active",
+        # Hers stay as she said them (PLAN_HER_LIFE.md): never merged with anyone's, nor rewritten by upkeep.
+        or_(SemanticMemory.entity_id.is_(None), SemanticMemory.entity_id != self_id(user_id)),
         or_(SemanticMemory.expires_at.is_(None), SemanticMemory.expires_at > naive_now))
         .order_by(SemanticMemory.created_at.desc()).limit(FACTS_READ)))
     blocked = _blocked(db, [f.id for f in facts], {f.id: f.revision for f in facts})

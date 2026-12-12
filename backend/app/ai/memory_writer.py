@@ -20,6 +20,11 @@ what passes; this module says what the writer reads, what it may answer, and wha
   belong to a cited message (the one they're grounded on); a memory she let go is never written again; a corrected
   value is never written back; her own promises are her mind's, never the writer's; on a phone stretch nothing is
   about the owner.
+- **About her** (PLAN_HER_LIFE.md, piece 1): she is one of the people, ``me``. From her own words only her opinions
+  and tastes are kept (``preference``, or ``fact`` for an opinion), as hers (``said``, told by her: the cited message
+  is hers, read from the data); anything that would be an event (a time, the past, an episode, a goal, a plan) from
+  her words alone is dropped: an event is hers only when a record shows it. What someone else says about her is kept
+  as theirs (``told`` by them), and becomes hers only when a message of hers in the stretch agrees (both cited).
 """
 from __future__ import annotations
 
@@ -36,6 +41,8 @@ MESSAGE_CHARS = 1500
 KNOWN_CHARS = 400
 MEMORIES = 40  # per stretch, at most
 OWNER_REF = "user"
+SELF_REF = "me"  # her, in every stretch (PLAN_HER_LIFE.md)
+SELF_KINDS = ("preference", "fact")  # what her own words alone can keep about her: what she thinks and likes
 
 Basis = Literal["said", "told", "saw"]
 How = Literal["talked", "heard"]
@@ -57,6 +64,10 @@ class Person:
     @property
     def owner(self) -> bool:
         return self.ref == OWNER_REF
+
+    @property
+    def me(self) -> bool:
+        return self.ref == SELF_REF
 
 
 @dataclass(frozen=True)
@@ -139,14 +150,15 @@ class NewPerson(BaseModel):
 
 
 class Memory(BaseModel):
-    about: str = Field(description="who it's about: a people ref (user, p1, h1) or a new person's (n1)")
+    about: str = Field(description="who it's about: a people ref (user, me, p1, h1) or a new person's (n1)")
     refs: list[str] = Field(description="the messages it comes from (m3, m7)")
     basis: Basis = Field(description="said: the person it's about told you; told: someone else told you; saw: it "
                                      "passed between you and them, you were there")
     kind: Literal["fact", "preference", "goal", "constraint", "episode", "plan"]
     key: str = Field(min_length=3, max_length=255, description="a stable lowercase namespaced key for this one thing "
                                                                "about this person (relationship:mom_location)")
-    content: str = Field(min_length=3, max_length=1000, description="the memory, in plain words, naming the person")
+    content: str = Field(min_length=3, max_length=1000, description="the memory, in plain words, naming the person "
+                                                                    "(about you: in the first person)")
     importance: float = Field(ge=0, le=1)
     confidence: float = Field(ge=0, le=1)
     attribute: str | None = Field(None, max_length=120)
@@ -216,8 +228,19 @@ mattered in the moment. Too little is the usual mistake: a mother's city, a stor
 Thursday, a text they meant to send are worth keeping.
 
 The people: each has a ref. "user" is the person whose world this is (the owner); p1… are people you've met on their
-phone; h1… people you've only heard of. Anyone named who isn't listed is a new person: give them a ref n1… in
-new_people, with their name and who they are to whom, and keep what you heard about them under that ref.
+phone; h1… people you've only heard of; "me" is you. Anyone named who isn't listed is a new person: give them a ref
+n1… in new_people, with their name and who they are to whom, and keep what you heard about them under that ref.
+
+About you ("me"): you keep your own life the way a person does, and only what's true of it.
+- From your own words, keep only what you think and like: an opinion or a taste you said ("I like that song",
+  "I think the ending was rushed"), kind preference, or fact for an opinion, basis said, in the first person. What
+  you said about yourself counts only as your view, never as something that happened: something you did, a
+  time, a place you went is never kept from your words alone.
+- Changing your mind: the same key as what you remember about you, its k ref in updates ("I used to love it; now
+  it bores me").
+- What someone else says about you ("you don't like horror games") is theirs: about me, basis told, in the first
+  person as what they said ("Theo says I don't like horror games"). It's yours only when a message of yours here
+  agrees in your own words: then basis said, citing both their message and yours.
 
 Each memory:
 - about: the one person it's about. A memory says something about one person; two people, two memories.
@@ -288,7 +311,7 @@ def _cut(text: str | None, limit: int) -> str:
 
 
 def _who(stretch: Stretch, ref: str | None) -> str:
-    if ref is None:
+    if ref is None or ref == SELF_REF:
         return "You"
     person = stretch.by_person().get(ref)
     if person is None:
@@ -299,6 +322,9 @@ def _who(stretch: Stretch, ref: str | None) -> str:
 def render(stretch: Stretch) -> str:
     out = [f"Where: {stretch.where}", "", "People:"]
     for p in stretch.people:
+        if p.me:
+            out.append(f"- {p.ref} = you ({p.name}); your own messages are the lines \"You:\"")
+            continue
         how = "you talk with them" if p.how == "talked" else "you've only heard of them"
         whose = (" (whose phone it is)" if stretch.phone else " (the user)") if p.owner else ""
         out.append(f"- {p.ref} = {p.name}{whose} ({how}{', wrote here' if p.spoke else ''})")
@@ -310,7 +336,7 @@ def render(stretch: Stretch) -> str:
     if stretch.known:
         out += ["", "What you remember of them (k ref, who it's about, who told you):"]
         for k in stretch.known:
-            told = {None: "you saw it"}.get(k.told_by, f"told by {k.told_by}")
+            told = {None: "you saw it", SELF_REF: "you said it"}.get(k.told_by, f"told by {k.told_by}")
             tags = [k.kind, told, *([f'when: "{k.when}"'] if k.when else []), *([f"key {k.key}"] if k.key else [])]
             line = f"- {k.ref} about {k.about} [{' · '.join(tags)}]: {_cut(k.text, KNOWN_CHARS)}"
             if k.let_go:
@@ -428,27 +454,48 @@ def check(writing: Writing, stretch: Stretch, *, corrections: list[Correction] |
         if about not in people and about not in new_people:
             dropped.append(f"{label}: about {m.about!r}, who isn't anyone here")
             continue
-        if m.kind == "plan" and m.whose == "yours":
+        if m.kind == "plan" and (m.whose == "yours" or about == SELF_REF):
             dropped.append(f"{label}: a promise of hers (her mind keeps those, never the writer)")
             continue
         theirs = [r for r in cited if refs[r].who is not None]
-        if not theirs:
-            dropped.append(f"{label}: cites only her own words")
-            continue
+        hers = [r for r in cited if refs[r].who is None]
         # Grounded on the message its words come from (time words, then plan words), else the first of theirs.
         quoted = [w for w in ((m.time.words if m.time else None), m.words) if w]
-        grounded = next((r for w in quoted for r in theirs if _in(w, refs[r].text)), theirs[0])
-        words = m.words if m.words and _in(m.words, refs[grounded].text) else None
-        told_by = refs[grounded].who
-        if about == told_by:
-            basis: Basis = "said"
-        elif m.basis == "saw" and about in people and people[about].spoke:
-            basis = "saw"
+        if about == SELF_REF:
+            # About her (PLAN_HER_LIFE.md): hers only from her own words and only a view; else what someone said.
+            event = m.kind not in SELF_KINDS or m.historical or (m.time is not None and bool(m.time.words))
+            if hers and m.basis != "told" and not event:
+                grounded, told_by, basis = hers[0], SELF_REF, "said"
+            elif hers and not theirs:
+                dropped.append(f"{label}: an event about her from her own words alone (only a record shows "
+                               "what happened)")
+                continue
+            elif theirs:  # someone else's claim about her (an event she agreed with too): theirs, never hers
+                grounded = next((r for w in quoted for r in theirs if _in(w, refs[r].text)), theirs[0])
+                told_by, basis = refs[grounded].who, "told"
+                if m.basis != "told":
+                    adjusted.append(f"{label}: basis {m.basis}, but no message of hers says it: kept as told by "
+                                    f"{told_by}")
+            else:
+                dropped.append(f"{label}: about her, but told by no one")
+                continue
+            words = m.words if m.words and _in(m.words, refs[grounded].text) else None
         else:
-            basis = "told"
-        if m.basis == "saw" and basis != "saw":
+            if not theirs:
+                dropped.append(f"{label}: cites only her own words")
+                continue
+            grounded = next((r for w in quoted for r in theirs if _in(w, refs[r].text)), theirs[0])
+            words = m.words if m.words and _in(m.words, refs[grounded].text) else None
+            told_by = refs[grounded].who
+            if about == told_by:
+                basis: Basis = "said"
+            elif m.basis == "saw" and about in people and people[about].spoke:
+                basis = "saw"
+            else:
+                basis = "told"
+        if m.basis == "saw" and basis != "saw" and about != SELF_REF:
             adjusted.append(f"{label}: basis saw, but {about} wasn't in the conversation: kept as {basis}")
-        if m.basis in ("said", "told") and basis != m.basis:
+        if m.basis in ("said", "told") and basis != m.basis and about != SELF_REF:
             adjusted.append(f"{label}: basis {m.basis}, but {told_by} said it: kept as {basis}")
         updates = (m.updates or "").strip().lower() or None
         if updates is not None and updates not in known:
