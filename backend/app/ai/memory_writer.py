@@ -463,14 +463,14 @@ def check(writing: Writing, stretch: Stretch, *, corrections: list[Correction] |
         quoted = [w for w in ((m.time.words if m.time else None), m.words) if w]
         if about == SELF_REF:
             # About her (PLAN_HER_LIFE.md): hers only from her own words and only a view; else what someone said.
-            if hers and m.basis != "told":
-                event = m.kind not in SELF_KINDS or m.historical or (m.time is not None and bool(m.time.words))
-                if event:
-                    dropped.append(f"{label}: an event about her from her own words alone (only a record shows "
-                                   "what happened)")
-                    continue
+            event = m.kind not in SELF_KINDS or m.historical or (m.time is not None and bool(m.time.words))
+            if hers and m.basis != "told" and not event:
                 grounded, told_by, basis = hers[0], SELF_REF, "said"
-            elif theirs:
+            elif hers and not theirs:
+                dropped.append(f"{label}: an event about her from her own words alone (only a record shows "
+                               "what happened)")
+                continue
+            elif theirs:  # someone else's claim about her (an event she agreed with too): theirs, never hers
                 grounded = next((r for w in quoted for r in theirs if _in(w, refs[r].text)), theirs[0])
                 told_by, basis = refs[grounded].who, "told"
                 if m.basis != "told":

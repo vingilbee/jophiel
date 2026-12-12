@@ -93,6 +93,16 @@ def test_someone_elses_claim_about_her_stays_theirs_until_she_agrees():
     assert any("no message of hers says it" in a for a in checked.adjusted)
 
 
+def test_an_event_she_agreed_with_stays_told_by_who_said_it_never_lost():
+    stretch = _stretch([_msg("m1", "p1", "you beat me at chess last week"), _msg("m2", None, "yes I did")])
+    checked = W.check(W.Writing(memories=[
+        _about_me(refs=["m1", "m2"], kind="episode", key="episode:chess", content="I beat Theo at chess.",
+                  time=TimeReading(words="last week", precision="week")),
+    ]), stretch)
+    assert [(k.memory.key, k.told_by, k.basis, k.grounded_on) for k in checked.kept] == [
+        ("episode:chess", "p1", "told", "m1")]
+
+
 def test_the_stretch_shows_her_as_me_and_the_prompt_says_how_she_keeps_herself():
     text = W.render(_stretch([_msg("m1", "user", "hi"), _msg("m2", None, "hello")]))
     assert "- me = you (Jophiel)" in text and "m2 [Fri 11 Dec 2026, 18:00] You: hello" in text
@@ -226,6 +236,26 @@ def test_what_she_keeps_about_herself_is_left_out_of_the_owners_corrections_and_
         assert [f.content for f in long_term_memory._known_facts(db, user.id)] == ["Likes jazz."]
 
 
+def test_a_key_only_she_has_is_never_the_owners_and_back(database) -> None:
+    from app.services import long_term_memory
+
+    with database() as db:
+        user = _user(db)
+        me = people.self_entity(db, user.id)
+        db.add_all([SemanticMemory(user_id=user.id, kind="preference", content="Arrival is the best.",
+                                   normalized_key="preference:favorite_movie", importance=0.5, confidence=1.0,
+                                   status="active", entity_id=me.id, told_by_entity_id=me.id, basis="said"),
+                    SemanticMemory(user_id=user.id, kind="preference", content="Likes tea.",
+                                   normalized_key="preference:drink", importance=0.5, confidence=1.0,
+                                   status="active")])
+        db.commit()
+        assert long_term_memory.by_key(db, user.id, "preference:favorite_movie", None) is None
+        assert long_term_memory.by_key(db, user.id, "preference:favorite_movie", me.id).content == \
+            "Arrival is the best."
+        assert long_term_memory.by_key(db, user.id, "preference:drink", me.id) is None
+        assert long_term_memory.by_key(db, user.id, "preference:drink", None).content == "Likes tea."
+
+
 # --------------------------------------------------------------------------- #
 # Her sessions and her recent days (PostgreSQL)
 # --------------------------------------------------------------------------- #
@@ -263,7 +293,16 @@ def test_lately_is_her_last_week_newest_first_and_a_few_lines(database) -> None:
         user = _user(db)
         me = people.self_entity(db, user.id)
         _episode(db, user, "Played a match.", NOW - timedelta(days=1), entity_id=me.id, basis="saw")
-        _episode(db, user, "Set up a reminder with Vincent.", NOW - timedelta(hours=3), basis="saw")
+        _episode(db, user, "Built a shelter in Minecraft.", NOW - timedelta(hours=3), basis="saw",
+                 context={"source": "game", "game": "minecraft"})
+        theo = MemoryEntity(user_id=user.id, kind="person", name="Theo")
+        db.add(theo)
+        db.flush()
+        # Someone's claim about her, and two people she only watched: not what she did.
+        _episode(db, user, "Went hiking with Theo.", NOW - timedelta(hours=4), entity_id=me.id, basis="told",
+                 told_by_entity_id=theo.id)
+        _episode(db, user, "Theo and Maya planned a trip.", NOW - timedelta(hours=5), entity_id=theo.id,
+                 basis="saw")
         _episode(db, user, "Old match.", NOW - timedelta(days=9), entity_id=me.id, basis="saw")
         _episode(db, user, "Vincent's trip, told.", NOW - timedelta(hours=1))  # told by the owner: not her life
         let = _episode(db, user, "Let go.", NOW - timedelta(hours=2), entity_id=me.id, basis="saw")
@@ -272,7 +311,7 @@ def test_lately_is_her_last_week_newest_first_and_a_few_lines(database) -> None:
             _episode(db, user, f"Older session {i}.", NOW - timedelta(days=2, hours=i), entity_id=me.id, basis="saw")
         db.commit()
         lines = her_life.lately_lines(db, user.id, zone="Europe/Paris", now=NOW)
-    assert lines == ["- Fri 11 Dec: Set up a reminder with Vincent.", "- Thu 10 Dec: Played a match.",
+    assert lines == ["- Fri 11 Dec: Built a shelter in Minecraft.", "- Thu 10 Dec: Played a match.",
                      "- Wed 09 Dec: Older session 0.", "- Wed 09 Dec: Older session 1."]
     with database() as db:
         empty = _user(db)
@@ -371,7 +410,10 @@ def test_the_wipe_takes_people_and_their_reviews_and_keeps_her_know_how(database
         ])
         db.commit()
         conversation_id = conversation.id
-        memory_reset.reset(db, user_ids=[user.id])
+        memory_reset.reset(db, user_ids=[user.id])  # the usual test wipe: the people she knows stay
+        assert db.get(MemoryEntity, theo.id) is not None and db.scalar(select(PhonePerson.id)) is not None
+        assert db.scalar(select(ConversationReview.id)) is not None
+        memory_reset.reset(db, user_ids=[user.id], scopes=memory_reset.SCOPES)
         assert db.get(MemoryEntity, user.id) is not None and db.get(MemoryEntity, me.id) is not None
         assert db.get(MemoryEntity, theo.id) is None
         assert db.scalar(select(PhonePerson.id)) is None and db.scalar(select(ConversationReview.id)) is None
@@ -379,3 +421,23 @@ def test_the_wipe_takes_people_and_their_reviews_and_keeps_her_know_how(database
         assert db.scalar(select(SemanticMemory.id).where(SemanticMemory.user_id == user.id)) is None
         assert sorted(n.text for n in db.scalars(select(PracticeNote))) == ["Funnel first.", "Tap by look."]
         assert db.scalar(select(PracticeReview.id)) is not None
+
+
+def test_the_people_scope_alone_takes_what_was_about_them_never_leaving_it_to_the_owner(database) -> None:
+    with database() as db:
+        user = _user(db)
+        nora = MemoryEntity(user_id=user.id, kind="person", name="Nora")
+        db.add(nora)
+        db.flush()
+        db.add_all([
+            SemanticMemory(user_id=user.id, kind="fact", content="Nora lives in Porto.", normalized_key="f:city",
+                           importance=0.5, confidence=1.0, status="active", entity_id=nora.id,
+                           told_by_entity_id=user.id, basis="told"),
+            SemanticMemory(user_id=user.id, kind="fact", content="Works in Lyon.", normalized_key="f:work",
+                           importance=0.5, confidence=1.0, status="active"),
+        ])
+        db.commit()
+        memory_reset.reset(db, user_ids=[user.id], scopes=["people"])
+        assert db.get(MemoryEntity, nora.id) is None
+        assert [f.content for f in db.scalars(select(SemanticMemory).where(SemanticMemory.user_id == user.id))] \
+            == ["Works in Lyon."]

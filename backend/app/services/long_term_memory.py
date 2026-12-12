@@ -551,9 +551,15 @@ def by_key(db: Session, user_id: uuid.UUID, key: str, entity_id: uuid.UUID | Non
     per-turn extractor ever made) it is that one, whoever it's about, as it was before keys were per person."""
     rows = list(db.scalars(select(SemanticMemory).where(
         SemanticMemory.user_id == user_id, SemanticMemory.normalized_key == key)))
-    if len(rows) <= 1:
-        return rows[0] if rows else None
     wanted = entity_id or user_id
+    if len(rows) <= 1:
+        row = rows[0] if rows else None
+        # Hers and anyone else's never stand in for each other (PLAN_HER_LIFE.md): the owner's correction of
+        # "favorite movie" never rewrites her own.
+        mine = self_id(user_id)
+        if row is not None and mine in (row.entity_id, wanted) and (row.entity_id or user_id) != wanted:
+            return None
+        return row
     return next((r for r in rows if (r.entity_id or user_id) == wanted), None)
 
 

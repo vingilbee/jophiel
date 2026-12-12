@@ -248,10 +248,14 @@ stay out of the owner's corrections, the extractor's KNOWN, upkeep merges and `w
 records: each new `practice_reviews` row becomes one episode about her (`saw`, source `{"practice": id}`, in the
 review's transaction; `services/her_life.py` `keep_session`), and `saw` episodes with people are read as her life,
 never saved twice. Each turn's moment carries "Your days lately" (`her_life.lately`: ≤4 lines, last 7 days, newest
-first); recall names her "you" ("You said it yourself"). System page: her row first in people she knows, erase per
+first; only episodes about her she saw herself and her game sessions, never someone's claim about her or what she only
+watched); recall names her "you" ("You said it yourself"). An event about her she agreed with stays told by whoever
+said it; a key only she has is never the owner's (`long_term_memory.by_key`). System page: her row first in people she knows, erase per
 memory only (`DELETE /api/memory/people/{self}/memories/{id}`), never rewrite. The clean start: `memory_reset` scope
 `people` (reviews, watch lines, talk / person notes, phone people, conversations and replies; never her tool /
-strategy / thing notes or `practice_reviews`) — run once on the dev DB only with the owner's go-ahead.
+strategy / thing notes or `practice_reviews`; each person through `people.forget`, so nothing about them is left
+pointing at no one), never in a reset with no scope named (`memory_reset.DEFAULT`); `reset_memory.py --all
+--clean-start` — run once on the dev DB only with the owner's go-ahead.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

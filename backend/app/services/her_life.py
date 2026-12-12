@@ -91,14 +91,16 @@ def _day(at: datetime, zone: str | None) -> str:
 
 def recent(db: Session, user_id: uuid.UUID, *, now: datetime | None = None, days: int = LATELY_DAYS,
            limit: int = LATELY_LINES) -> list[EpisodicMemory]:
-    """Her newest events: episodes about her (her sessions) and what passed between her and someone (``saw``), in
-    the last ``days``, newest first. Let go ones never."""
+    """Her newest events, only what a record shows she did: episodes about her that she saw herself (her sessions;
+    never someone's claim about her, ``told``) and her game sessions. An episode she only watched between other
+    people (a group chat she reads) isn't hers. In the last ``days``, newest first. Let go ones never."""
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
     return list(db.scalars(select(EpisodicMemory).where(
         EpisodicMemory.user_id == user_id, EpisodicMemory.status == "active", EpisodicMemory.let_go_at.is_(None),
         EpisodicMemory.event_at >= since, EpisodicMemory.event_at <= now,
-        or_(EpisodicMemory.entity_id == self_id(user_id), EpisodicMemory.basis == "saw"))
+        EpisodicMemory.basis == "saw",
+        or_(EpisodicMemory.entity_id == self_id(user_id), EpisodicMemory.context["source"].astext == "game"))
         .order_by(EpisodicMemory.event_at.desc(), EpisodicMemory.created_at.desc()).limit(limit)))
 
 

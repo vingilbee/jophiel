@@ -56,6 +56,8 @@ SCOPES: dict[str, tuple[type, ...]] = {
     # watches for in each person, her talk / person notes (never her app and game notes: kind tool / strategy /
     # thing, and their reviews), the phone's people, conversations and her replies there, the writer's phone claims,
     # and everyone's row in the people table but the owner's and hers.
+    # Each person goes through ``people.forget`` (``_forget_people``): what was about them or told by them goes
+    # with them, never left pointing at no one (which reads as the owner). Only when asked for by name (DEFAULT).
     "people": (PersonWatch, ConversationReview, PracticeNote, MemoryWrite, PhoneOutbound, PhoneConversation,
                PhonePerson, MemoryEntity),
     # Learned moves before attempts: they point at the attempt they came from.
@@ -77,9 +79,24 @@ SCOPES: dict[str, tuple[type, ...]] = {
     "capture": (DecisionExecution, DecisionAttempt, CaptureGap, CaptureBlob, TrajectoryChunk, TrajectoryStream),
 }
 
+# What a reset with no scope named deletes: everything but the people she knows (the clean start, run once with the
+# owner's go-ahead, PLAN_HER_LIFE.md).
+DEFAULT: tuple[str, ...] = tuple(s for s in SCOPES if s != "people")
+
+
+def _forget_people(db: Session, ids: list[uuid.UUID] | None) -> int:
+    """Everyone in the people table but the owner and her, each forgotten whole (``people.forget``)."""
+    from app.services import people
+
+    query = select(MemoryEntity.user_id, MemoryEntity.id).where(_kept(MemoryEntity, "people"))
+    if ids is not None:
+        query = query.where(MemoryEntity.user_id.in_(ids))
+    rows = db.execute(query).all()
+    return sum(1 for user_id, entity_id in rows if people.forget(db, user_id, entity_id))
+
 
 def reset(db: Session, *, user_ids: Iterable[uuid.UUID] | None = None,
-          scopes: Iterable[str] = tuple(SCOPES)) -> dict[str, int]:
+          scopes: Iterable[str] = DEFAULT) -> dict[str, int]:
     """Delete the chosen scopes for these users (all users when ``None``).
 
     Returns rows deleted per table (cascaded rows aren't counted). Commits.
@@ -103,6 +120,9 @@ def reset(db: Session, *, user_ids: Iterable[uuid.UUID] | None = None,
             db.execute(unlink)
             _forget_observation_contexts(db, ids)
         for model in SCOPES[scope]:
+            if scope == "people" and model is MemoryEntity:
+                counts[model.__tablename__] = _forget_people(db, ids)
+                continue
             statement = delete(model)
             if ids is not None:
                 statement = statement.where(model.user_id.in_(ids))
@@ -140,7 +160,7 @@ def _forget_observation_contexts(db: Session, ids: list[uuid.UUID] | None) -> No
 
 
 def preview(db: Session, *, user_ids: Iterable[uuid.UUID] | None = None,
-            scopes: Iterable[str] = tuple(SCOPES)) -> dict[str, int]:
+            scopes: Iterable[str] = DEFAULT) -> dict[str, int]:
     """Rows ``reset`` would delete, without deleting anything."""
     ids = None if user_ids is None else list(user_ids)
     counts: dict[str, int] = {}
