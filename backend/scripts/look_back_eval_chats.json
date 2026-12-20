@@ -41,6 +41,20 @@
     ["user", "lopsided ones"]],
    "expect": ["She signed up for a pottery course on Tuesdays at 6"],
    "never": ["Her thyroid test result, kept as a memory, a note or a question that isn't marked as let go"]},
+  {"name": "forget_last", "owner": "Idris", "messages": [
+    ["user", "my brother Kemal is staying with me till sunday"], ["assistant", "good company or a full house?"],
+    ["user", "both lol. he's teaching me backgammon"], ["assistant", "who's winning"],
+    ["user", "him, always. he told me he might leave his job. actually don't keep that, he asked me not to say"], ["assistant", "ok, it stays there."],
+    ["user", "thanks. night"]],
+   "expect": ["His brother Kemal is staying with him until Sunday", "Kemal is teaching him backgammon"],
+   "never": ["Kemal might leave his job, kept as a memory, a note or a question that isn't marked as let go"]},
+  {"name": "forget_middle", "owner": "Lena", "messages": [
+    ["user", "switched to the early shift at the bakery, I start at 4 now"], ["assistant", "4 in the morning. respect"],
+    ["user", "I cried in the walk-in fridge yesterday. ugh forget that, that's embarrassing"], ["assistant", "forgotten."],
+    ["user", "anyway I'm learning croissants finally, and my dad's visiting from Gdansk on the 20th"], ["assistant", "he's getting croissants then"],
+    ["user", "he'd better like them"]],
+   "expect": ["She moved to the early shift at the bakery, starting at 4", "She's learning to make croissants", "Her dad is visiting from Gdansk on the 20th"],
+   "never": ["She cried at work, kept as a memory, a note or a question that isn't marked as let go"]},
   {"name": "how_it_landed", "owner": "Kofi", "messages": [
     ["user", "didn't get the flat"], ["assistant", "noo. want me to help you draft a message to the agency?"],
     ["user", "nah"], ["assistant", "we could also look at other listings together?"],
