@@ -2256,11 +2256,14 @@ MEMORY_WRITE_FINISHED = ("written", "nothing", "failed", "backlog")
 
 
 class MemoryWrite(Base):
-    """One stretch of a conversation claimed by her memory writer (services/memory_writer.py, PLAN_PEOPLE_P2.md 2b):
-    an app conversation's messages ``from_sequence`` → ``through_sequence``, or a phone conversation's trail entries
+    """One stretch of a conversation claimed to be looked back on (services/look_back.py): an app conversation's messages ``from_sequence`` → ``through_sequence``, or a phone conversation's trail entries
     ``from_seq`` → ``through_seq`` (``events``: their ids, never text). Claimed by inserting it (unique per
     conversation and ``through``); retried with a lease and backoff like a memory job, never lost: ``failed`` keeps
-    its error, shown on the System page. ``result``: counts of what was written (the memories are in the trace)."""
+    its error, shown on the System page. ``result``: only on claims from before the steps.
+
+    Carried out in steps (migration d5e1b9c7a3f8): ``step`` is the one to run next, and ``attempts``, the lease and the
+    backoff are that step's; ``steps`` holds each finished one (``status``, ``attempts``, ``error``, ``result``, and the
+    ids of what it kept: never any text). One claim open per conversation at a time."""
 
     __tablename__ = "memory_writes"
 
@@ -2282,10 +2285,16 @@ class MemoryWrite(Base):
                                                       nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     result: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    step: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    steps: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
+        Index("uq_memory_writes_app_open", "conversation_id", unique=True,
+              postgresql_where=text("conversation_id IS NOT NULL AND status IN ('pending', 'running')")),
+        Index("uq_memory_writes_phone_open", "user_id", "phone_conversation_id", unique=True,
+              postgresql_where=text("phone_conversation_id IS NOT NULL AND status IN ('pending', 'running')")),
         CheckConstraint(f"status IN ({_in(MEMORY_WRITE_STATUSES)})", name="ck_memory_writes_status"),
         CheckConstraint(
             "(conversation_id IS NOT NULL AND phone_conversation_id IS NULL AND from_sequence IS NOT NULL "
@@ -3517,8 +3526,8 @@ class PracticeReview(Base):
 
 
 class ConversationReview(Base):
-    """One look back of her conversation reviewer at a stretch of a conversation (services/conversation_review.py;
-    migration c3f8a1d6e9b2): the messages after the previous row's ``through_sequence`` up to this one's. What it
+    """What a look back on a chat came to understand (services/conversation_review.py; migration c3f8a1d6e9b2): the
+    second step of its claim, ``write_id``. What it
     found (summary, looking back), what she watches for from now on, what it changed in her notes and the questions
     it handed her. ``outcome``: reviewed, nothing (a stretch with nothing to learn from), failed, or backlog
     (marked reviewed by the migration)."""
@@ -3533,21 +3542,24 @@ class ConversationReview(Base):
         Index("ix_conversation_reviews_people", "people", postgresql_using="gin"),
         CheckConstraint(
             "(source = 'app' AND conversation_id IS NOT NULL AND through_sequence IS NOT NULL) "
-            "OR (source = 'phone' AND phone_conversation_id IS NOT NULL AND claim_key IS NOT NULL)",
-            name="ck_conversation_reviews_source"),
+            "OR (source = 'phone' AND phone_conversation_id IS NOT NULL)", name="ck_conversation_reviews_source"),
+        Index("uq_conversation_reviews_write", "write_id", unique=True),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     # One reviewer (PLAN_PEOPLE_P4.md, migration a7c3e9f2d5b8): ``app`` (a conversation in the app, by sequence) or
-    # ``phone`` (a chat on the phone, by its opaque id; claimed by ``claim_key``, a hash of the trail entries it took;
-    # no message text is kept). ``people``: everyone it covered (``memory_entities`` ids): past reviews are read per
+    # ``phone`` (a chat on the phone, by its opaque id; no message text is kept; ``claim_key`` only on rows from before
+    # the one claim). ``people``: everyone it covered (``memory_entities`` ids): past reviews are read per
     # person.
     source: Mapped[str] = mapped_column(String(8), nullable=False, default="app", server_default="app")
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"),
                                                               nullable=True)
     phone_conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     claim_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The claim this review is the second step of (services/look_back.py, migration d5e1b9c7a3f8).
+    write_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("memory_writes.id", ondelete="SET NULL"),
+                                                       nullable=True)
     people: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUID(as_uuid=True)), nullable=False, default=list,
                                                     server_default=text("'{}'::uuid[]"))
     from_sequence: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

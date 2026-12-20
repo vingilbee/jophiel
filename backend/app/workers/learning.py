@@ -7,6 +7,8 @@
   (services/trajectory_capture.run_once). No memory, no model call.
 - ``practice_once`` (tool learning, 2026-11-26): her practice notes from a settled stretch of her hands
   (services/practice.run_once).
+- ``look_back_once`` (2026-12-19): looking back on a chat, her memories and then her notes
+  (services/chat_look_back.run_once).
 - ``strategy_once`` (2026-11-28): her strategy review of a stretch of play the place review handed on
   (services/strategy.run_once)."""
 from __future__ import annotations
@@ -45,16 +47,10 @@ def practice_once() -> bool:
     return practice.run_once()
 
 
-def conversation_review_once() -> bool:
-    from app.services import conversation_review
+def look_back_once() -> bool:
+    from app.services import chat_look_back
 
-    return conversation_review.run_once()
-
-
-def memory_writer_once() -> bool:
-    from app.services import memory_writer
-
-    return memory_writer.run_once()
+    return chat_look_back.run_once()
 
 
 def strategy_once() -> bool:
@@ -70,4 +66,4 @@ def place_memory_once() -> bool:
 
 
 __all__ = ["run_once", "trajectory_once", "practice_once", "strategy_once", "place_memory_once",
-           "memory_writer_once"]
+           "look_back_once"]

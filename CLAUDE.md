@@ -140,11 +140,9 @@ existing conversation marked `backlog`), `d4b9e2a6f1c8` (the affinity readings a
 the newest review's `through_sequence`, the owner its one person) and a chat on the phone (every chat notification's
 messages, every chat she sees, the user's decision, on a short-lived Redis trail per conversation,
 `phone_review:trail:*`, `phone_review_trail_seconds`, wiped with the notification sense, never Postgres;
-`services/phone_review.py` keeps only the trail). Each person has a label (p1…), the owner too by name; due once quiet
-`conversation_review_quiet_seconds` (20 min) or at `conversation_review_max_messages` (40), app first, on the one
-`conversation-review` worker. Every review is a `conversation_reviews` row inserted first (`source` app / phone; a
-phone stretch is taken off its due list in one Redis step, then claimed by `claim_key`; `people` = everyone it
-covered, so past reviews are read per person; a phone row and its trace keep no message text: the prompt asks for her own words and `conversation_review.scrub` takes message text out of everything it writes (summary, reading, looking_back, note text and evidence, watch lines, questions and their reasons): any verbatim run of 6+ words, and a shorter message quoted whole, emoji included; the phone trace is counts and what changed, no narrative, and a failed phone review records only the kind of failure, never its text; `phone_review.take` marks what it takes reviewed in the same server-side step, so a message arriving during a review is the next stretch's alone; a chat where only the owner wrote is reviewed too). One call (luna,
+`services/phone_review.py` keeps only the trail). Each person has a label (p1…), the owner too by name; when it's due, its
+claim and its retries: "One look back" below. Every review is a `conversation_reviews` row (`source` app / phone; `people` = everyone it
+covered, so past reviews are read per person; a phone row and its trace keep no message text: the prompt asks for her own words and `conversation_review.scrub` takes message text out of everything it writes (summary, reading, looking_back, note text and evidence, watch lines, questions and their reasons): any verbatim run of 6+ words, and a shorter message quoted whole, emoji included; the phone trace is counts and what changed, no narrative, and a failed phone review records only the kind of failure, never its text; a chat where only the owner wrote is reviewed too). One call (luna,
 `medium`, one prompt with a phone line when it's on the phone) over every message (heard text, refs m1…), her record
 of each turn (silences and why, tools in one line), her notes on the people there, past reviews with them, their
 watch lines and her open questions; `app/ai/conversation_review.check` keeps notes only with refs of the stretch, each
@@ -198,13 +196,9 @@ unique per `(user_id, entity_id, normalized_key)` (lookups by key take the perso
 `sources` (a list of `{"app": id}` / `{"phone": conversation, "event": id}`; backfilled as told by the owner, game
 episodes `saw`); let-go columns on facts, episodes and working items, and `memory_let_go_requests` (nothing sets them
 until 2c). How she knows someone is derived, no column (`people.known_how`). The stretch writer
-(`services/memory_writer.py`, contract `app/ai/memory_writer.py`, `memory-writer` worker) runs **in shadow**: its trace
-`var/memory_writer.jsonl` only; the per-turn extractor still keeps her memories. Claims are `memory_writes` (lease,
-backoff, then `failed` on the System page; every existing conversation marked `backlog`); when it writes is
-`memory_writer.due`, a placeholder (the reviewer's quiet / max settings). Phone stretches from the trail, each memory
-read against `PHONE_POLICY` (fails closed); trail entries go only once the review and the writer are both done
-(`phone_review.prune`, tombstones). `people.forget` also takes what that person told her (facts, episodes), their
-let-go requests and their trace lines. The switch (2c) waits on the owner's decision after the dry1 / dry2 test.
+(`services/memory_writer.py`, contract `app/ai/memory_writer.py`, now the first step of "One look back" below), trace
+`var/memory_writer.jsonl`; its claims are `memory_writes`. `people.forget` also takes what that person told her (facts, episodes), their
+let-go requests and their trace lines.
 The switch, 2c (2026-12-05, the owner's decision after the dry1 / dry2 test): no migration. The stretch writer keeps her
 memories (`memory_writer.save`, in the transaction that marks its stretch written, under the memory lock, corrections
 read once more) through the one save path (`long_term_memory.keep_fact` / `keep_episode` / `keep_plan`): a plan said
@@ -256,6 +250,21 @@ memory only (`DELETE /api/memory/people/{self}/memories/{id}`), never rewrite. T
 strategy / thing notes or `practice_reviews`; each person through `people.forget`, so nothing about them is left
 pointing at no one), never in a reset with no scope named (`memory_reset.DEFAULT`); `reset_memory.py --all
 --clean-start` — run once on the dev DB only with the owner's go-ahead.
+One look back for chats (2026-12-19, `PLAN_MEMORY_SIMPLE.md` step 1; the memory writer's and the conversation reviewer's
+workers are gone): migration `d5e1b9c7a3f8` (`memory_writes.step` / `steps`, one open claim per conversation;
+`conversation_reviews.write_id`; everything said so far marked `backlog`). One `look-back` worker, one claim
+(`memory_writes`) per stretch of the app chat or of a chat on the phone, two model calls in order, each a step that
+commits its own result: `happened` (the writer's prompt and checks: facts, events, plans), then `understood` (the
+reviewer's: notes, watch lines, questions), which also reads what the first just kept ("What you just wrote down about
+this") and what they asked to let go, never to be written about. `services/look_back.py` is the shell (claim, a lease,
+5 attempts and a backoff per step; a step that fails for good ends `failed` on the System page and the next still runs),
+with nothing about chats in it; `services/chat_look_back.py` is the chat: `ready` (when: the 20 min / 40 messages, a
+placeholder until step 1b), at most 80 messages a stretch, the rest in further ones, in order; one `reading` for both
+steps, so refs (`m1`…) and labels (`user`, `p1`…) are the same in both. A step reads again before it commits and starts
+over when something was let go, corrected or erased meanwhile (`Changed`). A phone chat's messages leave the trail
+(`phone_review.release`) once both steps are done or failed for good; a trail gone before that fails the step; its
+errors keep only their kind. `scripts/look_back_eval.py` counts what's remembered, missed and made up on saved and
+made-up chats (real models, a throwaway database).
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -470,6 +479,8 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   (shown as file + pages when read back; a deleted file is said to be, never an error);
                        #   memory_directory.py: her rundown by area (what_i_know), built when read;
                        #   memory_upkeep.py: duplicate facts merged on the memory worker;
+                       #   look_back.py + chat_look_back.py: looking back on a chat (one claim, two steps: memory_writer.py
+                       #   what happened, conversation_review.py what she understands now);
                        #   her_life.py: her own life (her sessions as episodes about her, her recent days per turn);
                        #   phone app (frontend-phone/PLAN_PHASE_0-3.md): phone_devices.py (a signed-in phone, one per
                        #   bearer session), presence.py (is the user at any app: per-socket, Redis),
@@ -503,7 +514,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   coordinator (background thinking and her mind's wakes), desktop (gameplay driver) + agent_events (Jophiel on game events)
                        #   + game_learning (reflection on ended game sessions), all three when DESKTOP_AGENT_ENABLED;
                        #   learning (raw-capture retention) + practice (her practice notes from her phone hands)
-                       #   + conversation-review (one reviewer: app chat and chats on the phone)
+                       #   + look-back (looking back on a chat, the app's or one on the phone)
                        #   (runner.py starts one thread per queue: `python -m app.workers`)
     main.py             # FastAPI app entrypoint
   /desktop_controller   # desktop agent action contract + controller core (0.12: discovery.py finds the relay by mDNS,
@@ -665,7 +676,7 @@ Each line is the rule you need while coding. The detail lives in the module docs
 **Product rules**
 - **Always on (2026-10-28, the user's decision):** no feature flags for her own parts. Flags remain only for outside setup or behaviour choices.
 - **People on the phone (B2, 2026-11-22; rewritten 2026-12-09, P3):** what she knows of someone comes from looking
-  back over chats they were in (`services/phone_review.py`, the memory writer) and from everything else she remembers:
+  back over chats they were in (`services/chat_look_back.py`) and from everything else she remembers:
   information is open. Her mind writes replies to others herself; the only check before one goes out is codes
   (`services/phone_reply_check.py`: her draft alone, fails closed). A request for space is a memory of hers, never a
   block in code. No content rule in code.

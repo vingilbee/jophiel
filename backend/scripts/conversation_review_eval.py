@@ -1,4 +1,4 @@
-"""Try her conversation reviewer on made-up situations and read how she looked back on each. Nothing is kept.
+"""Try the second step of looking back on a chat (what she understands now) on made-up situations and read how she looked back on each. Nothing is kept.
 
     uv run python scripts/conversation_review_eval.py              # every situation
     uv run python scripts/conversation_review_eval.py joke venting # only these
@@ -214,8 +214,9 @@ def stretch(rows: list[tuple[int, str, str]]) -> C.Stretch:
             lines.append(C.Line(None, at, "record", text))
         else:
             n += 1
-            lines.append(C.Line(f"m{n}", at, who, text, f"msg-{n}", name="Sam (p1)" if who == "they" else None))
-    return C.Stretch(before=[], lines=lines, people={"p1": "owner"}, names={"p1": "Sam"}, owner="p1", close={"p1"},
+            lines.append(C.Line(f"m{n}", at, who, text, f"msg-{n}", name="Sam (user)" if who == "they" else None))
+    return C.Stretch(before=[], lines=lines, people={"user": "owner"}, names={"user": "Sam"}, owner="user",
+                     close={"user"},
                      where="your conversation with Sam in the app")
 
 

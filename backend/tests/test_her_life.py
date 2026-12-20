@@ -23,6 +23,7 @@ from app.schemas.long_term_memory import TimeReading
 from app.services import her_life, memory_entities, memory_reset, memory_writer, people, phone_review, recall
 from app.services import who_comes_up
 from tests.db_support import database, db_env  # noqa: F401
+from tests.look_back_support import write_once
 
 NOW = datetime(2026, 12, 11, 18, tzinfo=timezone.utc)
 
@@ -199,7 +200,7 @@ def test_the_writer_keeps_her_opinion_and_a_changed_mind_keeps_the_old_one(datab
         _chat(db, user, ("user", "what do you think of Clair de Lune?"), ("assistant", "I love it, honestly."))
         user_id = user.id
     first = W.Writing(memories=[_about_me(content="I love Clair de Lune.", key="preference:clair_de_lune")])
-    assert memory_writer.run_once(now=NOW + timedelta(hours=1), model=_scripted(first)) is True
+    assert write_once(now=NOW + timedelta(hours=1), model=_scripted(first)) is True
     with database() as db:
         fact = db.scalar(select(SemanticMemory).where(SemanticMemory.entity_id == self_id(user_id)))
         assert (fact.content, fact.told_by_entity_id, fact.basis) == ("I love Clair de Lune.", self_id(user_id),
@@ -212,7 +213,7 @@ def test_the_writer_keeps_her_opinion_and_a_changed_mind_keeps_the_old_one(datab
     seen: dict = {}
     changed = W.Writing(memories=[_about_me(content="Clair de Lune bores me now.", key="preference:clair_de_lune",
                                             updates="k1")])
-    assert memory_writer.run_once(now=NOW + timedelta(hours=3), model=_scripted(changed, seen)) is True
+    assert write_once(now=NOW + timedelta(hours=3), model=_scripted(changed, seen)) is True
     assert "- me = you (Jophiel)" in seen["texts"][0] and "about me [preference · you said it" in seen["texts"][0]
     with database() as db:
         [fact] = db.scalars(select(SemanticMemory).where(SemanticMemory.entity_id == self_id(user_id))).all()

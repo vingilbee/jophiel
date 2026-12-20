@@ -23,6 +23,7 @@ from app.db.models import (
 from app.services import conversation_review, memory_entities, people, phone_people
 from app.services.people import PeopleError
 from tests.db_support import database, db_env  # noqa: F401
+from tests.look_back_support import review_once
 
 NOW = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
 
@@ -501,7 +502,6 @@ def test_the_app_reviewer_never_rewrites_a_linked_phone_note(db_env) -> None:
     were."""
     from app.ai import conversation_review as C
     from app.db.models import ChatMessage, Conversation
-    from app.services import conversation_review as service
 
     with db_env.db() as db:
         user = _user(db)
@@ -531,7 +531,7 @@ def test_the_app_reviewer_never_rewrites_a_linked_phone_note(db_env) -> None:
     def policy(notes):
         return C.Verdicts(verdicts=[C.Verdict(id=n["id"], keep=True, why="ok") for n in notes])
 
-    assert service.run_once(now=datetime.now(timezone.utc) + timedelta(hours=1), judge=judge, policy=policy)
+    assert review_once(now=datetime.now(timezone.utc) + timedelta(hours=1), judge=judge, policy=policy)
     assert "Rina is training for a marathon" in seen["text"]  # read
     with db_env.db() as db:
         assert db.get(PracticeNote, note_id).text == "Rina is training for a marathon"  # never rewritten
@@ -689,11 +689,12 @@ def test_the_same_outcomes_with_or_without_a_private_app_link(database, monkeypa
     assert same(run(private=True)) == same(run(private=False))
 
 
-def test_two_linked_speakers_in_a_group_each_keep_their_own_cap(database) -> None:
+def test_two_linked_speakers_in_a_group_each_keep_their_own_cap(database, monkeypatch) -> None:
     """P2: each speaker's own notes count under their own label, so one at capacity can't take a new note because
     they're linked to someone who isn't."""
     from app.ai import conversation_review as C
-    from app.db.models import PhonePersonKey
+    from app.db.models import MemoryWrite, PhonePersonKey
+    from app.services import chat_look_back, memory_writer
 
     with database() as db:
         user = _user(db)
@@ -708,7 +709,9 @@ def test_two_linked_speakers_in_a_group_each_keep_their_own_cap(database) -> Non
         at = NOW.isoformat()
         entries = [{"event": "e1", "sender_id": key[rina.id], "text": "hi all", "at": at, "seq": 1},
                    {"event": "e2", "sender_id": key[ri.id], "text": "hey", "at": at, "seq": 2}]
-        stretch, _ = conversation_review.phone_stretch(db, user.id, "group", entries)
+        row = MemoryWrite(user_id=user.id, phone_conversation_id="group", events=["e1", "e2"])
+        monkeypatch.setattr(chat_look_back, "reading", lambda db, row: memory_writer.phone_stretch(db, row, entries))
+        stretch = chat_look_back.understanding(db, row)
         label = {pid: lab for lab, pid in stretch.people.items()}
         rina_label, ri_label = label[str(rina.entity_id)], label[str(ri.entity_id)]
         assert {n.about for n in stretch.notes} == {ri_label} and not any(n.linked for n in stretch.notes)

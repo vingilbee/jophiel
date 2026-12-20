@@ -1,20 +1,14 @@
-"""Chats on the user's phone, waiting to be looked back on (2026-11-30; one reviewer since PLAN_PEOPLE_P4.md: the
-review itself is services/conversation_review.py). This module keeps the trail and nothing else.
+"""Chats on the user's phone, waiting to be looked back on (2026-11-30). This module keeps the trail and nothing else;
+when a chat is ready, claiming and reading it belong to services/chat_look_back.py.
 
 - **The trail.** Every message a chat notification shows, once (by its event id), goes on a short-lived trail per
-  conversation in Redis (``phone_review:trail:<user>:<conversation>``): never in Postgres. Two readers take it: the
-  conversation reviewer and her memory writer (services/memory_writer.py, PLAN_PEOPLE_P2.md 2d), each its own
-  stretch. A message is let go (its entry becomes a tombstone, so the same message notified again isn't taken twice)
-  only once both have finished with it (``prune``: the review's ``reviewed`` set and the writer's finished claims);
-  at most after ``phone_review_trail_seconds``, and with everything else the phone reported when the user switches
-  the notification sense off. Every chat she sees (the user's decision), whether or not she wrote there.
-- **When it's due** (``due``): quiet ``conversation_review_quiet_seconds``, or at
-  ``conversation_review_max_messages`` unreviewed messages, as in the app.
-- **Taking it** (``take``): what the review hasn't read, off the due list and marked reviewed in one server-side
-  step (a worker that finds it already off gets nothing; a message arriving during the review is the next
-  stretch's alone).
-- **Reading it** (``rows_for``): the trail's messages with her own sends there by time, the reviewer's and the
-  memory writer's one reading.
+  conversation in Redis (``phone_review:trail:<user>:<conversation>``): never in Postgres. A message is let go
+  (``release``: its entry becomes a tombstone, so the same message notified again isn't taken twice) once both steps
+  of the look back that claimed it are done or have failed for good; at most after ``phone_review_trail_seconds``, and
+  with everything else the phone reported when the user switches the notification sense off. Every chat she sees (the
+  user's decision), whether or not she wrote there.
+- **What's waiting** (``waiting``): one list per user of the conversations with a trail, by last activity.
+- **Reading it** (``rows_for``): the trail's messages with her own sends there by time.
 """
 from __future__ import annotations
 
@@ -31,12 +25,11 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.models import PhoneConversation, PhoneOutbound, PhonePerson, PhonePersonKey
-from app.db.session import SessionLocal
 
 log = logging.getLogger(__name__)
 
 USERS_KEY = "phone_review:users"
-TOMBSTONE = "-"  # an entry both readers are done with: kept (never parsed) so the same message isn't added again
+TOMBSTONE = "-"  # an entry she has looked back on: kept (never parsed) so the same message isn't added again
 TEXT_CHARS = 1500
 
 
@@ -45,16 +38,8 @@ def _trail_key(user_id, conversation: str) -> str:
 
 
 def _due_key(user_id) -> str:
+    """The user's conversations with something on their trail (score: last activity)."""
     return f"phone_review:due:{user_id}"
-
-
-def write_due_key(user_id) -> str:
-    """The memory writer's own list of conversations with something on their trail (score: last activity)."""
-    return f"phone_review:write_due:{user_id}"
-
-
-def _reviewed_key(user_id, conversation: str) -> str:
-    return f"phone_review:reviewed:{user_id}:{conversation}"
 
 
 def _client() -> redis.Redis | None:
@@ -98,11 +83,8 @@ def add(user_id, notifications, *, now: float | None = None) -> None:
                              "in_contacts": m.get("in_contacts")}
                     pipe.hsetnx(key, phone_people.echo_id(m), json.dumps(entry, ensure_ascii=False))
                 pipe.expire(key, _keep())
-                pipe.expire(_reviewed_key(user_id, n.conversation_id), _keep())  # lasts as long as its trail
                 pipe.zadd(_due_key(user_id), {n.conversation_id: now})
-                pipe.zadd(write_due_key(user_id), {n.conversation_id: now})
             pipe.expire(_due_key(user_id), _keep())
-            pipe.expire(write_due_key(user_id), _keep())
             pipe.sadd(USERS_KEY, str(user_id))
             pipe.execute()
     except redis.RedisError:
@@ -115,10 +97,8 @@ def wipe(user_id) -> None:
     if client is None:
         return
     try:
-        conversations = {_text(c) for key in (_due_key(user_id), write_due_key(user_id))
-                         for c in client.zrange(key, 0, -1)}
-        client.delete(_due_key(user_id), write_due_key(user_id),
-                      *[k for c in conversations for k in (_trail_key(user_id, c), _reviewed_key(user_id, c))])
+        conversations = [_text(c) for c in client.zrange(_due_key(user_id), 0, -1)]
+        client.delete(_due_key(user_id), *[_trail_key(user_id, c) for c in conversations])
     except redis.RedisError:
         log.warning("phone_review: trails could not be wiped for user %s", user_id)
 
@@ -146,71 +126,36 @@ def entries(client: redis.Redis, user_id, conversation: str, events: list[str] |
     return parse({e: v for e, v in zip(events, client.hmget(key, events)) if v is not None})
 
 
-# One step on the server: off the due list, and every entry not yet reviewed marked reviewed as it's taken, so a
-# message arriving while the model thinks (it puts the conversation back on the due list) is the next stretch's
-# alone, and another worker never takes these again.
-_TAKE = """
-if redis.call('ZREM', KEYS[3], ARGV[1]) == 0 then return {} end
-local raw = redis.call('HGETALL', KEYS[1])
-local out = {}
-for i = 1, #raw, 2 do
-  if raw[i + 1] ~= ARGV[3] and redis.call('SISMEMBER', KEYS[2], raw[i]) == 0 then
-    redis.call('SADD', KEYS[2], raw[i])
-    out[#out + 1] = raw[i]
-    out[#out + 1] = raw[i + 1]
-  end
-end
-if #out > 0 then redis.call('EXPIRE', KEYS[2], ARGV[2]) end
-return out
-"""
 
 
-def take(client: redis.Redis, user_id, conversation: str) -> list[dict]:
-    """What the review hasn't read of one conversation's trail, taken off its due list and marked reviewed in one
-    step (``_TAKE``): nothing when another worker took it first. The entries stay for the memory writer until
-    ``prune`` lets them go. A review that fails afterwards loses its stretch, as before."""
-    flat = client.eval(_TAKE, 3, _trail_key(user_id, conversation), _reviewed_key(user_id, conversation),
-                       _due_key(user_id), conversation, _keep(), TOMBSTONE)
-    return parse(dict(zip(flat[0::2], flat[1::2])))
+def waiting(client: redis.Redis, user_id) -> list[tuple[str, float]]:
+    """The user's conversations with a trail, each with its last activity. Trails that expired leave the list, and a
+    user with none left leaves ``USERS_KEY``."""
+    out = []
+    for raw, last in client.zrange(_due_key(user_id), 0, -1, withscores=True):
+        conversation = _text(raw)
+        if client.exists(_trail_key(user_id, conversation)):
+            out.append((conversation, last))
+        else:
+            client.zrem(_due_key(user_id), conversation)
+    if not out:
+        client.srem(USERS_KEY, str(user_id))
+        if client.exists(_due_key(user_id)):  # a message came in meanwhile
+            client.sadd(USERS_KEY, str(user_id))
+    return out
 
 
-def prune(client: redis.Redis, user_id, conversation: str) -> int:
-    """Let go of the entries both readers are done with (reviewed, and in a finished claim of the memory writer):
-    each becomes a tombstone, so a later notification showing the same message doesn't add it again."""
-    from app.db.models import MEMORY_WRITE_FINISHED, MemoryWrite
-
+def release(client: redis.Redis, user_id, conversation: str, events: list[str]) -> int:
+    """Let go of the entries a look back is done with (services/look_back.py): tombstones, so a later notification
+    showing the same message doesn't add it again."""
     try:
-        reviewed = {_text(e) for e in client.smembers(_reviewed_key(user_id, conversation))}
-        if not reviewed:
-            return 0
-        with SessionLocal() as db:
-            written = {str(e) for events in db.scalars(select(MemoryWrite.events).where(
-                MemoryWrite.user_id == uuid.UUID(str(user_id)), MemoryWrite.phone_conversation_id == conversation,
-                MemoryWrite.status.in_(MEMORY_WRITE_FINISHED))) for e in events or ()}
-        done = sorted(reviewed & written & {e["event"] for e in entries(client, user_id, conversation)})
+        done = [e["event"] for e in entries(client, user_id, conversation, events)]
         if done:
             client.hset(_trail_key(user_id, conversation), mapping={e: TOMBSTONE for e in done})
         return len(done)
     except redis.RedisError:
-        log.warning("phone_review: a trail could not be pruned for user %s", user_id)
+        log.warning("phone_review: a trail's entries could not be let go for user %s", user_id)
         return 0
-
-
-def due(client: redis.Redis, user_id, now: float) -> str | None:
-    """A conversation whose trail is due for review: quiet long enough, or holding as many unreviewed messages as an
-    app stretch may."""
-    settings = get_settings()
-    ready = client.zrangebyscore(_due_key(user_id), 0, now - settings.conversation_review_quiet_seconds,
-                                 start=0, num=1)
-    if ready:
-        return _text(ready[0])
-    for conversation in client.zrange(_due_key(user_id), 0, -1):  # a long one is due at once
-        conversation = _text(conversation)
-        done = {_text(e) for e in client.smembers(_reviewed_key(user_id, conversation))}
-        if sum(1 for e in entries(client, user_id, conversation)
-               if e["event"] not in done) >= settings.conversation_review_max_messages:
-            return conversation
-    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -239,9 +184,10 @@ class Row:
 
 
 def rows_for(db: Session, user_id: uuid.UUID, conversation_id: str,
-             entries: list[dict]) -> tuple[PhoneConversation | None, dict[uuid.UUID, PhonePerson], list[Row]]:
-    """A trail's entries as the stretch's messages, with her own sends there by time (the reviewer's and the memory
-    writer's one reading)."""
+             entries: list[dict], sent: tuple[datetime, datetime] | None = None,
+             ) -> tuple[PhoneConversation | None, dict[uuid.UUID, PhonePerson], list[Row]]:
+    """A trail's entries as the stretch's messages, with her own sends there by time. ``sent``: her sends after the first time and up to the second are this stretch's; without
+    it, every one since just before its first message."""
     from app.services import phone_people
 
     room = db.scalar(select(PhoneConversation).where(PhoneConversation.user_id == user_id,
@@ -249,10 +195,11 @@ def rows_for(db: Session, user_id: uuid.UUID, conversation_id: str,
     entries = sorted(entries, key=lambda e: (_when(e.get("at")), e.get("seq") or 0))
     start = _when(entries[0].get("at")) if entries else datetime.now(timezone.utc)
     hers = phone_people.echoed(user_id, [e["event"] for e in entries if e.get("owner")])
-    sent = db.scalars(select(PhoneOutbound).where(
+    window = ([PhoneOutbound.created_at >= start - timedelta(minutes=2)] if sent is None
+              else [PhoneOutbound.created_at > sent[0], PhoneOutbound.created_at <= sent[1]])
+    sends = db.scalars(select(PhoneOutbound).where(
         PhoneOutbound.user_id == user_id, PhoneOutbound.conversation_id == conversation_id,
-        PhoneOutbound.status.in_(("sent", "unknown")),
-        PhoneOutbound.created_at >= start - timedelta(minutes=2))).all()
+        PhoneOutbound.status.in_(("sent", "unknown")), *window)).all()
     senders = {e.get("sender_id") for e in entries if e.get("sender_id") and not e.get("owner")}
     keys = {k.sender_id: k.person_id for k in db.scalars(select(PhonePersonKey).where(
         PhonePersonKey.user_id == user_id, PhonePersonKey.sender_id.in_(senders or {""})))}
@@ -270,7 +217,7 @@ def rows_for(db: Session, user_id: uuid.UUID, conversation_id: str,
         if person in persons:
             rows.append(Row(_when(e.get("at")), "person", e.get("text") or "", person, source))
     rows += [Row(_aware(o.created_at), "her", o.text, None, {"phone": conversation_id, "sent": str(o.id)})
-             for o in sent]
+             for o in sends]
     rows.sort(key=lambda r: r.at)
     return room, persons, rows
 

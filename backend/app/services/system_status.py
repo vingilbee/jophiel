@@ -45,10 +45,9 @@ PARTS: tuple[Part, ...] = (
     Part("mouth", "Mouth", ("chat",), desktop_only=("agent-events",), configured=(("whatsapp", "whatsapp_enabled"),)),
     Part("mind", "Mind", ("coordinator", "mind")),
     Part("hands", "Hands", (), desktop_only=("desktop-driver", "game-practice")),
-    Part("memory", "Memory", ("memory", "memory-writer", "recall-embeddings", "file-deletion")),
+    Part("memory", "Memory", ("memory", "look-back", "recall-embeddings", "file-deletion")),
     Part("observation", "Observation", ("observation",)),
-    Part("learning", "Learning", ("learning", "practice", "strategy", "place-memory", "conversation-review",
-                                    "phone-review"),
+    Part("learning", "Learning", ("learning", "practice", "strategy", "place-memory"),
          desktop_only=("trajectory",)),
     Part("phone", "Phone", ("push",)),
 )

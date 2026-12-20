@@ -586,11 +586,11 @@ def errors(db: Session, user_id: uuid.UUID, status: dict[str, Any] | None = None
                         .order_by(MemoryJob.created_at.desc()).limit(10)):
         out.append({"id": f"memory-job:{j.id}", "part": "memory", "at": _iso(j.processed_at or j.created_at),
                     "what": f"memory job · {j.status} · try {j.attempts}", "text": _clip(j.last_error, 400)})
-    from app.services import memory_writer
-    for w in memory_writer.failures(db, user_id):
+    from app.services import look_back
+    for w in look_back.failures(db, user_id):
         where = "a chat on the phone" if w.phone_conversation_id else "a conversation"
         out.append({"id": f"memory-write:{w.id}", "part": "memory", "at": _iso(w.finished_at or w.created_at),
-                    "what": f"memory writer · {where} · {w.status} · try {w.attempts}",
+                    "what": f"looking back · {where} · {w.status} · try {w.attempts}",
                     "text": _clip(w.last_error, 400)})
     for g in db.scalars(select(CaptureGap).where(CaptureGap.user_id == user_id)
                         .order_by(CaptureGap.detected_at.desc()).limit(10)):

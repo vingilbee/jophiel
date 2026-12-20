@@ -1,36 +1,23 @@
-"""Her memory writer, the service side (PLAN_PEOPLE_P2.md 2b and 2d; the contract is app/ai/memory_writer.py).
+"""What happened in a talk, the service side: the first step of looking back on a chat (services/chat_look_back.py
+finds the stretch, claims it and retries it; the contract is app/ai/memory_writer.py). What it writes is kept
+(``save``) through the one save path the per-turn pass also has (services/long_term_memory.py ``keep_fact`` /
+``keep_episode`` / ``keep_plan``), in the transaction that marks the step done. The per-turn pass keeps only the
+owner's corrections and disagreements with what she knows, at once.
 
-**Her memory's writer** since the switch (2c, the owner's decision after the dry1 / dry2 test, 2026-12-05): what it
-writes is kept (``save``) through the one save path the per-turn pass also has (services/long_term_memory.py
-``keep_fact`` / ``keep_episode`` / ``keep_plan``), in the same transaction that marks its stretch written. The per-turn
-pass keeps only the owner's corrections and disagreements with what she knows, at once.
-
-- **Any stretch.** The writer takes a conversation and a range: an app conversation's messages ``from_sequence`` →
-  ``through_sequence``, or a phone conversation's trail entries (their event ids). It doesn't know why a stretch ends
-  where it does, so a later rule for when to write reuses it unchanged, at any size.
-- **When** is one function, ``due`` (a placeholder: the owner will decide how she actually takes things in). For now it
-  reads the conversation reviewer's settings: quiet ``conversation_review_quiet_seconds``, or
-  ``conversation_review_max_messages`` waiting. Replacing it changes nothing else (``run_once(due=...)``).
-- **Claimed** by inserting its ``memory_writes`` row (unique per conversation and ``through``). **Retried, never
-  lost**: a lease, attempts and backoff like a memory job, then ``failed`` with the error kept, shown on the System
-  page. A stretch only she spoke in (her wake conversations) is claimed as ``nothing``. A failed write never fails
-  the conversation review, nor the other way round: they're separate claims and threads.
-- **What it's given** (``app_stretch`` / ``phone_stretch``): the stretch (the reviewer's ``m1``… refs), the people in
-  it and those named, how she knows each, what she remembers of each of them (per person, with everyone they're linked
-  to; on a phone stretch never anything about or told by the owner, and only what that person told her or what came
-  from that conversation), pending requests to let something go, corrections, unresolved disagreements on what's
-  shown, each message's time and zone.
+- **What it's given** (``app_stretch`` / ``phone_stretch``, the one reading both steps use): the stretch (refs
+  ``m1``…; empty and forgotten messages have none), the people in it and those named, how she knows each, what she
+  remembers of each of them (per person, with everyone they're linked to; on a phone stretch never anything about or
+  told by the owner, and only what that person told her or what came from that conversation), pending requests to let
+  something go, corrections, unresolved disagreements on what's shown, each message's time and zone.
 - **Checked** in code (``app/ai/memory_writer.check``), corrections re-read after the model ran (one applied while it
   ran is honoured), times grounded on the cited message they come from (``memory_time.ground`` with that message's
   time and zone). No privacy check on a phone stretch (PLAN_PEOPLE_P3.md: information is open; what she tells whom
   is her judgement).
-- **The phone trail waits for it** (services/phone_review.py ``prune``): entries go only once the review and the
-  writer have both finished with them; a failed write retries from what's kept.
 - **Saved** under the user's memory lock, corrections read once more first; a plan said again revises the one it
   updates (never a second copy); a disagreement leaves its fact as it was, kept unresolved; what a pending request
   to let go covers is kept as let go (services/memory_let_go.py).
-- **Trace**: every memory in full (also on real phone chats: the owner's choice, Q15), who it's about and who told
-  her as people ids, every source; erasing a person wipes their lines (``erase_trace``).
+- **Trace** (``var/memory_writer.jsonl``): every memory in full (also on real phone chats: the owner's choice, Q15),
+  who it's about and who told her as people ids, every source; erasing a person wipes their lines (``erase_trace``).
 """
 from __future__ import annotations
 
@@ -38,37 +25,29 @@ import fcntl
 import json
 import logging
 import os
-import secrets
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta, timezone
+from dataclasses import asdict
+from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.ai import memory_writer as W
 from app.core.config import get_settings
 from app.db.models import (
-    ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryCorrection, MemoryEntity, MemoryEntityLink,
+    ChatJob, ChatMessage, EpisodicMemory, MemoryCorrection, MemoryEntity, MemoryEntityLink,
     MemoryLetGoRequest, MemoryWrite, PhonePerson, SemanticMemory, WorkingItem,
 )
-from app.db.session import SessionLocal
 
 log = logging.getLogger(__name__)
 
 TRACE_PATH = "var/memory_writer.jsonl"
-STRETCH_MAX = 80  # messages per claim: a longer backlog is written in several stretches
 BEFORE_SHOWN = 6
-CANDIDATES = 20  # conversations looked at per run
 NAMED_SHOWN = 20  # people named in a stretch, at most
 KNOWN_FACTS = 25  # per person
 KNOWN_EPISODES = 10  # per person
 KNOWN_PLANS = 12
-MAX_ATTEMPTS = 5
-LEASE = timedelta(minutes=15)
-PHONE_TRAIL_MESSAGES = 300  # a phone trail this long is due at once (as for its review)
 
 
 def _now() -> datetime:
@@ -79,140 +58,6 @@ def _aware(when: datetime | None) -> datetime:
     if when is None:
         return _now()
     return when.replace(tzinfo=timezone.utc) if when.tzinfo is None else when.astimezone(timezone.utc)
-
-
-# --------------------------------------------------------------------------- #
-# When to write (the placeholder) and claiming
-# --------------------------------------------------------------------------- #
-
-
-@dataclass(frozen=True)
-class Due:
-    """A stretch ready to be claimed: an app conversation's range, or a phone conversation's entries."""
-
-    user_id: uuid.UUID
-    conversation_id: uuid.UUID | None = None
-    from_sequence: int | None = None
-    through_sequence: int | None = None
-    phone_conversation_id: str | None = None
-    events: tuple[str, ...] = ()
-    from_seq: float | None = None
-    through_seq: float | None = None
-
-
-def due(db: Session, now: datetime | None = None) -> list[Due]:
-    """PLACEHOLDER (the owner, 2026-12-05): when she writes memory will be decided later, the way people actually
-    take things in. For now: the conversation reviewer's rule, quiet ``conversation_review_quiet_seconds`` or
-    ``conversation_review_max_messages`` waiting. Only this function knows it; the writer takes any stretch."""
-    return due_app(db, now) + due_phone(now)
-
-
-def _written_through(db: Session):
-    return (select(MemoryWrite.conversation_id, func.max(MemoryWrite.through_sequence).label("through"))
-            .where(MemoryWrite.conversation_id.is_not(None)).group_by(MemoryWrite.conversation_id).subquery())
-
-
-def due_app(db: Session, now: datetime | None = None) -> list[Due]:
-    now = now or _now()
-    settings = get_settings()
-    done = _written_through(db)
-    rows = db.execute(
-        select(Conversation, func.coalesce(done.c.through, 0))
-        .outerjoin(done, done.c.conversation_id == Conversation.id)
-        .where(Conversation.last_message_sequence > func.coalesce(done.c.through, 0))
-        .order_by(Conversation.updated_at).limit(CANDIDATES)).all()
-    out = []
-    for conversation, through in rows:
-        newest = db.scalar(select(func.max(ChatMessage.created_at)).where(
-            ChatMessage.conversation_id == conversation.id))
-        waiting = conversation.last_message_sequence - through
-        quiet = newest is None or now - _aware(newest) >= timedelta(seconds=settings.conversation_review_quiet_seconds)
-        if quiet or waiting >= settings.conversation_review_max_messages:
-            start = int(through) + 1
-            out.append(Due(user_id=conversation.user_id, conversation_id=conversation.id, from_sequence=start,
-                           through_sequence=min(conversation.last_message_sequence, start + STRETCH_MAX - 1)))
-    return out
-
-
-def _phone_claimed(db: Session, user_id: uuid.UUID, conversation: str) -> set[str]:
-    """Every trail entry a claim of the writer already holds for this conversation (whatever became of it)."""
-    return {str(e) for events in db.scalars(select(MemoryWrite.events).where(
-        MemoryWrite.user_id == user_id, MemoryWrite.phone_conversation_id == conversation)) for e in events or ()}
-
-
-def due_phone(now: datetime | None = None) -> list[Due]:
-    """Phone conversations whose trail holds entries no claim has, quiet a while (or long)."""
-    from app.services import phone_review
-
-    client = phone_review._client()
-    if client is None:
-        return []
-    at = (now or _now()).timestamp()
-    quiet = get_settings().conversation_review_quiet_seconds
-    out: list[Due] = []
-    with SessionLocal() as db:
-        for raw in client.smembers(phone_review.USERS_KEY):
-            user = phone_review._text(raw)
-            key = phone_review.write_due_key(user)
-            for raw_conv, score in client.zrange(key, 0, -1, withscores=True):
-                conversation = phone_review._text(raw_conv)
-                live = phone_review.entries(client, user, conversation)
-                if not client.exists(phone_review._trail_key(user, conversation)):
-                    client.zrem(key, conversation)
-                    continue
-                claimed = _phone_claimed(db, uuid.UUID(user), conversation)
-                waiting = sorted((e for e in live if e["event"] not in claimed), key=lambda e: e.get("seq") or 0)
-                if not waiting:
-                    continue
-                if score > at - quiet and len(waiting) < PHONE_TRAIL_MESSAGES:
-                    continue
-                waiting = waiting[:STRETCH_MAX * 2]
-                out.append(Due(user_id=uuid.UUID(user), phone_conversation_id=conversation,
-                               events=tuple(e["event"] for e in waiting),
-                               from_seq=float(waiting[0].get("seq") or 0), through_seq=float(waiting[-1].get("seq") or 0)))
-    return out
-
-
-def claim(db: Session, stretch: Due) -> MemoryWrite | None:
-    """Take the stretch by inserting its row; None when another took it."""
-    row = MemoryWrite(user_id=stretch.user_id, conversation_id=stretch.conversation_id,
-                      from_sequence=stretch.from_sequence, through_sequence=stretch.through_sequence,
-                      phone_conversation_id=stretch.phone_conversation_id, events=list(stretch.events),
-                      from_seq=stretch.from_seq, through_seq=stretch.through_seq, status="pending")
-    db.add(row)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        return None
-    return row
-
-
-def _lease(db: Session, write_id: uuid.UUID, now: datetime) -> tuple[MemoryWrite, str] | None:
-    token = secrets.token_urlsafe(32)
-    row = db.scalar(select(MemoryWrite).where(
-        MemoryWrite.id == write_id,
-        or_(MemoryWrite.status == "pending",
-            (MemoryWrite.status == "running") & (MemoryWrite.lease_expires_at <= now)),
-    ).with_for_update(skip_locked=True))
-    if row is None:
-        return None
-    row.status, row.attempts, row.claim_token = "running", row.attempts + 1, token
-    row.lease_expires_at = now + LEASE
-    db.commit()
-    return row, token
-
-
-def _retry_due(db: Session, now: datetime) -> uuid.UUID | None:
-    """A claimed stretch waiting for its (next) attempt, or one whose worker died mid-write."""
-    return db.scalar(select(MemoryWrite.id).where(or_(
-        (MemoryWrite.status == "pending") & (MemoryWrite.next_attempt_at <= now),
-        (MemoryWrite.status == "running") & (MemoryWrite.lease_expires_at <= now),
-    )).order_by(MemoryWrite.next_attempt_at).limit(1))
-
-
-def _backoff(attempts: int) -> timedelta:
-    return timedelta(minutes=min(60, 2 ** attempts))
 
 
 # --------------------------------------------------------------------------- #
@@ -432,14 +277,16 @@ def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
         corrections=corrections(db, user_id, since, [m.id for m in messages]))
 
 
-def phone_stretch(db: Session, row: MemoryWrite, entries: list[dict]) -> W.Stretch:
-    """A phone conversation's claimed entries as the writer reads them: the people who wrote (p1… as the reviewer
-    labels them), "the user" when they wrote there, her replies, and what she remembers of those people from this
-    conversation or from them; nothing else of the owner's."""
+def phone_stretch(db: Session, row: MemoryWrite, entries: list[dict],
+                  sent: tuple[datetime, datetime] | None = None) -> W.Stretch:
+    """A phone conversation's claimed entries as the writer reads them: the people who wrote (p1…
+    by first appearance), "the user" when they wrote there, her replies, and what she remembers of those people from this
+    conversation or from them; nothing else of the owner's. ``sent``: when her own sends
+    belong to it (``phone_review.rows_for``)."""
     from app.services import people as people_service, phone_people, phone_review
 
     user_id = row.user_id
-    room, persons, rows = phone_review.rows_for(db, user_id, row.phone_conversation_id, entries)
+    room, persons, rows = phone_review.rows_for(db, user_id, row.phone_conversation_id, entries, sent)
     people = _People()
     me = people_service.self_entity(db, user_id)  # her, what she keeps about herself (PLAN_HER_LIFE.md)
     people.add(W.SELF_REF, me.id, me.name or "Jophiel", "talked")
@@ -714,7 +561,8 @@ def save(db: Session, row: MemoryWrite, stretch: W.Stretch, checked: W.Checked, 
                 db.flush()
                 kept_records.append((k, record))
         except Exception as exc:  # noqa: BLE001 - one memory that can't be kept never takes the others
-            log.warning("memory writer: %s not kept: %s", label, exc)
+            log.warning("memory writer: %s not kept: %s", label if not stretch.phone else "a memory",
+                        type(exc).__name__ if stretch.phone else exc)  # a phone chat's text is never logged
             out["skipped"].append(f"{label}: {type(exc).__name__}")
     # A disagreement inside the stretch ("Lisbon" early, "Porto" later): kept unresolved against what was kept from
     # its earlier words, if anything was.
@@ -752,120 +600,40 @@ def save(db: Session, row: MemoryWrite, stretch: W.Stretch, checked: W.Checked, 
     return out
 
 
-def _entities(stretch: W.Stretch) -> list[str]:
-    return sorted({p.entity_id for p in stretch.people})
-
-
-def write(db: Session, write_id: uuid.UUID, *, model=_model, policy=None, now: datetime | None = None) -> dict:
-    """One attempt at a claimed stretch. Returns its trace record. Never raises: a failure is retried with backoff,
-    then ``failed`` with its error kept."""
-    from app.services import phone_review
-
-    now = now or _now()
-    leased = _lease(db, write_id, now)
-    if leased is None:
-        return {}
-    row, token = leased
-    record: dict = {"at": now.isoformat(), "user_id": str(row.user_id), "write_id": str(row.id),
-                    "attempt": row.attempts, "shadow": False}
-    if row.conversation_id is not None:
-        record.update(where={"app": str(row.conversation_id)}, range=[row.from_sequence, row.through_sequence])
-    else:
-        record.update(where={"phone": row.phone_conversation_id}, range=[row.from_seq, row.through_seq])
-    status, result, error = "written", {}, None
-    try:
-        if row.conversation_id is not None:
-            stretch = app_stretch(db, row)
-        else:
-            client = phone_review._client()
-            entries = phone_review.entries(client, row.user_id, row.phone_conversation_id, list(row.events)) \
-                if client is not None else []
-            if not entries:
-                raise _Gone("the trail is gone (expired or wiped) before it was written")
-            stretch = phone_stretch(db, row, entries)
-        record.update(messages=len(stretch.messages), entities=_entities(stretch), known=len(stretch.known),
-                      people={p.ref: {"entity": p.entity_id, "how": p.how, "spoke": p.spoke} for p in stretch.people})
-        if not stretch.spoke():
-            status = "nothing"  # only she spoke here: nothing anyone told her
-        else:
-            db.commit()  # nothing held while the model thinks (the claim is committed)
-            writing = model(W.render(stretch), phone=stretch.phone)
-            # Corrections are read again now: one applied while the model ran is honoured too.
-            again = stretch.corrections if stretch.phone else corrections(
-                db, row.user_id, stretch.messages[0].at, [uuid.UUID(m.source["app"]) for m in stretch.messages])
-            checked = W.check(writing, stretch, corrections=again)
-            kept, refused = checked.kept, []  # no privacy check on a phone stretch (PLAN_PEOPLE_P3.md)
-            # Saved under the user's memory lock, the owner's corrections read once more: one applied while the
-            # model or the policy check ran is honoured, and none can land between this read and the commit.
-            db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"memory:{row.user_id}"))))
-            if not stretch.phone:
-                fresh = corrections(db, row.user_id, stretch.messages[0].at,
-                                    [uuid.UUID(m.source["app"]) for m in stretch.messages])
-                late = [k for k in kept if W._corrected(k.memory, fresh)]
-                checked.dropped += [f"{k.about} {k.memory.key}: a correction made while it wrote" for k in late]
-                kept = [k for k in kept if k not in late]
-            memories = [_memory_record(k, stretch, checked.new_people) for k in kept]
-            saved = save(db, row, stretch, checked, kept)
-            record.update(
-                memories=memories, new_people={r: n.model_dump() for r, n in checked.new_people.items()},
-                let_go=checked.let_go, conflicts=checked.conflicts, settled=[
-                    {"ref": s, "record_id": next(k.record_id for k in stretch.known if k.ref == s)}
-                    for s in checked.settled],
-                same_person=checked.links, dropped=checked.dropped, adjusted=checked.adjusted, policy=refused,
-                saved=saved)
-            result = {"memories": len(memories), "let_go": len(checked.let_go), "conflicts": len(checked.conflicts),
-                      "dropped": len(checked.dropped), "refused": len(refused),
-                      "kept": {k: len(v) for k, v in saved.items() if k != "skipped"},
-                      "skipped": len(saved["skipped"])}
-    except Exception as exc:  # noqa: BLE001 - retried, then failed and shown
-        db.rollback()
-        error = f"{type(exc).__name__}: {str(exc)[:500]}"
-        log.warning("memory writer: writing %s failed: %s", write_id, error, exc_info=not isinstance(exc, _Gone))
-        final = isinstance(exc, _Gone) or row.attempts >= MAX_ATTEMPTS
-        status = "failed" if final else "pending"
-    values = {"status": status, "claim_token": None, "lease_expires_at": None, "last_error": error}
-    if status == "pending":
-        values["next_attempt_at"] = now + _backoff(row.attempts)
-    else:
-        values.update(finished_at=_now(), result=result)
-    done = db.execute(update(MemoryWrite).where(MemoryWrite.id == write_id, MemoryWrite.claim_token == token)
-                      .values(**values))
-    if done.rowcount != 1:
-        db.rollback()
-        return {}  # another worker reclaimed it after this lease ran out: theirs stands
-    db.commit()
-    record["outcome"] = status if error is None else f"{status}: {error}"
-    if row.phone_conversation_id is not None and status != "pending":
-        client = phone_review._client()
-        if client is not None:
-            phone_review.prune(client, row.user_id, row.phone_conversation_id)
-    return record
-
-
-class _Gone(Exception):
-    """What a phone stretch was made of isn't there any more: no retry can bring it back."""
-
-
-def run_once(*, now: datetime | None = None, due=due, model=_model, policy=None) -> bool:
-    """Write one stretch: a claimed one waiting for its next attempt first, else the first ``due`` one claimed now.
-    True when one was attempted here."""
-    now = now or _now()
-    with SessionLocal() as db:
-        write_id = _retry_due(db, now)
-        if write_id is None:
-            for stretch in due(db, now):
-                row = claim(db, stretch)
-                if row is not None:
-                    write_id = row.id
-                    break
-        if write_id is None:
-            return False
-        record = write(db, write_id, model=model, policy=policy, now=now)
-    if not record:
-        return False  # another worker holds it
-    _trace(record)
-    log.info("memory writer: %s", {k: record.get(k) for k in ("where", "messages", "outcome")})
-    return True
+def write_stretch(db: Session, row: MemoryWrite, stretch: W.Stretch, record: dict, *, model=_model) -> tuple[str, dict]:
+    """What happened in a stretch: the model's answer, checked and kept (not committed). Fills the trace ``record``;
+    returns how it ended and its counts."""
+    if not stretch.spoke():
+        return "nothing", {}  # only she spoke here: nothing anyone told her
+    db.commit()  # nothing held while the model thinks (the claim is committed)
+    writing = model(W.render(stretch), phone=stretch.phone)
+    # Corrections are read again now: one applied while the model ran is honoured too.
+    again = stretch.corrections if stretch.phone else corrections(
+        db, row.user_id, stretch.messages[0].at, [uuid.UUID(m.source["app"]) for m in stretch.messages])
+    checked = W.check(writing, stretch, corrections=again)
+    kept, refused = checked.kept, []  # no privacy check on a phone stretch (PLAN_PEOPLE_P3.md)
+    # Saved under the user's memory lock, the owner's corrections read once more: one applied while the
+    # model or the policy check ran is honoured, and none can land between this read and the commit.
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"memory:{row.user_id}"))))
+    if not stretch.phone:
+        fresh = corrections(db, row.user_id, stretch.messages[0].at,
+                            [uuid.UUID(m.source["app"]) for m in stretch.messages])
+        late = [k for k in kept if W._corrected(k.memory, fresh)]
+        checked.dropped += [f"{k.about} {k.memory.key}: a correction made while it wrote" for k in late]
+        kept = [k for k in kept if k not in late]
+    memories = [_memory_record(k, stretch, checked.new_people) for k in kept]
+    saved = save(db, row, stretch, checked, kept)
+    record.update(
+        memories=memories, new_people={r: n.model_dump() for r, n in checked.new_people.items()},
+        let_go=checked.let_go, conflicts=checked.conflicts, settled=[
+            {"ref": s, "record_id": next(k.record_id for k in stretch.known if k.ref == s)}
+            for s in checked.settled],
+        same_person=checked.links, dropped=checked.dropped, adjusted=checked.adjusted, policy=refused,
+        saved=saved)
+    return "written", {"memories": len(memories), "let_go": len(checked.let_go), "conflicts": len(checked.conflicts),
+                       "dropped": len(checked.dropped), "refused": len(refused),
+                       "kept": {k: len(v) for k, v in saved.items() if k != "skipped"},
+                       "skipped": len(saved["skipped"])}
 
 
 # --------------------------------------------------------------------------- #
@@ -925,16 +693,4 @@ def erase_trace(user_id: uuid.UUID, entity_id: uuid.UUID) -> int:
     return removed
 
 
-# --------------------------------------------------------------------------- #
-# What the System page shows
-# --------------------------------------------------------------------------- #
-
-
-def failures(db: Session, user_id: uuid.UUID, limit: int = 10) -> list[MemoryWrite]:
-    """Stretches whose write failed for good, or is failing and waiting to retry."""
-    return list(db.scalars(select(MemoryWrite).where(
-        MemoryWrite.user_id == user_id, MemoryWrite.last_error.is_not(None),
-        MemoryWrite.status.in_(("failed", "pending"))).order_by(MemoryWrite.created_at.desc()).limit(limit)))
-
-
-__all__ = ["due", "claim", "write", "run_once", "app_stretch", "phone_stretch", "erase_trace", "failures", "Due"]
+__all__ = ["app_stretch", "phone_stretch", "write_stretch", "save", "erase_trace"]

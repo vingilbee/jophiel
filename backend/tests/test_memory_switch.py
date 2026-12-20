@@ -22,6 +22,7 @@ from app.db.models import (
 from app.schemas.long_term_memory import CorrectionCandidate, TurnCheck
 from app.services import long_term_memory, memory_let_go, memory_writer, people, recall
 from tests.db_support import database  # noqa: F401
+from tests.look_back_support import write_once
 from tests.test_memory_writer import (  # noqa: F401 - _trace is an autouse fixture there, used here too
     NOW, _conversation, _fact, _memory, _person, _records, _say, _scripted, _theo_and_maya, _trace, _user,
 )
@@ -46,7 +47,7 @@ def test_a_plan_said_again_revises_the_one_it_updates_never_a_second(database) -
         user, conversation, maya, _ = _theo_and_maya(db)
     first = W.Writing(memories=[_memory(about="h1", refs=["m3"], kind="plan", key="plan:pottery",
                                         content="Maya has pottery on Thursdays.", words="pottery class thursdays")])
-    assert memory_writer.run_once(now=LATER, model=_scripted(first))
+    assert write_once(now=LATER, model=_scripted(first))
     with database() as db:
         _say(db, conversation, "user", "oh maya's pottery class moved to fridays", LATER + timedelta(minutes=1))
         db.commit()
@@ -60,7 +61,7 @@ def test_a_plan_said_again_revises_the_one_it_updates_never_a_second(database) -
                                            content="Maya's pottery class is on Fridays now.", updates=ref,
                                            words="pottery class moved to fridays")])
 
-    assert memory_writer.run_once(now=LATER + timedelta(hours=1), model=model)
+    assert write_once(now=LATER + timedelta(hours=1), model=model)
     with database() as db:
         plans = db.scalars(select(WorkingItem).where(WorkingItem.kind == "plan",
                                                      WorkingItem.closed_at.is_(None))).all()
@@ -76,7 +77,7 @@ def test_someone_new_in_the_stretch_gets_a_row_once_and_their_memories(database)
     writing = W.Writing(new_people=[W.NewPerson(ref="n1", name="Ruth", relation="neighbour")], memories=[
         _memory(about="n1", refs=["m4"], key="health:hospital", content="Ruth is in hospital after a fall."),
         _memory(about="n1", refs=["m4"], key="preference:hospitals", content="Ruth hates hospitals.")])
-    assert memory_writer.run_once(now=LATER, model=_scripted(writing))
+    assert write_once(now=LATER, model=_scripted(writing))
     with database() as db:
         from app.db.models import MemoryEntity
 
@@ -97,7 +98,7 @@ def test_a_disagreement_with_what_she_knows_is_kept_unresolved_and_the_fact_left
                                            content="The user hates rain.", value="hates rain")],
                          conflicts=[W.Disagreement(about="user", known=ref, refs=["m4"], stated="hates rain")])
 
-    assert memory_writer.run_once(now=LATER, model=model)
+    assert write_once(now=LATER, model=model)
     with database() as db:
         fact = db.scalar(select(SemanticMemory).where(SemanticMemory.normalized_key == "preference:weather"))
         assert fact.content == "The user likes rain."
@@ -115,7 +116,7 @@ def test_what_a_pending_request_covers_is_kept_as_let_go(database) -> None:
         db.add(request)
         db.commit()
     writing = W.Writing(memories=[_memory(refs=["m1"], covered_by="r1")])
-    assert memory_writer.run_once(now=LATER, model=_scripted(writing))
+    assert write_once(now=LATER, model=_scripted(writing))
     with database() as db:
         fact = db.scalar(select(SemanticMemory).where(SemanticMemory.content == "Maya's mom lives in Toronto."))
         assert fact.let_go_at is not None and fact.let_go_by == user.id
@@ -134,7 +135,7 @@ def test_a_request_found_in_the_stretch_is_recorded_and_lets_go_what_it_covers(d
         return W.Writing(let_go=[W.LetGo(asked_by="user", about="the rain thing", words="forget the rain thing",
                                          refs=["m4"], covers=[ref])])
 
-    assert memory_writer.run_once(now=LATER, model=model)
+    assert write_once(now=LATER, model=model)
     with database() as db:
         fact = db.scalar(select(SemanticMemory).where(SemanticMemory.normalized_key == "preference:weather"))
         assert fact.let_go_at is not None

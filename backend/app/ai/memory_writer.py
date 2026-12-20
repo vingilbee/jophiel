@@ -2,7 +2,7 @@
 2b). It replaces the per-turn extractor's memories once the owner decides on the test (2c); until then it runs in
 shadow and writes only to its trace.
 
-Pure: no database, no model client. ``services/memory_writer.py`` picks the stretch, calls the models and records
+Pure: no database, no model client. ``services/memory_writer.py`` reads the stretch, calls the models and records
 what passes; this module says what the writer reads, what it may answer, and what code keeps of the answer.
 
 - **What it reads.** One stretch of one conversation (every message, with its time and a ref ``m1``…, and who said

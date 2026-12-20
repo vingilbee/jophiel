@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.ai import conversation_review as C
 from db_support import database, db_env  # noqa: F401
+from look_back_support import review_once
 
 
 OWNER = "owner-entity"
@@ -189,11 +190,11 @@ def test_a_quiet_conversation_is_reviewed_once_and_her_questions_become_her_thou
                                     for n in notes])
 
     soon = datetime.now(timezone.utc) + timedelta(minutes=1)
-    assert service.run_once(now=soon, judge=judge, policy=policy) is False  # not quiet long enough yet
+    assert review_once(now=soon, judge=judge, policy=policy) is False  # not quiet long enough yet
     later = datetime.now(timezone.utc) + timedelta(hours=1)
-    assert service.run_once(now=later, judge=judge, policy=policy) is True
-    assert "m1 [" in seen["text"] and "T (p1): ok" in seen["text"] and "Short replies when busy." in seen["text"]
-    assert service.run_once(now=later, judge=judge, policy=policy) is False  # reviewed: nothing new
+    assert review_once(now=later, judge=judge, policy=policy) is True
+    assert "m1 [" in seen["text"] and "T (user): ok" in seen["text"] and "Short replies when busy." in seen["text"]
+    assert review_once(now=later, judge=judge, policy=policy) is False  # reviewed: nothing new
 
     with db_env.db() as db:
         row = db.query(ConversationReview).filter_by(conversation_id=conv_id).one()
@@ -227,7 +228,7 @@ def test_a_quiet_conversation_is_reviewed_once_and_her_questions_become_her_thou
         seen["again"] = text
         return C.Review(summary="asked again")
 
-    assert service.run_once(now=later + timedelta(hours=1), judge=judge_again, policy=policy) is True
+    assert review_once(now=later + timedelta(hours=1), judge=judge_again, policy=policy) is True
     assert "an attack, a one-word answer" in seen["again"] and "first look back" in seen["again"]
     assert "Reporting the score and where things ended up." in seen["again"]
     assert service.for_turn(user_id)[1].endswith("- Reporting the score and where things ended up.")
