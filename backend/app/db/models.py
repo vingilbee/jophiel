@@ -3297,7 +3297,12 @@ class MindEvaluation(Base):
     """One evaluation of her mind (services/mind_turn.py): why it ran (a user's message or a wake), what she did
     and what was delivered. ``outcome``: said / partial / silent (stay_silent) / no_words (a wake she wrote nothing
     for) / cancelled / failed; ``delivery``: delivered / partial / not_sent / cancelled / failed. History shows an
-    evaluation without a message as a labelled record, never as words she said. Written once per turn."""
+    evaluation without a message as a labelled record, never as words she said. Written once per turn.
+
+    ``phone_conversation_id``: the chat on the phone it could write to, when it was with someone there (else she was
+    in the app). ``ended``: she marked that a talk ended (``talk_ended``: ``over`` / ``new_subject``);
+    ``ended_through``: its last message: the app
+    conversation's sequence, or on the phone the trail's ``seq`` (services/chat_look_back.py looks back then)."""
 
     __tablename__ = "mind_evaluations"
     __table_args__ = (
@@ -3306,6 +3311,8 @@ class MindEvaluation(Base):
                         name="ck_mind_evaluations_outcome"),
         Index("ix_mind_evaluations_conversation", "conversation_id", "finished_at"),
         Index("ix_mind_evaluations_user", "user_id", "finished_at"),
+        Index("ix_mind_evaluations_ended", "user_id", "conversation_id",
+              postgresql_where=text("ended_through IS NOT NULL")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -3324,6 +3331,9 @@ class MindEvaluation(Base):
         ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True)
     silence_reason: Mapped[str | None] = mapped_column(Text, nullable=True)  # hers, a few words
     tools: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)  # tool names, in order
+    phone_conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ended: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    ended_through: Mapped[float | None] = mapped_column(Float, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

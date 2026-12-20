@@ -569,13 +569,15 @@ class Settings(BaseSettings):
     # alone and answer nothing.
     practice_review_max_tokens: int = Field(default=16000, ge=1024)
     practice_settle_seconds: float = Field(default=90.0, ge=5)
-    # Looking back on a chat (services/chat_look_back.py): a stretch is looked back on once it has been quiet
-    # CONVERSATION_REVIEW_QUIET_SECONDS, or once it has CONVERSATION_REVIEW_MAX_MESSAGES waiting. The second step's
+    # Looking back on a chat (services/chat_look_back.py ``ready``): once she marked that the talk ended; else once it
+    # has CONVERSATION_REVIEW_MAX_MESSAGES waiting, has been quiet CONVERSATION_REVIEW_QUIET_SECONDS, or only
+    # CONVERSATION_REVIEW_ELSEWHERE_SECONDS when she has been with someone else or in another chat since. The second step's
     # model (services/conversation_review.py: what she understands now); its notes pass a check model (None: memory_thought_model, else subagent_model).
     conversation_review_model: str = "gpt-6-luna"
     conversation_review_reasoning_effort: str | None = "medium"
     conversation_review_max_tokens: int = Field(default=16000, ge=1024)
     conversation_review_quiet_seconds: float = Field(default=20 * 60, ge=60)
+    conversation_review_elsewhere_seconds: float = Field(default=5 * 60, ge=60)
     conversation_review_max_messages: int = Field(default=40, ge=4)
     conversation_review_check_model: str | None = None
     # The first step's model (services/memory_writer.py): what happened, about each person in the stretch.

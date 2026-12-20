@@ -127,6 +127,18 @@ def entries(client: redis.Redis, user_id, conversation: str, events: list[str] |
 
 
 
+def before(user_id, conversation: str, events: list[str | None]) -> float | None:
+    """The trail's place just before the first of these messages (they opened a new subject); None when none of them is
+    on the trail any more."""
+    client = _client()
+    if client is None:
+        return None
+    try:
+        found = [e.get("seq") or 0 for e in entries(client, user_id, conversation, [e for e in events if e])]
+    except redis.RedisError:
+        return None
+    return min(found) - 0.0005 if found else None  # messages are 0.001 apart (``add``)
+
 
 def waiting(client: redis.Redis, user_id) -> list[tuple[str, float]]:
     """The user's conversations with a trail, each with its last activity. Trails that expired leave the list, and a

@@ -258,13 +258,22 @@ commits its own result: `happened` (the writer's prompt and checks: facts, event
 reviewer's: notes, watch lines, questions), which also reads what the first just kept ("What you just wrote down about
 this") and what they asked to let go, never to be written about. `services/look_back.py` is the shell (claim, a lease,
 5 attempts and a backoff per step; a step that fails for good ends `failed` on the System page and the next still runs),
-with nothing about chats in it; `services/chat_look_back.py` is the chat: `ready` (when: the 20 min / 40 messages, a
-placeholder until step 1b), at most 80 messages a stretch, the rest in further ones, in order; one `reading` for both
+with nothing about chats in it; `services/chat_look_back.py` is the chat: `ready` (when: below), at most 80 messages a stretch, the rest in further ones, in order; one `reading` for both
 steps, so refs (`m1`…) and labels (`user`, `p1`…) are the same in both. A step reads again before it commits and starts
 over when something was let go, corrected or erased meanwhile (`Changed`). A phone chat's messages leave the trail
 (`phone_review.release`) once both steps are done or failed for good; a trail gone before that fails the step; its
 errors keep only their kind. `scripts/look_back_eval.py` counts what's remembered, missed and made up on saved and
 made-up chats (real models, a throwaway database).
+When she looks back (2026-12-19, step 1b): migration `e7a2c4f9b6d1` (`mind_evaluations.ended` / `ended_through` /
+`phone_conversation_id`). People look back when something ends, not when a timer runs out: she marks it herself with
+`talk_ended` (`over` / `new_subject`, on every evaluation, a phone wake's too; code never reads words for it), kept on
+her evaluation with the talk's last message (`mind_turn._ended_through`: her goodbye included, unless they cut it off; a
+new subject's talk ends before everything they wrote since her last words). `chat_look_back.ready` looks back 60 s after
+a new subject (`SETTLE`) and 5 min after a goodbye (`PARTED`: if they write again meanwhile it wasn't one, so "brb" needs
+no reading), and the stretch ends there; measured 2026-12-19 on made-up chats: goodbyes 44 of 45 marked, new subjects
+mostly missed when typed (they wait for the goodbye or the quiet), pauses marked often in voice. Else at 40 messages, 20 quiet minutes, or 5
+once she has been with someone else or in another chat since (`conversation_review_elsewhere_seconds`). A game's session
+is looked back on by its own reviewers; it doesn't end the chat.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

@@ -3,6 +3,7 @@ services/chat_look_back.py), in the app and on the phone, and its migration. Rea
 (``TEST_DATABASE_URL``, ``TEST_REDIS_URL``); scripted models."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -18,17 +19,22 @@ from sqlalchemy.engine import make_url
 
 from app.ai import conversation_review as C
 from app.ai import memory_writer as W
+from app.ai.tools.mind import build_mind_tools
 from app.db.models import (
     ChatMessage, ConversationReview, MemoryCorrection, MemoryLetGoRequest, MemoryWrite, MindEvaluation, PhoneOutbound,
-    PracticeNote, SemanticMemory,
+    PracticeNote, SemanticMemory, User,
 )
-from app.services import chat_look_back, conversation_review, look_back, memory_writer, people, phone_review
+from app.services import chat_look_back, conversation_review, look_back, memory_writer, mind_turn, people, phone_people, phone_review
 from tests.db_support import database, db_env  # noqa: F401
 from tests.test_memory_writer import (  # noqa: F401 - trail is a fixture there
     NOW, _conversation, _fact, _m, _memory, _person, _post, _say, _theo_and_maya, _user, trail,
 )
 
 LATER = NOW + timedelta(hours=1)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @pytest.fixture(autouse=True)
@@ -463,6 +469,159 @@ def test_her_own_sends_belong_to_one_stretch(trail, monkeypatch) -> None:
         first, second = (s.split("This stretch (")[1] for s in models.shown[step])
         assert [f"reply {n}" in first for n in range(3)] == [True, True, False]
         assert [f"reply {n}" in second for n in range(3)] == [False, False, True]
+
+
+# --------------------------------------------------------------------------- #
+# When (step 1b): something ended, too much to hold, nothing for a while
+# --------------------------------------------------------------------------- #
+
+
+def _was(db, user_id, conversation_id, at, *, phone=None, reason="user_message", ended=None, how="over") -> None:
+    """One evaluation of hers, as recorded."""
+    db.add(MindEvaluation(user_id=user_id, conversation_id=conversation_id, turn_id=uuid.uuid4(), reason=reason,
+                          outcome="said", delivery="delivered", phone_conversation_id=phone, ended_through=ended, ended=how if ended else None,
+                          started_at=at, finished_at=at))
+
+
+def _answers(db, user, conversation, said: str, reply: str | None, *, how, outcome="completed") -> MindEvaluation:
+    """Their message and her evaluation of it, through the real record (``mind_turn.finish``)."""
+    asked = _say(db, conversation, "user", said, NOW)
+    ev = mind_turn.Evaluation(user.id, conversation.id, uuid.uuid4(), "user_message", trigger_message_id=asked.id)
+    db.commit()
+    tools = {t.name: t for t in build_mind_tools(ev)}
+    if how:
+        assert asyncio.run(tools["talk_ended"].ainvoke({"how": how})).startswith("Marked")
+    stored = _say(db, conversation, "assistant", reply, NOW) if reply is not None else None
+    db.commit()
+    mind_turn.finish(ev, outcome=outcome, reply=reply or "", assistant_message_id=stored.id if stored else None)
+    return db.scalar(select(MindEvaluation).where(MindEvaluation.turn_id == ev.request_id))
+
+
+@pytest.fixture
+def quietly(tmp_path, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "mind_turn_log_path", str(tmp_path / "turns.jsonl"))
+
+
+def test_a_goodbye_she_marks_is_looked_back_on_once_they_stay_away(database, quietly) -> None:
+    with database() as db:
+        user = _user(db)
+        conversation = _conversation(db, user)
+        row = _answers(db, user, conversation, "ok heading to bed", "sleep well", how="over")
+        assert row.ended_through == 2  # her goodbye is part of it
+        row.finished_at = NOW
+        _say(db, conversation, "user", "oh wait, one thing", NOW + timedelta(minutes=6))
+        db.commit()
+        assert chat_look_back.due(db, NOW + timedelta(minutes=4)) == []
+        [claim] = chat_look_back.due(db, NOW + timedelta(minutes=7))
+        assert (claim.from_sequence, claim.through_sequence) == (1, 2)
+        claim.status = "written"
+        db.add(claim)
+        db.commit()
+        assert chat_look_back.due(db, NOW + timedelta(minutes=7)) == []  # what came after is a talk of its own
+        [rest] = chat_look_back.due(db, NOW + timedelta(hours=1))
+        assert (rest.from_sequence, rest.through_sequence) == (3, 3)
+
+
+def test_someone_who_writes_again_soon_hadnt_left(database, quietly) -> None:
+    with database() as db:
+        user = _user(db)
+        conversation = _conversation(db, user)
+        _answers(db, user, conversation, "brb, door", "go get it", how="over").finished_at = NOW
+        _say(db, conversation, "user", "back. it was a parcel", NOW + timedelta(minutes=3))
+        db.commit()
+        assert chat_look_back.due(db, NOW + timedelta(minutes=10)) == []
+        _answers(db, user, conversation, "ok night", "sleep well", how="over").finished_at = NOW + timedelta(minutes=10)
+        db.commit()
+        [claim] = chat_look_back.due(db, NOW + timedelta(minutes=16))  # the real goodbye: the whole talk
+        assert (claim.from_sequence, claim.through_sequence) == (1, 5)
+
+
+def test_a_new_subject_ends_the_talk_before_the_messages_that_opened_it(database, quietly) -> None:
+    with database() as db:
+        user = _user(db)
+        conversation = _conversation(db, user)
+        _say(db, conversation, "user", "the lake was cold", NOW)
+        _say(db, conversation, "assistant", "you still went in though", NOW)
+        _say(db, conversation, "user", "anyway. my sister", NOW)
+        _say(db, conversation, "assistant", "", NOW).status = "cancelled"  # they went on before she said a word
+        row = _answers(db, user, conversation, "she got the job!", "she did?!", how="new_subject")
+        assert row.ended_through == 2
+        [claim] = chat_look_back.due(db, _now() + timedelta(minutes=2))
+        assert (claim.from_sequence, claim.through_sequence) == (1, 2)
+
+
+@pytest.mark.parametrize("how, outcome, reply", [
+    ("over", "partial", "sleep w"),  # they cut off her goodbye: the talk goes on
+    ("over", "cancelled", None), ("over", "failed", None),
+    ("new_subject", "completed", "hey"),  # nothing came before it
+    (None, "completed", "hey")])
+def test_no_end_is_kept_when_there_was_none(database, quietly, how, outcome, reply) -> None:
+    with database() as db:
+        user = _user(db)
+        assert _answers(db, user, _conversation(db, user), "hi", reply, how=how, outcome=outcome).ended_through is None
+
+
+def test_silence_can_end_a_talk_and_a_wake_can_turn_to_something_else(database, quietly) -> None:
+    with database() as db:
+        user = _user(db)
+        conversation = _conversation(db, user)
+        assert _answers(db, user, conversation, "night", None, how="over", outcome="silent").ended_through == 1
+        ev = mind_turn.Evaluation(user.id, conversation.id, uuid.uuid4(), "thought", wake={"kind": "mind"},
+                                  conversation_sequence=1, ended="new_subject")
+        stored = _say(db, conversation, "assistant", "I kept thinking about the boats", NOW)
+        db.commit()
+        mind_turn.finish(ev, outcome="completed", reply="I kept", assistant_message_id=stored.id)
+        assert db.scalar(select(MindEvaluation.ended_through).where(MindEvaluation.turn_id == ev.request_id)) == 1
+
+
+def test_a_chat_she_left_for_someone_else_waits_less(database) -> None:
+    with database() as db:
+        user = _user(db)
+        here, there = _conversation(db, user), _conversation(db, user)
+        _say(db, here, "user", "my friend Maya called", NOW)
+        _was(db, user.id, here.id, NOW + timedelta(seconds=1))  # still here
+        _was(db, user.id, there.id, NOW + timedelta(seconds=2), reason="thought")  # only thinking on her own
+        _was(db, user.id, here.id, NOW - timedelta(seconds=5), phone="c_theo")  # before it
+        db.commit()
+        six = NOW + timedelta(minutes=6)
+        assert chat_look_back.due(db, six) == []
+        _was(db, user.id, here.id, NOW + timedelta(seconds=30), phone="c_theo", reason="thought")  # with Theo
+        db.commit()
+        assert chat_look_back.due(db, NOW + timedelta(minutes=3)) == []
+        assert len(chat_look_back.due(db, six)) == 1
+
+
+def test_a_phone_chat_ends_where_she_marked_it(trail, monkeypatch) -> None:
+    monkeypatch.setattr(phone_review, "_client", lambda: trail.bus)
+    now = time.time()
+    _post(trail, "c_theo", *[_m(e, "Theo", "s_theo", t) for e, t in (("e1", "see you sunday"), ("e2", "bye"))], now=now - 490)
+    with trail.db() as db:
+        conversation = _conversation(db, db.get(User, trail.user))
+        db.commit()
+        target = {"conversation_id": "c_theo", "event_id": "e2"}
+
+        def wake(how, at):
+            ev = mind_turn.Evaluation(trail.user, conversation.id, uuid.uuid4(), "thought", ended=how, wake={
+                "kind": "mind", "input": {"autonomous": True, "third_party": True, "reply_targets": [target]}},
+                started_at=datetime.fromtimestamp(at, timezone.utc))
+            return mind_turn._ended_through(db, ev, "silent", None)
+
+        seqs = sorted(e["seq"] for e in phone_review.entries(trail.bus, trail.user, "c_theo"))
+        assert seqs[0] < wake("new_subject", now - 485) < seqs[1]
+        over = wake("over", now - 485)
+        _was(db, trail.user, conversation.id, datetime.fromtimestamp(now - 480, timezone.utc), phone="c_theo", ended=over)
+        db.commit()
+        _post(trail, "c_theo", {**_m("e0", "Vincent", "s_theo", "see you!"), "sender_id": phone_people.OWNER_SENDER},
+              now=now - 478)  # her own reply, echoed: nobody wrote again
+        _post(trail, "c_theo", _m("e3", "Theo", "s_theo", "also, the keys"), now=now - 5)
+        [claim] = chat_look_back.due_phone(db, datetime.now(timezone.utc))
+        assert claim.events == ["e1", "e2"]
+        claim.status = "written"
+        db.add(claim)
+        db.commit()
+        assert chat_look_back.due_phone(db, datetime.now(timezone.utc)) == []
 
 
 # --------------------------------------------------------------------------- #

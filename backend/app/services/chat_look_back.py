@@ -6,9 +6,14 @@ two focused model calls, over the shared shell (services/look_back.py):
 2. **What do I understand now?** (``understood``) The conversation reviewer's prompt and checks
    (app/ai/conversation_review.py): notes, watch lines, questions. It also reads what the first step just kept.
 
-- **When** is one function, ``ready`` (a placeholder until step 1b): quiet ``conversation_review_quiet_seconds``, or
-  ``conversation_review_max_messages`` waiting; at most ``STRETCH_MAX`` messages at once, the rest in further stretches.
-  The same for both kinds of chat.
+- **When** is one function, ``ready``: people look back when something ends, not when a timer runs out. First, she marked
+  that the talk ended (her ``talk_ended`` tool, kept on her evaluation: code never reads words for it); the stretch
+  ends there, and what came after is the next one's. A goodbye counts once nobody has written again for a few minutes
+  (``PARTED``): "brb" and a call in the middle aren't an end, and what happens next says so. Else
+  it's too much to hold (``conversation_review_max_messages``),
+  or nobody has said anything for a while (``conversation_review_quiet_seconds``; less once she has been with someone
+  else or in another chat, where she may need it: ``conversation_review_elsewhere_seconds``). At most ``STRETCH_MAX``
+  messages at once, the rest in further stretches. The same for both kinds of chat.
 - **One reading.** ``reading`` loads a stretch and both steps use it, so ``m4`` and ``p1`` are the same message and the
   same person in both, and neither sees a forgotten message. What only the second step shows is added there: her
   silences, her tools in one line, where they cut her off.
@@ -26,9 +31,10 @@ from __future__ import annotations
 import functools
 import hashlib
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from app.ai import conversation_review as C
@@ -36,7 +42,8 @@ from app.ai import memory_writer as W
 from app.core.config import get_settings
 from app.db.models import (
     ChatMessage, Conversation, ConversationReview, EpisodicMemory, MemoryEntity, MemoryEntityLink,
-    MemoryLetGoRequest, MemoryWrite, PhoneConversation, PhoneOutbound, PhonePerson, SemanticMemory, WorkingItem,
+    MemoryLetGoRequest, MemoryWrite, MindEvaluation, PhoneConversation, PhoneOutbound, PhonePerson, SemanticMemory,
+    WorkingItem,
 )
 from app.db.session import SessionLocal
 from app.services import conversation_review as review_service
@@ -44,6 +51,8 @@ from app.services import look_back, memory_writer, phone_review
 from app.services.look_back import Changed, Done, Gone
 
 STRETCH_MAX = 80  # messages looked back on at once
+SETTLE = timedelta(seconds=60)  # after she marked a new subject: her answer is still being said, or heard
+PARTED = timedelta(minutes=5)  # after she marked a goodbye: someone who writes again in this time hadn't left
 CANDIDATES = 20  # app conversations looked at per run
 OPEN = ("pending", "running")
 KEPT_MODELS = {"facts": (SemanticMemory, "content"), "episodes": (EpisodicMemory, "summary"),
@@ -59,12 +68,39 @@ def _aware(when: datetime) -> datetime:
 # --------------------------------------------------------------------------- #
 
 
-def ready(waiting: int, last: datetime | None, now: datetime) -> bool:
-    """PLACEHOLDER (step 1b: she looks back when something ends): whether a chat with this many messages waiting, the
-    last at this time, is looked back on now. Only this function knows it."""
+def ready(waiting: int, last: datetime | None, now: datetime, *, ended: bool = False,
+          elsewhere: bool = False) -> bool:
+    """Whether a chat with this many messages waiting, the last at this time, is looked back on now. ``ended``: she marked
+    that the talk ended, and it held; ``elsewhere``: she has been with someone else or in another chat since ``last``. Only
+    this function knows it."""
     settings = get_settings()
-    quiet = last is None or now - last >= timedelta(seconds=settings.conversation_review_quiet_seconds)
-    return quiet or waiting >= settings.conversation_review_max_messages
+    if ended or waiting >= settings.conversation_review_max_messages:
+        return True
+    enough = settings.conversation_review_elsewhere_seconds if elsewhere else settings.conversation_review_quiet_seconds
+    return last is None or now - last >= timedelta(seconds=enough)
+
+
+def _end(db: Session, user_id: uuid.UUID, here, first: float,
+         again: Callable[[float, datetime], bool]) -> tuple[float, datetime] | None:
+    """The first end she marked in this chat (``here``) at or after its first waiting message, and from when it counts.
+    ``again``: whether someone wrote there after that message, up to that time: then a goodbye wasn't one."""
+    for through, how, at in db.execute(select(
+            MindEvaluation.ended_through, MindEvaluation.ended, MindEvaluation.finished_at).where(
+            MindEvaluation.user_id == user_id, here, MindEvaluation.ended_through >= first)
+            .order_by(MindEvaluation.ended_through, MindEvaluation.finished_at)):
+        counts = _aware(at) + (PARTED if how == "over" else SETTLE)
+        if how != "over" or not again(through, counts):
+            return through, counts
+    return None
+
+
+def _elsewhere(db: Session, user_id: uuid.UUID, here, last: datetime | None) -> bool:
+    """She was with someone in another chat since this one's last message: answering the owner, or on a wake with
+    someone on the phone (not merely thinking on her own)."""
+    return last is not None and db.scalar(select(MindEvaluation.id).where(
+        MindEvaluation.user_id == user_id, MindEvaluation.started_at > last, here.is_(False),
+        (MindEvaluation.reason == "user_message") | MindEvaluation.phone_conversation_id.is_not(None),
+    ).limit(1)) is not None
 
 
 def due(db: Session, now: datetime) -> list[MemoryWrite]:
@@ -86,8 +122,21 @@ def due_app(db: Session, now: datetime) -> list[MemoryWrite]:
         .order_by(Conversation.updated_at).limit(CANDIDATES)).all()
     out = []
     for conversation_id, user_id, newest_sequence, read, last in rows:
-        waiting = newest_sequence - read
-        if ready(waiting, _aware(last) if last else None, now):
+        waiting, last = newest_sequence - read, _aware(last) if last else None
+        here = and_(MindEvaluation.conversation_id.is_not_distinct_from(conversation_id),
+                    MindEvaluation.phone_conversation_id.is_(None))
+
+        def again(through: float, until: datetime, conversation_id=conversation_id) -> bool:
+            return db.scalar(select(ChatMessage.id).where(
+                ChatMessage.conversation_id == conversation_id, ChatMessage.role == "user",
+                ChatMessage.conversation_sequence > through,
+                ChatMessage.created_at < until.astimezone(timezone.utc).replace(tzinfo=None),  # kept without a zone
+            ).limit(1)) is not None
+
+        end = _end(db, user_id, here, int(read) + 1, again)
+        if ready(waiting, last, now, ended=end is not None and now >= end[1],
+                 elsewhere=_elsewhere(db, user_id, here, last)):
+            newest_sequence = min(newest_sequence, int(end[0])) if end else newest_sequence
             out.append(MemoryWrite(
                 user_id=user_id, conversation_id=conversation_id, from_sequence=int(read) + 1,
                 through_sequence=min(newest_sequence, int(read) + STRETCH_MAX), step=HAPPENED))
@@ -111,9 +160,20 @@ def due_phone(db: Session, now: datetime) -> list[MemoryWrite]:
             claimed = {str(e) for events, _ in claims for e in events or ()}
             waiting = sorted((e for e in phone_review.entries(client, user, conversation) if e["event"] not in claimed),
                              key=lambda e: e.get("seq") or 0)
-            if not waiting or not ready(len(waiting), datetime.fromtimestamp(last, timezone.utc), now):
+            if not waiting:
                 continue
-            waiting = waiting[:STRETCH_MAX]
+            at = datetime.fromtimestamp(last, timezone.utc)
+            here = MindEvaluation.phone_conversation_id.is_not_distinct_from(conversation)
+
+            def again(through: float, until: datetime, waiting=waiting) -> bool:
+                # The owner's side there holds her own replies' echoes too: only someone else's words count.
+                return any(through < (e.get("seq") or 0) < until.timestamp() and not e.get("owner") for e in waiting)
+
+            end = _end(db, uuid.UUID(user), here, waiting[0].get("seq") or 0, again)
+            if not ready(len(waiting), at, now, ended=end is not None and now >= end[1],
+                         elsewhere=_elsewhere(db, uuid.UUID(user), here, at)):
+                continue
+            waiting = [e for e in waiting if end is None or (e.get("seq") or 0) <= end[0]][:STRETCH_MAX]
             out.append(MemoryWrite(
                 user_id=uuid.UUID(user), phone_conversation_id=conversation, events=[e["event"] for e in waiting],
                 from_seq=float(waiting[0].get("seq") or 0), through_seq=float(waiting[-1].get("seq") or 0),
