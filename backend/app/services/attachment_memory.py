@@ -29,10 +29,10 @@ READS_MAX = 10  # reads linked from one exchange (a reply's reads are bounded an
 SHOWN_MAX = 5  # file reads named per fact when it's read back
 
 
-def link_reads(db: Session, user_id: uuid.UUID, message_id: uuid.UUID | None, fact_ids: Iterable[uuid.UUID]) -> int:
+def link_reads(db: Session, user_id: uuid.UUID, message_id: uuid.UUID | None, line_ids: Iterable[uuid.UUID]) -> int:
     """Link each fact kept from the exchange answering ``message_id`` to her file reads in it (in the caller's
     transaction). Returns how many reads were found. Never fails the caller: memory stands without the link."""
-    facts = list(dict.fromkeys(fact_ids))
+    facts = list(dict.fromkeys(line_ids))
     if message_id is None or not facts:
         return 0
     from app.services import memory_manager
@@ -43,9 +43,9 @@ def link_reads(db: Session, user_id: uuid.UUID, message_id: uuid.UUID | None, fa
                 Observation.user_id == user_id, Observation.message_id == message_id, Observation.kind == KIND)
                 .order_by(Observation.id).limit(READS_MAX)))
             for read_id in reads:
-                for fact_id in facts:
+                for line_id in facts:
                     memory_manager.link_target(db, user_id, role=ROLE,
-                                               source=memory_manager.Source("observation", read_id), fact_id=fact_id)
+                                               source=memory_manager.Source("observation", read_id), line_id=line_id)
         return len(reads)
     except Exception:  # noqa: BLE001 - a fact is kept whether or not its file link is
         log.exception("attachment memory: linking file reads for message %s failed", message_id)
@@ -87,15 +87,15 @@ def _file_state(user_id: uuid.UUID, asset_id: str, cache: dict[str, str | None])
     return cache[asset_id]
 
 
-def sources(db: Session, fact_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, list[FileSource]]:
+def sources(db: Session, line_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, list[FileSource]]:
     """The file reads each fact was learned in, as lines, by fact id. Facts with none are left out. A deleted file
     is said to be deleted; nothing here raises for a missing file."""
-    ids = list(dict.fromkeys(fact_ids))
+    ids = list(dict.fromkeys(line_ids))
     if not ids:
         return {}
-    rows = db.execute(select(MemoryEvidence.fact_id, Observation).join(
+    rows = db.execute(select(MemoryEvidence.line_id, Observation).join(
         Observation, Observation.id == MemoryEvidence.observation_id).where(
-        MemoryEvidence.fact_id.in_(ids), MemoryEvidence.role == ROLE, Observation.kind == KIND,
+        MemoryEvidence.line_id.in_(ids), MemoryEvidence.role == ROLE, Observation.kind == KIND,
         Observation.user_id == MemoryEvidence.user_id).order_by(Observation.id)).all()
     out: dict[uuid.UUID, list[FileSource]] = {}
     seen: dict[uuid.UUID, set[str]] = {}

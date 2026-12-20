@@ -6,13 +6,13 @@ app/ai/conversation_review.py).
   about one person, caps per person), a check model reads every new or rewritten note against the one written
   policy (fails closed), and the notes, the watch lines and the ``conversation_reviews`` row change in one
   transaction. A phone row holds no message text.
-- **Per person.** Notes on surface ``conversation``, place = the person's row in the people table. Watch lines in
+- **Per person.** Notes are the understanding part of that person's page (services/pages.py). Watch lines in
   ``person_watch``, replaced only for the people a review covered and only for those she talks with there (the
   owner, and anyone she has written to in that chat). Past reviews read by person (``people`` overlap).
 - **Her questions** become thoughts of hers (``mind_thoughts``, trigger ``look_back``) handed to memory as a hard
   thought's are (``thought_concluded``), with who they're about (and, for someone on the phone, their conversation):
   services/thought_memory.py keeps them as that person's, services/open_questions.py may bring one up.
-- **What she reads** (``for_turn``: the owner's notes and watch lines; ``note_lines`` / ``watch_lines``: anyone's).
+- **What she reads** (``for_turn``: the owner's page and watch lines; ``note_lines`` / ``watch_lines``: anyone's).
 - Trace: ``var/conversation_reviews.jsonl`` (``source``; for the phone counts and changes, never the messages).
 """
 from __future__ import annotations
@@ -31,14 +31,13 @@ from sqlalchemy.orm import Session
 
 from app.ai import conversation_review as C
 from app.core.config import get_settings
-from app.db.models import (ConversationReview, MindEvaluation, MindThought, PersonWatch, PracticeNote, User,
+from app.db.models import (ConversationReview, MindEvaluation, MindThought, PageLine, PersonWatch, User,
                            WorkingItem)
 from app.db.session import SessionLocal
 
 log = logging.getLogger(__name__)
 
 TRACE_PATH = "var/conversation_reviews.jsonl"
-HISTORY_KEPT = 5
 OPEN_QUESTIONS_SHOWN = 20
 
 
@@ -110,7 +109,7 @@ def _linked(db: Session, user_id: uuid.UUID, entity: uuid.UUID) -> set[uuid.UUID
 def _fill(db: Session, user_id: uuid.UUID, stretch: C.Stretch) -> None:
     """Her notes on the people here (and everyone linked to them: read only), her past looks back at conversations
     with them, their watch lines and her open questions about them."""
-    from app.services import people
+    from app.services import pages, people
 
     if stretch.owner is not None:
         people.owner_entity(db, user_id)  # their row in the people table, made on first need
@@ -121,8 +120,8 @@ def _fill(db: Session, user_id: uuid.UUID, stretch: C.Stretch) -> None:
             label_of.setdefault(e, label)
     # Each person's own notes under their own label, even when two here are linked: each one's caps are their own.
     label_of.update({uuid.UUID(e): label for label, e in stretch.people.items()})
-    stretch.notes = [_view(r, about=label_of.get(r.person_id), linked=r.person_id not in own)
-                     for r in people.note_rows(db, user_id, set(label_of), C.KINDS)]
+    stretch.notes = [_view(r, about=label_of.get(r.entity_id), linked=r.entity_id not in own)
+                     for r in pages.notes(db, user_id, set(label_of), C.KINDS)]
     stretch.past = _past(db, user_id, own)
     for label, entity in stretch.people.items():
         if label not in stretch.close:
@@ -131,9 +130,12 @@ def _fill(db: Session, user_id: uuid.UUID, stretch: C.Stretch) -> None:
         stretch.open_questions[label] = _open_questions(db, user_id, _linked(db, user_id, uuid.UUID(entity)))
 
 
-def _view(row: PracticeNote, *, about: str | None = None, linked: bool = False) -> C.Note:
-    return C.Note(id=str(row.id), kind=row.kind, status=row.status, text=row.text, source=row.source,
-                  pinned=row.pinned, evidence=row.evidence, revision=row.revision, history=list(row.history or []),
+def _view(row: PageLine, *, about: str | None = None, linked: bool = False) -> C.Note:
+    return C.Note(id=str(row.id), kind=row.kind, status=row.status, text=row.content,
+                  source="user" if row.source == "user" else "practice", pinned=row.pinned, evidence=row.evidence,
+                  revision=row.revision,
+                  history=[{"text": h["content"], "status": h.get("status"), "at": (h.get("replaced_at") or "")[:10]}
+                           for h in row.history or []],
                   updated=row.updated_at.date().isoformat() if row.updated_at else None, about=about, linked=linked)
 
 
@@ -230,27 +232,34 @@ def _passing(kept: list[C.Checked], policy, names: dict[str, str] | None = None)
 
 
 def _apply_notes(db: Session, user_id: uuid.UUID, kept: list[C.Checked], stretch: C.Stretch,
-                 rows: dict[str, PracticeNote]) -> list[dict]:
-    """Keep what passed: a new note on surface ``conversation``, place = the person's row in the people table."""
+                 rows: dict[str, PageLine]) -> list[dict]:
+    """Keep what passed: understanding on that person's page, each line with the messages it rests on and who sent
+    them (so erasing someone takes what she understood only from their words)."""
+    from app.services import pages
+
+    refs = stretch.refs()
+
+    def sender(line: C.Line) -> uuid.UUID | None:
+        label = (line.name or "").rpartition("(")[2].rstrip(")")
+        return uuid.UUID(stretch.people[label]) if line.who == "they" and label in stretch.people else None
+
     changed = []
     for c in kept:
+        cited = [refs[r] for r in c.refs if r in refs]
+        sources = [pages.cited(line.source, sender(line)) for line in cited if line.source]
+        said_at = max((_aware(line.said_at) for line in cited if line.said_at), default=None)
         if c.action == "create":
-            entity = stretch.people[c.about]
-            row = PracticeNote(user_id=user_id, surface=C.SURFACE, place=entity, person_id=uuid.UUID(entity),
-                               kind=c.kind, status=c.status, source="practice", text=c.text,
-                               evidence=c.evidence or None)
-            db.add(row)
-            db.flush()
-            note = str(row.id)
+            note = str(pages.add_note(db, user_id, entity_id=uuid.UUID(stretch.people[c.about]), kind=c.kind,
+                                      status=c.status, text=c.text, evidence=c.evidence, sources=sources,
+                                      said_at=said_at).id)
         elif c.action == "rewrite":
-            row = rows[c.note]
-            row.history = ([{"text": row.text, "status": row.status, "at": _now().date().isoformat()}]
-                           + list(row.history or []))[:HISTORY_KEPT]
-            row.text, row.status, row.evidence = c.text, c.status, c.evidence or row.evidence
-            row.revision += 1
+            if not pages.rewrite_note(db, rows[c.note], status=c.status, text=c.text, evidence=c.evidence,
+                                      sources=sources, said_at=said_at):
+                continue
             note = c.note
         else:
-            db.delete(rows.pop(c.note))
+            if not pages.remove_note(db, rows.pop(c.note)):
+                continue
             note = c.note
         changed.append({"action": c.action, "note": note, "kind": c.kind, "status": c.status, "text": c.text,
                         "evidence": c.evidence, "about": stretch.people.get(c.about or "")})
@@ -334,8 +343,8 @@ def review(db: Session, row: ConversationReview, stretch: C.Stretch, *, judge=No
         result = result.model_copy(update={k: keep(getattr(result, k)) for k in ("summary", "reading",
                                                                                   "looking_back")})
         kept = [dataclasses.replace(c, text=keep(c.text), evidence=keep(c.evidence)) for c in kept]
-    from app.services import people
-    rows = {str(r.id): r for r in people.note_rows(
+    from app.services import pages, people
+    rows = {str(r.id): r for r in pages.notes(
         db, row.user_id, {e for p in own for e in _linked(db, row.user_id, p)}, C.KINDS)}
     kept, linked = people.own_changes(kept, rows, set(own))
     kept, refused = _passing(kept, policy or _policy, stretch.names)
@@ -390,12 +399,12 @@ def phone_trace(base: dict, record: dict) -> dict:
 def note_lines(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID | None) -> list[str]:
     """Her notes on one person (with everyone linked to them; for anyone but the owner, never through the owner's
     side), as she reads them where that person is concerned."""
-    from app.services import people
+    from app.services import pages
 
     if entity_id is None:
         return []
-    rows = people.note_rows(db, user_id, _linked(db, user_id, entity_id), C.KINDS)
-    return [C.note_line(C.Note(str(r.id), r.kind, r.status, r.text, source=r.source))[2:] for r in rows]
+    rows = pages.notes(db, user_id, _linked(db, user_id, entity_id), C.KINDS)
+    return [C.note_line(_view(r))[2:] for r in rows]
 
 
 def watch_lines(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID | None) -> list[str]:
@@ -410,13 +419,25 @@ def reviews_of(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, limit: 
         .order_by(ConversationReview.created_at.desc()).limit(limit)))
 
 
+def shown_lines(db: Session, user_id: uuid.UUID) -> frozenset[uuid.UUID]:
+    """The lines ``for_turn`` puts in her standing prompt."""
+    from app.services import pages
+
+    them = _linked(db, user_id, user_id)
+    return frozenset(line.id for line in [*pages.basics(db, user_id, them), *pages.notes(db, user_id, them, C.KINDS)])
+
+
 def for_turn(user_id: uuid.UUID) -> tuple[str | None, str | None]:
-    """(her notes on the owner for the standing prompt, the owner's watch lines for this turn's moment)."""
-    from app.services import people
+    """(the owner's page for the standing prompt: their basics, then what she understands of them; the owner's watch
+    lines for this turn's moment)."""
+    from app.services import pages
 
     with SessionLocal() as db:
-        notes = [_view(r) for r in people.note_rows(db, user_id, _linked(db, user_id, user_id), C.KINDS)]
-        return C.notes_text(notes), C.watch_text(current_watch(db, user_id))
+        them = _linked(db, user_id, user_id)
+        shown = pages.basics(db, user_id, them)
+        basics = C.basics_text([pages.text(db, line) for line in shown], pages.count(db, user_id, them) - len(shown))
+        notes = C.notes_text([_view(r) for r in pages.notes(db, user_id, them, C.KINDS)])
+        return "\n\n".join(p for p in (basics, notes) if p) or None, C.watch_text(current_watch(db, user_id))
 
 
 def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> None:

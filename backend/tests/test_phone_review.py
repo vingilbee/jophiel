@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 from app.ai import conversation_review as C
 from app.db.models import (ConversationReview, Conversation, MemoryEntity, MemoryWrite, PersonWatch, PhoneOutbound, PhonePerson,
-                           PracticeNote, WorkingItem)
+                           PageLine, WorkingItem)
 from app.services import (chat_look_back, conversation_review as review, people, phone_people, phone_relationships,
                           phone_review)
 from db_support import db_env, database  # noqa: F401
@@ -56,7 +56,7 @@ def entity(env, name: str):
 
 def notes(env):
     with env.db() as db:
-        return db.scalars(select(PracticeNote).where(PracticeNote.kind.in_(("talk", "person")))).all()
+        return db.scalars(select(PageLine).where(PageLine.part == "understanding")).all()
 
 
 def test_every_chat_she_sees_waits_on_a_trail_then_is_reviewed_once(trail):
@@ -81,11 +81,10 @@ def test_every_chat_she_sees_waits_on_a_trail_then_is_reviewed_once(trail):
     assert trail.bus.hlen(phone_review._trail_key(trail.user, "c_band")) == 3  # tombstones: never taken twice
     assert review_once(now=later(), judge=judge, policy=keep_all) is False  # reviewed once
     rina = entity(trail, "Rina")
-    kept = {n.text: n for n in notes(trail)}
-    assert (kept["Rina offers to bring food for plans."].surface,
-            kept["Rina offers to bring food for plans."].place) == ("conversation", str(rina))
+    kept = {n.content: n for n in notes(trail)}
+    assert kept["Rina offers to bring food for plans."].entity_id == rina
     # The owner's note from a group stretch is theirs, read with the app chat's notes.
-    assert kept["They settle plans in one line."].person_id == trail.user
+    assert kept["They settle plans in one line."].entity_id == trail.user
     assert "They settle plans in one line." in review.for_turn(trail.user)[0]
     assert "I never wrote to Budi." not in kept  # no talk note where she didn't write
     with trail.db() as db:
@@ -131,7 +130,7 @@ def test_a_phone_review_keeps_no_message_text_anywhere_it_writes(trail, monkeypa
         row = db.scalar(select(ConversationReview))
         theo = entity(trail, "Theo")
         written = [row.summary, row.looking_back, row.changes, row.watch, row.questions,
-                   [(n.text, n.evidence) for n in notes(trail)], db.get(PersonWatch, (trail.user, theo)).lines,
+                   [(n.content, n.evidence) for n in notes(trail)], db.get(PersonWatch, (trail.user, theo)).lines,
                    [(t.text, t.question, t.thinking) for t in db.scalars(select(MindThought))]]
         kept = " ".join(str(v) for v in written)
         assert "pineapple" not in kept and "my code is 4812" not in kept
@@ -200,7 +199,7 @@ def test_a_chat_where_only_the_owner_wrote_is_still_about_them(trail):
     assert review_once(now=later(), judge=judge, policy=keep_all)
     assert "user = " in seen["text"] and "(user): remember milk" in seen["text"]
     [note] = notes(trail)
-    assert note.person_id == trail.user  # about the owner, read with the app chat's notes
+    assert note.entity_id == trail.user  # about the owner, read with the app chat's notes
     with trail.db() as db:
         assert db.scalar(select(ConversationReview)).people == [trail.user]
 

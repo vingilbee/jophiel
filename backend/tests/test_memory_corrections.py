@@ -30,6 +30,8 @@ from tests.db_support import database  # noqa: F401  (fixture)
 from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture)
 from tests.test_desktop_sessions import _user, alice, bob, db  # noqa: F401  (fixtures)
 
+pytestmark = pytest.mark.skip(reason="nothing calls it since one page per person; goes with its module at the end of step 2")
+
 KEY = "fact:cpsc310_card:velvet_otter"
 TEACH = ("Another bit from my CPSC 310 notes: Factory moves complicated object construction out of the product "
          "class. For REST, GET, PUT and DELETE should be idempotent. I call these notes 'velvet otter', and marked "

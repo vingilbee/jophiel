@@ -33,13 +33,13 @@ from app.ai.recall.contracts import (
 from app.core.config import get_settings
 from app.db.models import ChatMessage, MemoryManagerState, RecallReceipt, RecallReference
 from app.db.session import SessionLocal
-from app.services import heard, memory_forget, recall
+from app.services import heard, recall
 
 log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "recall-receipt-v1"
 BUNDLE_VERSION = "evidence-bundle-v1"  # the reply's sectioned evidence (recall.render_bundle)
-_TARGET = {"fact": "fact_id", "episode": "episode_id", "event": "event_id", "item": "item_id", "message": "message_id"}
+_TARGET = {"line": "line_id", "episode": "episode_id", "event": "event_id", "item": "item_id", "message": "message_id"}
 
 
 @dataclass
@@ -65,6 +65,7 @@ class TurnRecall:
     bundle_id: uuid.UUID = field(default_factory=uuid.uuid4)
     consumers: dict[str, dict] = field(default_factory=dict)
     user_message_id: uuid.UUID | None = None  # the message being answered: never a transcript search hit
+    skip_lines: frozenset[uuid.UUID] = frozenset()  # the owner's page as her prompt shows it: never found twice
 
     def supply(self, records: list[MemoryRecord]) -> None:
         for record in records:
@@ -110,7 +111,7 @@ def _prior(db: Session, user_id: uuid.UUID, conversation_id: uuid.UUID,
                                                     RecallReceipt.user_id == user_id))
     if receipt is None:
         return [], None, 0
-    rows = list(db.scalars(select(RecallReference).where(RecallReference.receipt_id == receipt.id)
+    rows = list(db.scalars(select(RecallReference).where(RecallReference.fact_id.is_(None), RecallReference.receipt_id == receipt.id)
                            .order_by(RecallReference.id)))
     heard_upto = heard.heard_cut(answer.content or "", answer.heard_chars)
     referenced = [r for r in rows if r.relation == "referenced" and r.span_end is not None and r.span_end <= heard_upto]
@@ -151,36 +152,39 @@ def _ref_of(row: RecallReference) -> MemoryRef:
 
 
 def for_reply(user_id: uuid.UUID, conversation_id: uuid.UUID | None, user_message_id: uuid.UUID | None,
-              query: str, zone: str | None, *, skip_focus_items: bool = True) -> TurnRecall:
-    """One reply's automatic recall. Never raises: a failure is a ``failed`` result she's told about."""
+              query: str, zone: str | None, *, skip_focus_items: bool = True, page_shown: bool = False) -> TurnRecall:
+    """One reply's automatic recall. ``page_shown``: her prompt carries the owner's page. Never raises: a failure is a ``failed`` result she's told about."""
     now = datetime.now(timezone.utc)
     zone = zone or "UTC"
+    shown: frozenset[uuid.UUID] = frozenset()
     try:
         with SessionLocal() as db:
+            if page_shown:
+                from app.services import conversation_review
+
+                shown = conversation_review.shown_lines(db, user_id)
             focus = _focus(db, user_id)
             refs, note = (prior_references(db, user_id, conversation_id, user_message_id)
                           if conversation_id else ([], None))
             req = RecallRequest(user_id=user_id, query=(query or "")[:2000], purpose="reply", now=now, zone=zone,
                                 conversation_id=conversation_id, focus_context_id=focus, prior_refs=tuple(refs),
-                                kinds=KINDS, limit=get_settings().recall_auto_limit,
+                                kinds=KINDS, limit=get_settings().recall_auto_limit, skip_lines=shown,
                                 skip_open_items_of=focus if skip_focus_items else None)
             result = recall.search(db, req)
-            forgetting = memory_forget.status_note(db, user_id)
             db.commit()
     except RecallInvalid as exc:
         log.warning("recall: reply request invalid: %s", exc)
-        result, note, forgetting = RecallResult.failed("invalid_request"), None, None
+        result, note = RecallResult.failed("invalid_request"), None
     except Exception:  # noqa: BLE001 - a broken recall is said as such, never as "nothing recorded"
         log.exception("recall: reply recall failed")
-        result, note, forgetting = RecallResult.failed("search_failed"), None, None
+        result, note = RecallResult.failed("search_failed"), None
     rendered = recall.render_bundle(result, now=now, zone=zone)
     if note:
         rendered += f"\n(About \"from your last answer\": {note}.)"
-    if forgetting:
-        rendered += f"\n{forgetting}"
     turn = TurnRecall(user_id, conversation_id, zone, now, None, result, rendered,
                       recall.render_legacy(result), prior_note=note,
-                      tool_budget=get_settings().recall_tool_calls_per_reply, user_message_id=user_message_id)
+                      tool_budget=get_settings().recall_tool_calls_per_reply, user_message_id=user_message_id,
+                      skip_lines=shown)
     turn.supply(result.records)
     return turn
 
@@ -371,7 +375,7 @@ def associate(receipt_id: int, *, ask=None) -> str:
         if receipt is None or receipt.association_status != "pending":
             return receipt.association_status if receipt else "gone"
         message = db.get(ChatMessage, receipt.assistant_message_id)
-        rows = list(db.scalars(select(RecallReference).where(RecallReference.receipt_id == receipt.id,
+        rows = list(db.scalars(select(RecallReference).where(RecallReference.fact_id.is_(None), RecallReference.receipt_id == receipt.id,
                                                               RecallReference.relation == "supplied")))
         records = {}
         for row in rows:
@@ -433,7 +437,7 @@ def inspect(db: Session, user_id: uuid.UUID, limit: int = 10) -> dict:
                                .order_by(RecallReceipt.created_at.desc()).limit(limit)))
     out = []
     for receipt in receipts:
-        rows = list(db.scalars(select(RecallReference).where(RecallReference.receipt_id == receipt.id)))
+        rows = list(db.scalars(select(RecallReference).where(RecallReference.fact_id.is_(None), RecallReference.receipt_id == receipt.id)))
         out.append((receipt, {"supplied": [str(_ref_of(r)) for r in rows if r.relation == "supplied"],
                               "referenced": [str(_ref_of(r)) for r in rows if r.relation == "referenced"],
                               "histories": _histories(db, receipt.id)}))
@@ -450,7 +454,7 @@ def _histories(db: Session, receipt_id: int) -> list[dict]:
         for source in db.scalars(select(RecallReconstructionSource).where(
                 RecallReconstructionSource.reconstruction_id == row.id).order_by(RecallReconstructionSource.id)):
             target = next(f"{column.removesuffix('_id')}:{getattr(source, column)}" for column in (
-                "fact_id", "episode_id", "event_id", "item_id", "message_id", "observation_id", "experience_id",
+                "line_id", "fact_id", "episode_id", "event_id", "item_id", "message_id", "observation_id", "experience_id",
                 "session_event_id", "thought_id") if getattr(source, column) is not None)
             sources.append({"label": source.label, "source": target, "speaker": source.speaker,
                             "cited": source.cited, "in_scope": source.in_scope, "depth": source.depth,

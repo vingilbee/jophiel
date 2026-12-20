@@ -92,3 +92,22 @@ def create_conversation(db, user: User, *, conversation_id: uuid.UUID | None = N
     db.commit()
     return conversation
 
+
+
+def note_line(user_id, entity_id, text: str, *, kind: str = "person", status: str = "to_try", **values):
+    """A line of her understanding on someone's page."""
+    from app.db.models import PageLine
+
+    return PageLine(id=uuid.uuid4(), user_id=user_id, entity_id=entity_id, part="understanding", kind=kind,
+                    status=status, content=text, **values)
+
+
+def fact_line(*, source_message_id=None, source_conversation_id=None, status: str | None = None, **values):
+    """A basics line on someone's page (the owner's unless ``entity_id`` says), as a test writes it."""
+    from app.db.models import PageLine
+
+    if source_message_id is not None:
+        values.setdefault("sources", [{"app": str(source_message_id)}])
+    values = {"part": "basics", "status": "known" if status in (None, "active") else status, "importance": 0.5, "confidence": 1.0,
+              "id": uuid.uuid4(), **values}
+    return PageLine(**values)

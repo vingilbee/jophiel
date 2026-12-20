@@ -1,8 +1,8 @@
 """Recall by who comes up (PLAN_PEOPLE_P3.md, Q14/Q15).
 
 Shown up front in her moment: the person she's with (on the phone the newest sender: services/mind_phone_scope.py;
-in the app chat the owner, whose memories recall already brings) and anyone named in what was just said, with what
-she remembers of them and her notes on them. Everyone else comes by search. In a group, members she has no reason to
+in the app chat the owner, whose memories recall already brings) and anyone named in what was just said, with their
+page: the basics (fewer for someone only named) and all her understanding of them. Everyone else comes by search. In a group, members she has no reason to
 think of are names only (the conversation lists them; nothing of theirs is put in front of her).
 
 Who is named is a lookup of the names she already keeps for people (their name, earlier names, a phone display
@@ -18,13 +18,12 @@ import uuid
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.db.models import EpisodicMemory, MemoryEntity, PhonePerson, SemanticMemory
+from app.db.models import EpisodicMemory, MemoryEntity, PhonePerson
 
 log = logging.getLogger(__name__)
 
 NAMED_SHOWN = 4  # people named in one moment, at most
-MEMORIES_SHOWN = 8  # per person
-NOTES_SHOWN = 6  # per person
+HAPPENED_SHOWN = 5  # per person: what happened with them, or that they told her of, newest first
 TEXT_CHARS = 240
 
 
@@ -62,41 +61,41 @@ def named_in(db: Session, user_id: uuid.UUID, text: str, *, besides: set[uuid.UU
     return found
 
 
-def memories(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID], *,
-             limit: int = MEMORIES_SHOWN) -> list[str]:
-    """What she remembers about these people (a ``linked`` set) or that they told her: active, not let go, most
-    important and newest first. Memories always shown with them are read elsewhere (``shown_always``)."""
+def memories(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID], *, limit: int | None = None,
+             asked: bool = True) -> list[str]:
+    """What she keeps in mind about these people (a ``linked`` set): the basics of their page (services/pages.py), and
+    the newest things that happened with them or that they told her of. ``asked`` False leaves out what they asked of
+    her, when it's shown on its own."""
+    from app.services import pages
+
     if not entity_ids:
         return []
+    lines = [pages.text(db, line) for line in pages.basics(db, user_id, entity_ids, limit=limit or pages.SHOWN)
+             if asked or not line.always_shown]
     ids = list(entity_ids)
-    rows: list[tuple[float, float, str]] = []
-    for model, text_of in ((SemanticMemory, lambda r: r.content), (EpisodicMemory, lambda r: r.summary)):
-        query = select(model).where(model.user_id == user_id, model.status == "active", model.let_go_at.is_(None),
-                                    or_(model.entity_id.in_(ids), model.told_by_entity_id.in_(ids)))
-        if model is SemanticMemory:
-            query = query.where(SemanticMemory.always_shown.is_(False))
-        for r in db.scalars(query.order_by(model.created_at.desc()).limit(limit * 3)):
-            rows.append((float(r.importance or 0.5), r.created_at.timestamp(), _clean(text_of(r))))
-    rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
-    return [text for _, _, text in rows[:limit]]
+    happened = db.scalars(select(EpisodicMemory).where(
+        EpisodicMemory.user_id == user_id, EpisodicMemory.status == "active", EpisodicMemory.let_go_at.is_(None),
+        or_(EpisodicMemory.entity_id.in_(ids), EpisodicMemory.told_by_entity_id.in_(ids)))
+        .order_by(EpisodicMemory.event_at.desc()).limit(HAPPENED_SHOWN))
+    return [_clean(text, 400) for text in lines] + [f"{e.event_at:%d %b %Y}: {_clean(e.summary)}" for e in happened]
 
 
-def notes(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID], *, limit: int = NOTES_SHOWN) -> list[str]:
-    """Her talk / person notes on these people (from looking back over conversations with them)."""
-    from app.services import people
+def notes(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID]) -> list[str]:
+    """Her understanding of these people (from looking back over conversations with them), all of it."""
+    from app.services import pages
 
-    return [_clean(n.text, 300) for n in people.note_rows(db, user_id, entity_ids, ("person", "talk"))
-            if n.status != "removed"][:limit]
+    return [_clean(n.content, 300) for n in pages.notes(db, user_id, entity_ids, ("person", "talk"))]
 
 
 def about(db: Session, user_id: uuid.UUID, entity: MemoryEntity, *, with_notes: bool = True) -> list[str]:
     """One person, as she reads them when they come up: who they are, what she remembers, her notes."""
-    from app.services import memory_entities, people
+    from app.services import memory_entities, pages, people
 
     linked = people.linked(db, user_id, entity.id)
     linked.discard(user_id)
     lines = [f"- {memory_entities.label(entity)}"]
-    lines += [f"  - {m}" for m in memories(db, user_id, linked)] or ["  - You remember nothing about them yet."]
+    lines += [f"  - {m}" for m in memories(db, user_id, linked, limit=pages.NAMED_SHOWN)] \
+        or ["  - You remember nothing about them yet."]
     if with_notes:
         found = notes(db, user_id, linked)
         if found:

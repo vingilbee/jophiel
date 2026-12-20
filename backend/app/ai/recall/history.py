@@ -46,7 +46,7 @@ SOURCE_KINDS = ("message", "observation", "experience", "session_event", "though
 
 @dataclass(frozen=True)
 class NodeRef:
-    """A memory (fact, episode, event, item) or a source row (message, observation, ...)."""
+    """A memory (line, episode, event, item) or a source row (message, observation, ...)."""
 
     kind: str
     id: str
@@ -56,7 +56,7 @@ class NodeRef:
 
     @property
     def is_memory(self) -> bool:
-        return self.kind in ("fact", "episode", "event", "item")
+        return self.kind in ("line", "episode", "event", "item")
 
     def memory_ref(self) -> MemoryRef:
         return MemoryRef(self.kind, self.id)  # type: ignore[arg-type]

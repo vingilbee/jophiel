@@ -38,7 +38,7 @@ from app.services import recall, recall_expand
 log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "recall-history-v1"
-_TARGET = {"fact": "fact_id", "episode": "episode_id", "event": "event_id", "item": "item_id",
+_TARGET = {"line": "line_id", "episode": "episode_id", "event": "event_id", "item": "item_id",
            "message": "message_id", "observation": "observation_id", "experience": "experience_id",
            "session_event": "session_event_id", "thought": "thought_id"}
 _INT_TARGETS = ("event", "observation", "experience", "session_event")

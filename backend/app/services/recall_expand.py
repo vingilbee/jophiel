@@ -34,7 +34,7 @@ from app.ai.recall.contracts import MemoryRecord, RecallRequest
 from app.ai.recall.history import Expansion, NodeRef, Passage
 from app.db.models import (
     ChatMessage, Conversation, DesktopSession, DesktopSessionEvent, EpisodicMemory, GameExperience, MemoryEvent,
-    MemoryEvidence, MindThought, Observation, SemanticMemory, WorkingItem,
+    MemoryEvidence, MindThought, Observation, PageLine, WorkingItem,
 )
 from app.services import recall
 
@@ -179,17 +179,11 @@ def _step(walk: _Walk, frontier: list[NodeRef], depth: int) -> list[NodeRef]:
         for event_id, item_id in walk.rows(select(MemoryEvent.id, MemoryEvent.item_id).where(
                 MemoryEvent.user_id == db_user, MemoryEvent.item_id.in_(items)).order_by(MemoryEvent.id)):
             found_from_source.append((NodeRef("event", str(event_id)), "about", NodeRef("item", str(item_id))))
-    facts = [uuid.UUID(i) for i in by_kind.get("fact", [])]
-    if facts:
-        for fact in walk.scalars(select(SemanticMemory).where(SemanticMemory.user_id == db_user,
-                                                              SemanticMemory.id.in_(facts))):
-            node = NodeRef("fact", str(fact.id))
-            if fact.source_message_id:
-                found_from_memory.append((node, "origin", NodeRef("message", str(fact.source_message_id))))
-            for old in (fact.metadata_ or {}).get("history") or []:
-                for key, role in (("source_message_id", "origin"), ("replaced_by_message_id", "correction")):
-                    if _uuid(old.get(key)):
-                        found_from_memory.append((node, role, NodeRef("message", old[key])))
+    lines = [uuid.UUID(i) for i in by_kind.get("line", [])]
+    if lines:
+        for line in walk.scalars(select(PageLine).where(PageLine.user_id == db_user, PageLine.id.in_(lines))):
+            found_from_memory += [(NodeRef("line", str(line.id)), role, NodeRef("message", m))
+                                  for role, m in _line_messages(line)]
     episodes = [uuid.UUID(i) for i in by_kind.get("episode", [])]
     if episodes:
         for episode in walk.scalars(select(EpisodicMemory).where(EpisodicMemory.user_id == db_user,
@@ -212,20 +206,13 @@ def _step(walk: _Walk, frontier: list[NodeRef], depth: int) -> list[NodeRef]:
             found_from_source.append((_target(link), link.role, _source(link)))
     messages = sources.get("message", [])
     if messages:
-        ids = [uuid.UUID(i) for i in messages]
-        for fact in walk.scalars(select(SemanticMemory).where(
-                SemanticMemory.user_id == db_user, SemanticMemory.status != "deleted",
-                SemanticMemory.source_message_id.in_(ids)).order_by(SemanticMemory.created_at)):
-            found_from_source.append((NodeRef("fact", str(fact.id)), "origin",
-                                      NodeRef("message", str(fact.source_message_id))))
-        history = [SemanticMemory.metadata_["history"].contains([{key: m}])
-                   for m in messages for key in ("source_message_id", "replaced_by_message_id")]
-        for fact in walk.scalars(select(SemanticMemory).where(
-                SemanticMemory.user_id == db_user, SemanticMemory.status != "deleted", or_(*history))):
-            for old in (fact.metadata_ or {}).get("history") or []:
-                for key, role in (("source_message_id", "origin"), ("replaced_by_message_id", "correction")):
-                    if old.get(key) in messages:
-                        found_from_source.append((NodeRef("fact", str(fact.id)), role, NodeRef("message", old[key])))
+        for line in walk.scalars(select(PageLine).where(PageLine.user_id == db_user, or_(
+                *[PageLine.sources.contains([{"app": m}]) for m in messages],
+                *[PageLine.history.contains([{"sources": [{"app": m}]}]) for m in messages],
+                *[PageLine.history.contains([{"by_source": {"app": m}}]) for m in messages]))
+                .order_by(PageLine.created_at)):
+            found_from_source += [(NodeRef("line", str(line.id)), role, NodeRef("message", m))
+                                  for role, m in _line_messages(line) if m in messages]
         for episode in walk.scalars(select(EpisodicMemory).where(
                 EpisodicMemory.user_id == db_user,
                 or_(*[EpisodicMemory.source_message_ids.contains([m]) for m in messages]))):
@@ -237,6 +224,16 @@ def _step(walk: _Walk, frontier: list[NodeRef], depth: int) -> list[NodeRef]:
     if walk.stop == "exhausted":
         new += walk.reach(found_from_source, depth, from_source=True)
     return new
+
+
+def _line_messages(line: PageLine) -> list[tuple[str, str]]:
+    """The app messages a line rests on, as it stands and behind its earlier wordings, each once."""
+    found = [("origin", s.get("app")) for s in line.sources or []]
+    for old in line.history or []:
+        found += [("origin", s.get("app")) for s in old.get("sources") or []]
+        found.append(("correction" if old.get("reason") in ("correction", "settled") else "origin",
+                      (old.get("by_source") or {}).get("app")))
+    return list(dict.fromkeys((role, str(m)) for role, m in found if _uuid(m)))
 
 
 def _target(link: MemoryEvidence) -> NodeRef:
@@ -298,13 +295,12 @@ def _passages(walk: _Walk, seeds: list[MemoryRecord], scope: set[uuid.UUID] | No
         rows = walk.scalars(select(WorkingItem).where(WorkingItem.user_id == user_id,
                                                       WorkingItem.id.in_([uuid.UUID(i) for i in by_kind["item"]])))
         records += [recall._item_record(row, search) for row in rows]
-    facts: dict[str, SemanticMemory] = {}
-    if by_kind.get("fact"):
-        for row in walk.scalars(select(SemanticMemory).where(
-                SemanticMemory.user_id == user_id, SemanticMemory.status != "deleted",
-                SemanticMemory.id.in_([uuid.UUID(i) for i in by_kind["fact"]]))):
-            facts[str(row.id)] = row
-            records.append(recall._fact_record(row))
+    lines: dict[str, PageLine] = {}
+    if by_kind.get("line"):
+        for row in walk.scalars(select(PageLine).where(
+                PageLine.user_id == user_id, PageLine.id.in_([uuid.UUID(i) for i in by_kind["line"]]))):
+            lines[str(row.id)] = row
+            records.append(recall._line_record(row))
     if by_kind.get("episode"):
         rows = walk.scalars(select(EpisodicMemory).where(
             EpisodicMemory.user_id == user_id, EpisodicMemory.id.in_([uuid.UUID(i) for i in by_kind["episode"]])))
@@ -313,8 +309,8 @@ def _passages(walk: _Walk, seeds: list[MemoryRecord], scope: set[uuid.UUID] | No
     for record in recall._with_evidence(db, recall.annotate(db, records)):
         node = NodeRef(record.ref.kind, record.ref.id)
         text = record.content
-        fact = facts.get(record.ref.id)
-        for old in ((fact.metadata_ or {}).get("history") or [])[-3:] if fact is not None else []:
+        line = lines.get(record.ref.id)
+        for old in reversed((line.history or [])[:3]) if line is not None else []:
             text += f' [its earlier wording, replaced ({old.get("reason") or "updated"}): "{old.get("content")}"]'
         status = record.status
         if record.applicability == "no_longer_current":
@@ -331,18 +327,18 @@ def _passages(walk: _Walk, seeds: list[MemoryRecord], scope: set[uuid.UUID] | No
                               record.context_label, in_scope, status, record.source_label, record)
 
     if by_kind.get("message"):
-        from app.services import memory_forget
+        from app.services import memory_text
 
         wanted = [uuid.UUID(i) for i in by_kind["message"]]
         # What was forgotten never comes back through a memory's sources: its spans are marked, a message fenced
         # whole is left out (docs/COLUMBINA_MEMORY_SYSTEM_STATUS.md, stage 5).
-        cuts = memory_forget.memory_cuts(walk.db, user_id, wanted)
+        cuts = memory_text.memory_cuts(walk.db, user_id, wanted)
         for message in walk.scalars(select(ChatMessage).join(Conversation, Conversation.id == ChatMessage.conversation_id)
                                     .where(Conversation.user_id == user_id, ChatMessage.id.in_(wanted))):
             node = NodeRef("message", str(message.id))
             content = message.content or ""
             # Her words count only as far as the user heard them, and only as hers.
-            text = memory_forget.memory_view(content, message.heard_chars, message.role, cuts.get(message.id, False))
+            text = memory_text.memory_view(content, message.heard_chars, message.role, cuts.get(message.id, False))
             if text is None:
                 continue
             speaker = "user" if message.role == "user" else "columbina"

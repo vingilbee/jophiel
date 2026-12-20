@@ -26,6 +26,8 @@ from tests.test_memory_reconcile import (  # noqa: F401  (``on`` is an autouse f
     KEY, MOVED, NEW, OLD, TEACH, _items, _moved, _revised, _revision, _settle_all, _taught, on,
 )
 
+pytestmark = pytest.mark.skip(reason="nothing calls it since one page per person; goes with its module at the end of step 2")
+
 KEY2 = "fact:family:sister-work"
 WORK = "The user's sister Nora works at a bakery."
 WORK_NEW = "The user's sister Nora now works at a bookshop."

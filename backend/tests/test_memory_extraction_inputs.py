@@ -4,26 +4,26 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.db.models import ChatJob, MemoryJob, SemanticMemory
-from app.schemas.long_term_memory import MemoryExtraction
+from app.db.models import ChatJob, MemoryJob
+from app.schemas.long_term_memory import TurnCheck
 from app.services import chat, long_term_memory as memory
-from tests.db_support import create_user, database  # noqa: F401
+from tests.db_support import fact_line, create_user, database  # noqa: F401
 
 
-@pytest.mark.parametrize("status,parsed", [("completed", None), ("incomplete", MemoryExtraction())])
+@pytest.mark.parametrize("status,parsed", [("completed", None), ("incomplete", TurnCheck())])
 def test_unusable_extraction_is_an_error(monkeypatch, status, parsed):
     response = SimpleNamespace(status=status, output_parsed=parsed)
     monkeypatch.setattr(memory, "_client", lambda: SimpleNamespace(
         responses=SimpleNamespace(parse=lambda **kwargs: response)))
     with pytest.raises(ValueError, match="completed structured result"):
-        memory._extract("Ada prefers rooibos", "Got it")
+        memory._extract("Ada prefers rooibos", "Got it", [], [])
 
 
 def test_valid_empty_extraction_succeeds(monkeypatch):
-    response = SimpleNamespace(status="completed", output_parsed=MemoryExtraction())
+    response = SimpleNamespace(status="completed", output_parsed=TurnCheck())
     monkeypatch.setattr(memory, "_client", lambda: SimpleNamespace(
         responses=SimpleNamespace(parse=lambda **kwargs: response)))
-    assert memory._extract("Hello", "Hello").memories == []
+    assert memory._extract("Hello", "Hello", [], []).corrections == []
 
 
 @pytest.mark.parametrize("linked_job", [False, True])
@@ -78,8 +78,8 @@ def test_selected_context_keeps_full_text(database):
         current = chat.add_message(db, conversation=conversation, role="user", content="She prefers rooibos",
                                    turn_id=uuid.uuid4())
         fact = "Preference detail. " * 20 + "Only when travelling."
-        db.add(SemanticMemory(user_id=user.id, normalized_key="preference:ada", kind="preference",
+        db.add(fact_line(user_id=user.id, normalized_key="preference:ada", kind="preference",
                               content=fact, importance=0.7, confidence=1.0))
         db.commit()
         assert memory._earlier_messages(db, conversation.id, current.id) == ["USER: " + full]
-        assert memory._known(db, user.id) == ["preference:ada: " + fact]
+        assert fact in memory._line_view(db, memory._correctable(db, user.id, "rooibos")[0])

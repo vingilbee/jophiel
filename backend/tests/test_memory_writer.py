@@ -16,16 +16,15 @@ from pathlib import Path
 import pytest
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
 
 from app.ai import memory_writer as W
 from app.db.models import (
-    ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryCorrection, MemoryEntity, MemoryLetGoRequest,
-    MemoryWrite, SemanticMemory, User, WorkingItem,
+    ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryEntity, MemoryLetGoRequest,
+    MemoryWrite, PageLine, User, WorkingItem,
 )
 from app.schemas.long_term_memory import TimeReading
-from app.services import memory_writer, people, phone_review
-from tests.db_support import database, db_env  # noqa: F401
+from app.services import memory_writer, pages, people, phone_review
+from tests.db_support import fact_line, database, db_env  # noqa: F401
 from tests.look_back_support import write_once
 
 NOW = datetime(2026, 12, 5, 18, tzinfo=timezone.utc)
@@ -70,9 +69,8 @@ def _say(db, conversation: Conversation, role: str, content: str, at: datetime, 
     return message
 
 
-def _fact(db, user: User, content: str, *, key: str | None = None, **kw) -> SemanticMemory:
-    fact = SemanticMemory(user_id=user.id, kind="fact", content=content, normalized_key=key or uuid.uuid4().hex,
-                          importance=0.5, confidence=1.0, status="active", **kw)
+def _fact(db, user: User, content: str, *, key: str | None = None, **kw) -> PageLine:
+    fact = fact_line(user_id=user.id, kind="fact", content=content, normalized_key=key or uuid.uuid4().hex, **kw)
     db.add(fact)
     db.flush()
     return fact
@@ -183,11 +181,14 @@ def test_her_own_promises_are_her_minds_and_conflicts_need_two_messages():
     writing = W.Writing(
         memories=[_memory(kind="plan", whose="yours", key="plan:send_link", content="I'll send Vincent the link.",
                           about="user")],
-        conflicts=[W.Disagreement(about="h1", refs=["m1", "m2"], stated="Lisbon, then Porto"),
-                   W.Disagreement(about="h1", refs=["m2"], stated="Porto")])
+        conflicts=[W.Disagreement(about="h1", key="place:home", sides=[
+                       W.Side(who="user", says="she lives in Lisbon", refs=["m1"]),
+                       W.Side(who="user", says="she lives in Porto", refs=["m2"])]),
+                   W.Disagreement(about="h1", key="place:work", sides=[
+                       W.Side(who="user", says="she works in Porto", refs=["m2"])])])
     checked = W.check(writing, stretch)
     assert checked.kept == [] and "promise of hers" in checked.dropped[0]
-    assert [c["refs"] for c in checked.conflicts] == [["m1", "m2"]]
+    assert [[s["said_in"] for s in c["sides"]] for c in checked.conflicts] == [["m1", "m2"]]
 
 
 def test_a_let_go_request_must_be_in_the_askers_own_words():
@@ -228,7 +229,7 @@ def test_a_user_message_names_the_owner_as_its_speaker_and_hers_no_one(database)
 
 
 def test_memories_say_who_told_her_and_keys_are_per_person(database) -> None:
-    from app.services import long_term_memory
+    from app.services import pages
 
     with database() as db:
         user = _user(db)
@@ -241,18 +242,14 @@ def test_memories_say_who_told_her_and_keys_are_per_person(database) -> None:
         a = _fact(db, user, "Theo's mom lives in Lyon.", key="relationship:mom_location", entity_id=theo.id)
         b = _fact(db, user, "Maya's mom lives in Toronto.", key="relationship:mom_location", entity_id=maya.id)
         assert a.basis == b.basis == "told"
-        assert long_term_memory.by_key(db, user.id, "relationship:mom_location", maya.id).id == b.id
-        assert long_term_memory.by_key(db, user.id, "relationship:mom_location", None).id == own.id
+        assert pages.find(db, user.id, maya.id, "relationship:mom_location").id == b.id
+        assert pages.find(db, user.id, user.id, "relationship:mom_location").id == own.id
         game = EpisodicMemory(user_id=user.id, summary="We built a house.", context={"source": "game"})
         told = EpisodicMemory(user_id=user.id, summary="Theo's trip.", entity_id=theo.id, source_message_ids=[str(said.id)])
         db.add_all([game, told])
         db.flush()
         assert (game.entity_id, game.basis, game.told_by_entity_id) == (user.id, "saw", None)
         assert (told.basis, told.told_by_entity_id, told.sources) == ("told", user.id, [{"app": str(said.id)}])
-        db.add(SemanticMemory(user_id=user.id, kind="fact", content="again", normalized_key="relationship:mom_location",
-                              entity_id=maya.id, importance=0.5, confidence=1.0, status="active"))
-        with pytest.raises(IntegrityError):
-            db.flush()
 
 
 def test_how_she_knows_someone_is_read_from_what_points_at_them(database) -> None:
@@ -301,7 +298,7 @@ def _scripted(writing: W.Writing | Exception, seen: dict | None = None):
 def test_the_writer_keeps_a_quiet_stretch_about_its_people(database, _trace) -> None:
     with database() as db:
         user, conversation, maya, theo = _theo_and_maya(db)
-        facts_before = db.scalar(select(text("count(*)")).select_from(SemanticMemory))
+        facts_before = db.scalar(select(text("count(*)")).select_from(PageLine))
     seen: dict = {}
     writing = W.Writing(memories=[
         _memory(about="h1", refs=["m1", "m3"], content="Maya's mom lives in Toronto.", value="Toronto",
@@ -330,13 +327,13 @@ def test_the_writer_keeps_a_quiet_stretch_about_its_people(database, _trace) -> 
         row = db.scalar(select(MemoryWrite).where(MemoryWrite.conversation_id == conversation.id))
         assert (row.status, row.from_sequence, row.through_sequence) == ("written", 1, 3)
         result = row.steps["happened"]["result"]
-        assert (result["memories"], result["kept"]["facts"], result["kept"]["plans"]) == (2, 1, 1)
+        assert (result["memories"], result["kept"]["lines"], result["kept"]["plans"]) == (2, 1, 1)
         # Kept: about Maya, told by the user, citing both messages; the plan as a working item with her in it.
-        assert db.scalar(select(text("count(*)")).select_from(SemanticMemory)) == facts_before + 1
-        fact = db.scalar(select(SemanticMemory).where(SemanticMemory.content == "Maya's mom lives in Toronto."))
+        assert db.scalar(select(text("count(*)")).select_from(PageLine)) == facts_before + 1
+        fact = db.scalar(select(PageLine).where(PageLine.content == "Maya's mom lives in Toronto."))
         assert (fact.entity_id, fact.told_by_entity_id, fact.basis) == (maya.id, user.id, "told")
         assert len(fact.sources) == 2 and all("app" in s_ for s_ in fact.sources)
-        theirs = db.scalar(select(SemanticMemory).where(SemanticMemory.entity_id == theo.id))
+        theirs = db.scalar(select(PageLine).where(PageLine.entity_id == theo.id))
         assert theirs.content == "Theo's mom lives in Lyon."  # the same key, another person: untouched
         [plan] = db.scalars(select(WorkingItem).where(WorkingItem.kind == "plan")).all()
         assert plan.user_words == "pottery class thursdays at 7pm"
@@ -351,10 +348,10 @@ def test_a_correction_applied_while_it_ran_is_honoured(database, _trace) -> None
 
     def model(text_, *, phone):
         with database() as db:  # the per-turn pass applies a correction meanwhile
-            db.add(MemoryCorrection(user_id=user.id, source_message_id=said.id, subject="Maya's mom",
-                                    previous_value="Toronto", new_value="Vancouver", kind="mistaken",
-                                    user_words="since last month", said_at=NOW + timedelta(minutes=1),
-                                    fingerprint=uuid.uuid4().hex[:32]))
+            line = _fact(db, db.get(User, user.id), "Maya's mom lives in Toronto.", entity_id=maya.id)
+            pages.settle(db, line, "Maya's mom lives in Vancouver.", told_by=user.id,
+                         sources=[pages.cited({"app": str(said.id)}, user.id)], said_at=NOW + timedelta(minutes=1),
+                         reason="correction", was="Toronto", now="Vancouver", words="since last month")
             db.commit()
         return W.Writing(memories=[_memory(refs=["m1"], content="Maya's mom lives in Toronto.", value="Toronto")])
 
@@ -457,7 +454,7 @@ def test_a_phone_stretch_is_written_about_its_people_and_then_let_go(trail, _tra
     assert phone_review.entries(trail.bus, trail.user, "c_theo") == []
 
 
-def test_on_a_phone_stretch_she_reads_only_what_came_from_that_person_or_chat(trail, _trace) -> None:
+def test_on_a_phone_stretch_she_reads_that_persons_whole_page(trail, _trace) -> None:
     from app.services import phone_people
 
     _post(trail, "c_theo", _m("e1", "Theo", "s_theo", "hey"), now=time.time() - 7200)
@@ -470,7 +467,8 @@ def test_on_a_phone_stretch_she_reads_only_what_came_from_that_person_or_chat(tr
     seen: dict = {}
     assert write_once(now=datetime.now(timezone.utc) + timedelta(hours=2),
                                   model=_scripted(W.Writing(), seen))
-    assert "Theo plays bass." in seen["texts"][0] and "owes the user" not in seen["texts"][0]
+    # One page per person: whoever told her, so the same thing is never written twice (information is open, P3).
+    assert "Theo plays bass." in seen["texts"][0] and "owes the user" in seen["texts"][0]
 
 
 # --------------------------------------------------------------------------- #
@@ -497,9 +495,9 @@ def test_erasing_a_person_takes_everything_from_them_and_their_trace_lines(datab
     with database() as db:
         assert people.forget(db, ids[0], ids[1])
         db.commit()
-        assert [f.content for f in db.scalars(select(SemanticMemory))] == ["Nora lives in Porto."]
+        assert [f.content for f in db.scalars(select(PageLine))] == ["Nora lives in Porto."]
         assert db.scalars(select(EpisodicMemory)).all() == [] and db.scalars(select(MemoryLetGoRequest)).all() == []
-        assert db.get(MemoryEntity, ids[2]) is not None and db.get(SemanticMemory, nora_fact.id) is not None
+        assert db.get(MemoryEntity, ids[2]) is not None and db.get(PageLine, nora_fact.id) is not None
         with pytest.raises(people.PeopleError):
             people.forget(db, ids[0], ids[0])
     assert [r["memories"] for r in _records(_trace)] == [["y"]]

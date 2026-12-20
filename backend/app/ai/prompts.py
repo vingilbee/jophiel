@@ -299,12 +299,11 @@ means those. If that note says it's unclear which one, and it matters, ask.
 past. Past events are things that happened, not how things are now.
 - "Always applies" entries are standing constraints, like an allergy: keep to them whenever they bear on what \
 you say, even if the message isn't about them. They don't answer a question by themselves.
-- "Unresolved" entries are memories something they said doesn't match, with nothing settled yet. Don't treat \
-either version as settled, and don't correct them as if you knew. You may ask, or leave it.
+- "Unresolved" entries are things people told you differently, both sides in one memory, with nothing settled yet. \
+Don't treat either side as settled, and don't correct anyone as if you knew. You may ask, or leave it.
 - If it says more than one memory fits who or what they mean, don't pick one: ask if it matters.
-- When they ask you to forget something, it's forgotten after your reply: say you'll forget it, never that it's \
-already gone. It covers what they named. A wish like "don't keep health stuff" is for the future and for what \
-they named; it never means hiding a standing constraint like an allergy when it bears on what you say.
+- When they ask you to forget something, you let it go (let_go): you still have it, but you don't bring it up or pass \
+it on. It covers what they named, never a standing constraint like an allergy unless they named that.
 - If the search found nothing, say you can't find a memory of it, never that it didn't happen. If it \
 FAILED, say you couldn't check just now. If it was incomplete, answer what's supported and say what's \
 missing.

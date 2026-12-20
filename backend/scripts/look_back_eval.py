@@ -45,8 +45,14 @@ MEMORY_GUESS = 2500  # tokens of earlier memories and notes a prompt carries lat
 def made_up() -> list[dict]:
     start = datetime(2026, 12, 8, 18, tzinfo=timezone.utc)  # a Tuesday
     chats = json.loads((Path(__file__).parent / "look_back_eval_chats.json").read_text())
-    return [{**c, "messages": [(role, text, start + timedelta(seconds=40 * i))
-                               for i, (role, text) in enumerate(c["messages"])]} for c in chats]
+    out = []
+    for c in chats:
+        at, messages = start, []
+        for role, text, *hours in c["messages"]:  # a third value: how many hours later it was said
+            at += timedelta(hours=hours[0]) if hours else timedelta(seconds=40)
+            messages.append((role, text, at))
+        out.append({**c, "messages": messages})
+    return out
 
 
 def saved(sim: Path) -> list[dict]:
@@ -208,7 +214,7 @@ def _cell(chat: dict, run: int, estimate: bool, out: str) -> dict:
             c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
     _attach(stretches, memory_writer.TRACE_PATH, conversation_review.TRACE_PATH)
-    return {"chat": chat["name"], "run": run, "calls": meter.calls, "tokens": meter.tokens, "state": state,
+    return {"chat": chat["name"], "run": run, "forget": chat.get("forget", False), "calls": meter.calls, "tokens": meter.tokens, "state": state,
             "failed": list(failed), "stretches": stretches}
 
 
@@ -216,8 +222,8 @@ def _state(db, user_id) -> dict:
     """What she has at the end, in words."""
     from sqlalchemy import select
 
-    from app.db.models import (EpisodicMemory, MemoryEntity, MindThought, PersonWatch, PracticeNote, SemanticMemory,
-                               WorkingItem)
+    from app.db import models
+    from app.db.models import EpisodicMemory, MemoryEntity, MindThought, PersonWatch, WorkingItem
     from app.services import memory_entities
 
     who = {e.id: e.name if e.is_owner else memory_entities.label(e) for e in db.scalars(select(MemoryEntity))}
@@ -225,17 +231,28 @@ def _state(db, user_id) -> dict:
     def line(about, words, row) -> str:
         return f"[about {who.get(about, who.get(user_id))}] {words}" + (" (LET GO)" if row.let_go_at else "")
 
+    if hasattr(models, "PageLine"):  # one page per person (PLAN_MEMORY_SIMPLE.md, step 2)
+        rows = list(db.scalars(select(models.PageLine).order_by(models.PageLine.created_at)))
+        facts = [line(x.entity_id, x.content, x) for x in rows if x.part == "basics"]
+        notes = [f"[{x.kind}, about {who.get(x.entity_id)}] {x.content}" + (" (LET GO)" if x.let_go_at else "")
+                 for x in rows if x.part == "understanding"]
+    else:  # the version before it, so the two can be read side by side
+        facts = [line(f.entity_id, f.content, f) for f in db.scalars(select(models.SemanticMemory).where(
+            models.SemanticMemory.status == "active").order_by(models.SemanticMemory.created_at))]
+        facts += [f"(unresolved) someone also said: {c.stated}" for c in db.scalars(select(models.MemoryConflict))]
+        notes = [f"[{n.kind}, about {who.get(n.person_id)}] {n.text}" for n in db.scalars(select(
+            models.PracticeNote).order_by(models.PracticeNote.created_at))]
+
     return {
-        "facts": [line(f.entity_id, f.content, f) for f in db.scalars(select(SemanticMemory).where(
-            SemanticMemory.status == "active").order_by(SemanticMemory.created_at))],
+        "facts": facts,
         "events": [line(e.entity_id, e.summary, e) for e in db.scalars(select(EpisodicMemory).where(
             EpisodicMemory.status == "active").order_by(EpisodicMemory.created_at))],
         "plans": [line(None, f"{p.text} ({p.status})", p) for p in db.scalars(select(WorkingItem).where(
             WorkingItem.kind == "plan"))],
-        "notes": [f"[{n.kind}, about {who.get(n.person_id)}] {n.text}" for n in db.scalars(select(PracticeNote).order_by(
-            PracticeNote.created_at))],
+        "notes": notes,
         "watch": [x for w in db.scalars(select(PersonWatch)) for x in w.lines],
-        "questions": [t.question for t in db.scalars(select(MindThought).where(MindThought.trigger == "look_back"))],
+        "questions": [t.question for t in db.scalars(select(MindThought).where(
+            MindThought.trigger == "look_back", MindThought.status != "dropped"))],
     }
 
 
@@ -363,6 +380,14 @@ def report(cells: list[dict]) -> str:
     for c in cells:
         if c.get("broken") or c.get("failed"):
             out.append(f"- **{c['chat']} / run {c['run']} failed**: {c.get('broken') or c['failed']}")
+    asked = [c for c in good if c.get("forget")]
+    if asked:
+        out += ["", "## Forget that: did it find the memory", ""]
+        for name in dict.fromkeys(c["chat"] for c in asked):
+            mine = [c for c in asked if c["chat"] == name]
+            found = sum(any("(LET GO)" in x for part in c["state"].values() for x in part) for c in mine)
+            clean = sum(not c["score"]["never"] for c in mine)
+            out.append(f"- {name}: something let go in {found} of {len(mine)}, nothing of it left in {clean} of {len(mine)}")
     return "\n".join(out) + "\n"
 
 
@@ -386,6 +411,8 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--sim", type=Path, default=SIM)
     parser.add_argument("--judge", default="gpt-6-luna")
+    parser.add_argument("--details", type=Path, help="another run's cells.json: count the saved chats against its list, "
+                                                     "so two versions are read against the same one")
     args = parser.parse_args()
     _throwaway()
     chats = [c for c in saved(args.sim) + made_up() if not args.only or c["name"] in args.only]
@@ -393,23 +420,27 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     runs = range(1, 2 if args.estimate else args.runs + 1)
     with ProcessPoolExecutor(args.workers, mp_context=multiprocessing.get_context("spawn")) as pool:
-        jobs = [pool.submit(cell, chat, run, args.estimate, str(out)) for chat in chats for run in runs]
+        jobs = [pool.submit(cell, chat, run, args.estimate, str(out)) for chat in chats
+                for run in (runs if args.estimate else range(1, args.runs * chat.get("times", 1) + 1))]
         cells = [j.result() for j in jobs]
         if args.estimate:
             broken = [c for c in cells if "broken" in c]
             for c in broken:
                 print(c["broken"])
             mine = [c for c in cells if "broken" not in c]
-            calls = {k: sum(c["calls"].get(k, 0) for c in mine) * args.runs for k in ("happened", "understood")}
+            times = {c["name"]: args.runs * c.get("times", 1) for c in chats}
+            calls = {k: sum(c["calls"].get(k, 0) * times[c["chat"]] for c in mine) for k in ("happened", "understood")}
             print(f"{calls['happened']} + {calls['understood']} calls (and at most {calls['understood']} note checks), about "
-                  f"{sum(c['tokens']['input'] for c in mine) * args.runs:,} tokens in, "
-                  f"{sum(c['tokens']['output'] for c in mine) * args.runs:,} out, over {args.runs} runs")
-            judged = sum(len(_transcript(c)) // 4 + 4000 for c in chats) * args.runs
-            print(f"judge: {len(chats) * args.runs + sum(c['expect'] is None for c in chats)} calls, about {judged:,} in, "
-                  f"{len(chats) * args.runs * 4000:,} out")
+                  f"{sum(c['tokens']['input'] * times[c['chat']] for c in mine):,} tokens in, "
+                  f"{sum(c['tokens']['output'] * times[c['chat']] for c in mine):,} out, over {args.runs} runs")
+            judged = sum((len(_transcript(c)) // 4 + 4000) * times[c["name"]] for c in chats)
+            print(f"judge: {sum(times.values()) + sum(c['expect'] is None for c in chats)} calls, about {judged:,} in, "
+                  f"{sum(times.values()) * 4000:,} out")
             return
         (out / "cells.json").write_text(json.dumps(cells, ensure_ascii=False, indent=1))  # paid for: kept first
-        details = dict(zip([c["name"] for c in chats], pool.map(details_of, chats, [args.judge] * len(chats))))
+        known = json.loads(args.details.read_text())["details"] if args.details else {}
+        listed = [{**c, "expect": c["expect"] if c["expect"] is not None else known.get(c["name"])} for c in chats]
+        details = dict(zip([c["name"] for c in chats], pool.map(details_of, listed, [args.judge] * len(chats))))
         by = {c["name"]: c for c in chats}
         scored = [c for c in cells if "state" in c]
         for c, s in zip(scored, pool.map(score, [by[c["chat"]] for c in scored], [details[c["chat"]] for c in scored],

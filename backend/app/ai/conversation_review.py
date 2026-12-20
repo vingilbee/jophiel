@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -62,6 +63,9 @@ class Line:
     text: str
     message_id: str | None = None
     name: str | None = None  # who wrote, with their label ("Sam (p2)"); None for her own lines
+    # What a line on a page keeps of it (services/pages.py): the message, when it was said. Never shown.
+    source: dict | None = None
+    said_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -452,6 +456,7 @@ class Checked:
     text: str
     evidence: str
     about: str | None = None
+    refs: tuple[str, ...] = ()  # the messages of this stretch behind it
 
 
 def check(review: Review, stretch: Stretch) -> tuple[list[Checked], list[str]]:
@@ -515,7 +520,7 @@ def check(review: Review, stretch: Stretch) -> tuple[list[Checked], list[str]]:
             held[(kind, about)] = held.get((kind, about), 0) + 1
         status = "to_try" if c.action == "create" else c.status
         kept.append(Checked(c.action, c.note if c.action != "create" else None, kind, status, text,
-                            _cut(c.evidence, EVIDENCE_CHARS), about))
+                            _cut(c.evidence, EVIDENCE_CHARS), about, tuple(refs_in(c.evidence, known))))
     return kept, dropped
 
 
@@ -649,6 +654,17 @@ def notes_text(notes: list[Note]) -> str | None:
         if mine:
             out += ["", f"{title}:"] + [note_line(n) for n in mine]
     return "\n".join(out)
+
+
+def basics_text(lines: list[str], more: int = 0) -> str | None:
+    """The owner's basics as she reads them, in her standing prompt (services/pages.py picks them)."""
+    if not lines:
+        return None
+    return "\n".join(["## What you know about them", "",
+                      "What you always keep in mind about them. Where it says someone says one thing and someone else "
+                      "another, you don't know which holds."]
+                     + [f"- {line}" for line in lines]
+                     + ([f"({more} more: search_memories finds them.)"] if more > 0 else []))
 
 
 def watch_text(lines: list[str]) -> str | None:

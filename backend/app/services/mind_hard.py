@@ -346,14 +346,14 @@ def conversation(db: Session, user_id: uuid.UUID, now: datetime,
         select(ChatMessage.role, ChatMessage.content, ChatMessage.created_at, ChatMessage.id)
         .where(ChatMessage.conversation_id == conversation_id, ChatMessage.content != "")
         .order_by(ChatMessage.created_at.desc()).limit(CONVERSATION_KEPT)).all()
-    from app.services import memory_forget
+    from app.services import memory_text
 
     # What they asked her to forget isn't something she thinks over again (marked; a message fenced whole is left out).
-    cuts = memory_forget.memory_cuts(db, user_id, [row[3] for row in rows])
+    cuts = memory_text.memory_cuts(db, user_id, [row[3] for row in rows])
     out = []
     for role, content, created, message_id in reversed(rows):
         if message_id in cuts:
-            content = memory_forget.memory_view(content, None, "user", cuts[message_id])
+            content = memory_text.memory_view(content, None, "user", cuts[message_id])
             if content is None:
                 continue
         created = created if created.tzinfo else created.replace(tzinfo=timezone.utc)
@@ -561,8 +561,6 @@ def to_memory(db: Session, source: Source, scope: Scope, problem: Problem, inp: 
                "topic": (mind.base_topic(problem.topic) or "")[:200] or None, "basis": basis}
     if getattr(inp, "effort", None) and thought.assessment:
         payload["assessment"] = thought.assessment
-    if problem.anchor.get("conflict"):
-        payload["premise_conflict"] = str(problem.anchor["conflict"])
     try:
         with db.begin_nested():
             context = memory_manager.thought_context(db, scope.user_id, scope.source, scope.activity)

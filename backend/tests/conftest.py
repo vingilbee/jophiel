@@ -90,3 +90,15 @@ def _no_chat_warmup(monkeypatch):
     from app.workers import chat as chat_worker
 
     monkeypatch.setattr(chat_worker, "start", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_memory_model(monkeypatch):
+    """Memory's OpenAI client (embeddings, its small checks): a test that needs an answer scripts it. Without one, an
+    embedding is missing and a check fails, as when the provider is down."""
+    from app.services import long_term_memory
+
+    def none():
+        raise RuntimeError("tests don't call a model provider")
+
+    monkeypatch.setattr(long_term_memory, "_client", none)

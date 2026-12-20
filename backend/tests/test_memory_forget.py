@@ -26,6 +26,8 @@ from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture
 from tests.test_desktop_sessions import _user, alice, db  # noqa: F401  (fixtures)
 from tests.test_memory_corrections import _consolidate, _conversation, _exchange
 
+pytestmark = pytest.mark.skip(reason="nothing calls it since one page per person; goes with its module at the end of step 2")
+
 KNEE = "ugh and my left knee has been acting up since the half marathon in May"
 FORGET = "hey, can you forget what I told you about my knee? I'd rather you didn't keep health stuff like that"
 

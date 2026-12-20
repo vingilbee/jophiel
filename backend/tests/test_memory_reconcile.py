@@ -25,6 +25,8 @@ from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture
 from tests.test_desktop_sessions import _user, alice, bob, db  # noqa: F401  (fixtures)
 from tests.test_memory_corrections import _consolidate, _conversation, _exchange, _reads, _swap
 
+pytestmark = pytest.mark.skip(reason="nothing calls it since one page per person; goes with its module at the end of step 2")
+
 KEY = "fact:family:sister"
 TEACH = "My sister Nora lives in Lisbon. I'm visiting her in December. Oh and ask me about my half marathon."
 MOVED = "Nora actually moved to Porto last month, so I'm visiting her there now."

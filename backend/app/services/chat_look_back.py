@@ -42,7 +42,7 @@ from app.ai import memory_writer as W
 from app.core.config import get_settings
 from app.db.models import (
     ChatMessage, Conversation, ConversationReview, EpisodicMemory, MemoryEntity, MemoryEntityLink,
-    MemoryLetGoRequest, MemoryWrite, MindEvaluation, PhoneConversation, PhoneOutbound, PhonePerson, SemanticMemory,
+    MemoryLetGoRequest, MemoryWrite, MindEvaluation, PageLine, PhoneConversation, PhoneOutbound, PhonePerson,
     WorkingItem,
 )
 from app.db.session import SessionLocal
@@ -55,7 +55,7 @@ SETTLE = timedelta(seconds=60)  # after she marked a new subject: her answer is 
 PARTED = timedelta(minutes=5)  # after she marked a goodbye: someone who writes again in this time hadn't left
 CANDIDATES = 20  # app conversations looked at per run
 OPEN = ("pending", "running")
-KEPT_MODELS = {"facts": (SemanticMemory, "content"), "episodes": (EpisodicMemory, "summary"),
+KEPT_MODELS = {"lines": (PageLine, "content"), "episodes": (EpisodicMemory, "summary"),
                "plans": (WorkingItem, "text")}
 
 
@@ -304,7 +304,7 @@ def _just_kept(db: Session, row: MemoryWrite, names: dict[str, str]) -> list[tup
         record = db.get(model, uuid.UUID(kept["id"]))
         if record is None or record.user_id != row.user_id or record.let_go_at is not None:
             continue
-        if model is not WorkingItem and record.status != "active":
+        if model is EpisodicMemory and record.status != "active":
             continue
         text = getattr(record, column)
         if row.phone_conversation_id is not None and _digest(text) != kept["digest"]:
@@ -341,7 +341,8 @@ def understanding(db: Session, row: MemoryWrite) -> C.Stretch:
     def line(m: W.Message) -> C.Line:
         row_ = messages.get(m.source.get("app"))
         return C.Line(m.ref or None, review_service._at(m.at), "they" if m.who is not None else "you",
-                      m.text + _turn_marks(row_), m.source.get("app"), name=who(m))
+                      m.text + _turn_marks(row_), m.source.get("app"), name=who(m),
+                      source=m.source, said_at=m.at)
 
     close = {p.ref for p in wrote if p.owner}
     if persons:
@@ -362,7 +363,19 @@ def understanding(db: Session, row: MemoryWrite) -> C.Stretch:
     out.let_go = list(db.scalars(select(MemoryLetGoRequest.about).where(
         MemoryLetGoRequest.user_id == user_id, MemoryLetGoRequest.source.in_([m.source for m in stretch.messages]))
         .order_by(MemoryLetGoRequest.created_at)))
+    # ...and what was let go before on these people's pages: never understood anew.
+    out.let_go += [text for text in _let_go_lines(db, user_id, [uuid.UUID(p.entity_id) for p in wrote])
+                   if text not in out.let_go]
     return out
+
+
+def _let_go_lines(db: Session, user_id: uuid.UUID, entity_ids: list[uuid.UUID]) -> list[str]:
+    from app.services import people
+
+    ids = {e for p in entity_ids for e in people.linked(db, user_id, p, owner_side=p == user_id)}
+    return list(db.scalars(select(PageLine.content).where(
+        PageLine.user_id == user_id, PageLine.entity_id.in_(ids), PageLine.let_go_at.is_not(None))
+        .order_by(PageLine.let_go_at.desc()).limit(memory_writer.KNOWN_LET_GO))) if ids else []
 
 
 def _phone_name(person: PhonePerson | None) -> str:

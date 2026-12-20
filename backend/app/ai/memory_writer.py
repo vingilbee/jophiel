@@ -1,6 +1,5 @@
 """Her memory writer: what she keeps from a stretch of a conversation, about each person in it (PLAN_PEOPLE_P2.md,
-2b). It replaces the per-turn extractor's memories once the owner decides on the test (2c); until then it runs in
-shadow and writes only to its trace.
+2b): lines on their pages (PLAN_MEMORY_SIMPLE.md, step 2; services/pages.py), episodes and plans.
 
 Pure: no database, no model client. ``services/memory_writer.py`` reads the stretch, calls the models and records
 what passes; this module says what the writer reads, what it may answer, and what code keeps of the answer.
@@ -8,13 +7,13 @@ what passes; this module says what the writer reads, what it may answer, and wha
 - **What it reads.** One stretch of one conversation (every message, with its time and a ref ``m1``…, and who said
   it as a people ref), the people in it and the people named (``user`` = the owner, ``p1``… = people on the phone,
   ``h1``… = people she has only heard of), how she knows each, what she already remembers of each of them (``k1``…,
-  with who told her, what's unresolved and what she was asked to let go), pending requests to let something go,
+  with who told her, what people disagree on and what she was asked to let go), pending requests to let something go,
   corrections already made, open plans, and when it was.
 - **What it writes.** Memories from her side: what she'd remember knowing this person (what happened in their life,
   what they care about, what's still open between them, what passed between them). Each says who it's about, the
   messages it comes from, and how she came to know it. Also: requests to let something go she didn't act on in the
-  moment, disagreements (with what she remembers, or inside the stretch), unresolved ones the stretch settles, and
-  two people she realised are one. A model decides what's worth keeping; no content rules in code.
+  moment, disagreements (with what she remembers, or inside the stretch) with each side and whose it is, how the ones
+  the stretch settles stand, plans of theirs that no longer fit, and two people she realised are one. A model decides what's worth keeping; no content rules in code.
 - **What code checks** (``check``): every ref is in the stretch; who told her is the sender of the cited message
   (from the data, never the model); ``saw`` only for someone who was in the conversation; quoted words and time words
   belong to a cited message (the one they're grounded on); a memory she let go is never written again; a corrected
@@ -94,7 +93,7 @@ class Known:
     told_by: str | None = None  # how she reads who told her: a people ref, "someone else", or None (she saw it)
     when: str | None = None
     let_go: bool = False
-    unresolved: str | None = None
+    disputed: bool = False  # people say different things about it: its text has both sides
 
 
 @dataclass(frozen=True)
@@ -146,7 +145,8 @@ class Stretch:
 class NewPerson(BaseModel):
     ref: str = Field(description="n1, n2… : someone named in the stretch who isn't among the people listed")
     name: str | None = Field(None, max_length=120)
-    relation: str | None = Field(None, max_length=120, description="who they are, and to whom: \"Theo's coworker\"")
+    relation: str | None = Field(None, max_length=120, description="who they are, and to whom, as a lasting role: "
+                          "\"Theo's coworker\". Never what's going on with them; null when the stretch doesn't say")
 
 
 class Memory(BaseModel):
@@ -172,7 +172,8 @@ class Memory(BaseModel):
     whose: Literal["theirs", "shared", "yours"] = Field(
         "theirs", description="a plan: theirs, shared with you, or a promise of yours")
     plan_status: Literal["planned", "happened", "cancelled"] = "planned"
-    updates: str | None = Field(None, description="the k ref of what you already remember that this changes")
+    updates: str | None = Field(None, description="the k ref of what you already remember that says the same thing, "
+                                                  "or that this changes")
     corrects: bool = Field(False, description="true when their words say the earlier memory was wrong or changed")
     covered_by: str | None = Field(None, description="the r ref of a pending request to let go that covers this")
 
@@ -185,11 +186,31 @@ class LetGo(BaseModel):
     covers: list[str] = Field(default_factory=list, description="k refs of what you remember that it covers")
 
 
+class Side(BaseModel):
+    who: str = Field(description="whose claim it is: a people ref (or a new person's), the one who holds it even when "
+                                 "someone else quoted them")
+    says: str = Field(min_length=3, max_length=300, description="their claim as one plain sentence naming the person "
+                                                                "it's about (\"Nora lives in Porto.\"), nothing on who "
+                                                                "said it")
+    refs: list[str] = Field(description="the messages it's in")
+    instead: bool = Field(False, description="true when they changed what they said themselves earlier in the "
+                                             "disagreement: it takes their earlier side's place")
+
+
 class Disagreement(BaseModel):
-    about: str = Field(description="a people ref")
-    known: str | None = Field(None, description="the k ref it disagrees with, if it's with something you remember")
-    refs: list[str] = Field(description="the messages that disagree (two in this stretch, or one against a k ref)")
-    stated: str = Field(description="what the stretch says, in a few words")
+    about: str = Field(description="a people ref (or a new person's): who it's about")
+    known: str | None = Field(None, description="the k ref it's with, if it's with something you remember")
+    key: str = Field(min_length=3, max_length=255, description="as for a memory: a stable key for this one thing")
+    kind: Literal["fact", "preference", "goal", "constraint"] = "fact"
+    importance: float = Field(0.5, ge=0, le=1)
+    sides: list[Side] = Field(max_length=6, description="with a k ref: only what this stretch adds (what you remember "
+                                                        "is a side already); without one: every side, two or more")
+
+
+class Settled(BaseModel):
+    known: str = Field(description="the k ref of the disagreement")
+    content: str = Field(min_length=3, max_length=1000, description="how it stands now, as one plain line")
+    refs: list[str] = Field(description="the message that settles it")
 
 
 class Link(BaseModel):
@@ -205,8 +226,7 @@ class Writing(BaseModel):
     memories: list[Memory] = Field(default_factory=list, max_length=MEMORIES)
     let_go: list[LetGo] = Field(default_factory=list, max_length=6)
     conflicts: list[Disagreement] = Field(default_factory=list, max_length=8)
-    settled: list[str] = Field(default_factory=list, max_length=8, description="k refs of unresolved memories this "
-                                                                               "stretch settles")
+    settled: list[Settled] = Field(default_factory=list, max_length=8)
     same_person: list[Link] = Field(default_factory=list, max_length=4)
 
 
@@ -248,8 +268,11 @@ Each memory:
 - basis: said (the person it's about told you), told (someone else told you), saw (it passed between you and
   them: something you did together, agreed on, set up).
 - key: a stable lowercase namespaced key for this one thing about this person (relationship:mom_location,
-  plan:thursday_class, preference:coffee). For something you already remember about them, reuse its key and give
-  its k ref in updates; when their words say it was wrong or changed, set corrects.
+  plan:thursday_class, preference:coffee).
+- One thing, one line: before you write something, look for it in what you remember of them, whatever words it's in.
+  If a line already says it, reuse its key and give its k ref in updates, never a second line. When it adds to the
+  line, write the whole line again with what it already said. When their words say it was wrong or changed, set
+  corrects.
 - content: the memory in plain words, naming the person ("Maya's mom lives in Toronto."), never "the user" for
   anyone but the owner.
 - kind: fact, preference, goal, constraint (what must always be respected: an allergy, a hard boundary), episode
@@ -262,6 +285,9 @@ Each memory:
 - A plan: words copied exactly from the message it's in; whose: theirs, shared, or yours. A promise of yours is
   your own to keep and is kept elsewhere: give it whose "yours" or leave it out. plan_status happened / cancelled
   for a plan you remember (updates) that the stretch says happened or is off.
+- Look at each open plan you remember of them against what this stretch and the corrections say. One that no longer
+  fits ("visit Nora in Lisbon", and Nora lives in Porto now) is written again as it stands, its k ref in updates,
+  citing the message that changed it.
 
 Also:
 - What you remember (k refs) marked "let go": they asked you to let it go. Never write it again, in any words.
@@ -270,9 +296,12 @@ Also:
 - let_go: someone in this stretch asked you to forget something or not to keep it ("forget I said that"): who asked,
   what they meant, their words copied exactly, the refs, and the k refs it covers. Only a request, never "I forgot".
 - conflicts: something here doesn't match what you remember (a k ref), or two messages here don't match each other
-  ("Lisbon" earlier, "Porto" later), and nobody said it changed or was wrong. You can't tell which holds: list it,
-  and keep neither version as new. A change they state or explain is an update (corrects), not a disagreement.
-- settled: k refs marked unresolved that this stretch settles (they said which holds).
+  ("Lisbon" earlier, "Porto" later), and nobody said it changed or was wrong. You can't tell which holds, and the
+  newer one isn't right for being newer: give each side, whose it is, and keep neither as a memory of its own. Someone
+  updating what they said themselves ("she's in Porto now") is a change (corrects), not a disagreement; when it's
+  unclear whether the same person means it changed, it's a disagreement with both as their sides.
+- settled: a k ref marked as a disagreement that a message here settles (they say which holds, or the one it's about
+  tells you): how it stands now, citing that message. A side said again settles nothing. Leave it out of memories.
 - same_person: two refs you realise are one person ("that was my sister texting", "it's me, new number"), with why
   and the refs. Only when the stretch shows it; a shared name isn't enough.
 - Corrections already made (c refs) are how things stand: read earlier messages as corrected, and never keep the old
@@ -341,8 +370,8 @@ def render(stretch: Stretch) -> str:
             line = f"- {k.ref} about {k.about} [{' · '.join(tags)}]: {_cut(k.text, KNOWN_CHARS)}"
             if k.let_go:
                 line += " [let go: they asked you to; never write it again]"
-            if k.unresolved:
-                line += f" [{k.unresolved}]"
+            if k.disputed:
+                line += " [a disagreement: not settled which holds]"
             out.append(line)
     else:
         out += ["", "You remember nothing of them yet."]
@@ -351,7 +380,7 @@ def render(stretch: Stretch) -> str:
         out += [f'- {r.ref} from {r.asked_by}: about {_cut(r.about, 200)}: "{_cut(r.words, 300)}"'
                 for r in stretch.requests]
     if stretch.corrections:
-        out += ["", "Corrections already made (how things stand now):"]
+        out += ["", "Corrections already made (how things stand now; a plan may not know yet):"]
         for c in stretch.corrections:
             was = f'"{_cut(c.previous, 200)}" → ' if c.previous else ""
             out.append(f'- {c.ref} ({c.said}) {_cut(c.subject, 200)}: {was}"{_cut(c.new, 200)}" '
@@ -408,7 +437,7 @@ class Checked:
     kept: list[Kept]
     let_go: list[dict]
     conflicts: list[dict]
-    settled: list[str]
+    settled: list[dict]
     links: list[dict]
     new_people: dict[str, NewPerson]
     dropped: list[str]
@@ -417,12 +446,13 @@ class Checked:
 
 def _corrected(memory: Memory, corrections: list[Correction]) -> Correction | None:
     """A correction this memory would undo: it carries the old value and not the new one."""
-    said = set(_WORD.findall(f"{memory.content} {memory.value or ''}".lower()))
-    for c in corrections:
-        old, new = set(_WORD.findall((c.previous or "").lower())), set(_WORD.findall(c.new.lower()))
-        if old and new and old <= said and not new <= said:
-            return c
-    return None
+    return next((c for c in corrections if _carries(f"{memory.content} {memory.value or ''}", c)), None)
+
+
+def _carries(text: str, c: Correction) -> bool:
+    said = set(_WORD.findall(text.lower()))
+    old, new = set(_WORD.findall((c.previous or "").lower())), set(_WORD.findall(c.new.lower()))
+    return bool(old and new and old <= said and not new <= said)
 
 
 def check(writing: Writing, stretch: Stretch, *, corrections: list[Correction] | None = None) -> Checked:
@@ -526,17 +556,44 @@ def check(writing: Writing, stretch: Stretch, *, corrections: list[Correction] |
                        "refs": cited, "said_in": said_in[0], "covers": covers})
     conflicts = []
     for d in writing.conflicts:
-        cited = refs_in(d.refs, set(refs))
+        about, label = (d.about or "").strip().lower(), f"disagreement {d.key!r}"
         with_known = (d.known or "").strip().lower() or None
-        if with_known is not None and with_known not in known:
-            with_known = None
-        if not cited or (with_known is None and len(cited) < 2):
-            dropped.append(f"conflict {_cut(d.stated, 60)!r}: needs two messages here, or one and what she remembers")
+        if about == SELF_REF or (about not in people and about not in new_people):
+            dropped.append(f"{label}: about {d.about!r}, who it can't be kept about")
             continue
-        conflicts.append({"about": (d.about or "").strip().lower(), "known": with_known, "refs": cited,
-                          "stated": _cut(d.stated, 300)})
-    settled = [k for k in dict.fromkeys(s.strip().lower() for s in writing.settled)
-               if k in known and known[k].unresolved]
+        if with_known is not None and (with_known not in known or known[with_known].kind in ("episode", "plan")):
+            adjusted.append(f"{label}: with {d.known!r}, which isn't a line it can be with")
+            with_known = None
+        if (with_known is not None and known[with_known].let_go) or (about, d.key.strip().lower()) in let_go_keys:
+            dropped.append(f"{label}: let go: never written again")
+            continue
+        sides = []
+        for x in d.sides:
+            cited = refs_in(x.refs, set(refs))
+            theirs = [r for r in cited if refs[r].who is not None]
+            who = (x.who or "").strip().lower()
+            if not theirs or (who not in people and who not in new_people) or who == SELF_REF:
+                dropped.append(f"{label}: a side with no message of anyone's here, or no one it's from")
+                continue
+            if any(_carries(x.says, c) for c in corrections):
+                dropped.append(f"{label}: a side carries a value a correction replaced")
+                continue
+            sides.append({"who": who, "by": refs[theirs[-1]].who, "says": _cut(x.says, 300), "refs": cited,
+                          "said_in": theirs[-1], "instead": x.instead})
+        if len(sides) < (1 if with_known else 2):
+            dropped.append(f"{label}: needs two sides here, or one and what she remembers")
+            continue
+        conflicts.append({"about": about, "known": with_known, "key": d.key.strip().lower(), "kind": d.kind,
+                          "importance": d.importance, "sides": sides})
+    settled = []
+    for x in writing.settled:
+        ref, cited = (x.known or "").strip().lower(), refs_in(x.refs, set(refs))
+        theirs = [r for r in cited if refs[r].who is not None]
+        if ref not in known or not known[ref].disputed or known[ref].let_go or not theirs:
+            dropped.append(f"settled {x.known!r}: not a disagreement she has, or no message of theirs settles it")
+            continue
+        settled.append({"known": ref, "content": " ".join(x.content.split()), "refs": cited, "said_in": theirs[-1],
+                        "by": refs[theirs[-1]].who})
     links = []
     for link in writing.same_person:
         a, b = (link.a or "").strip().lower(), (link.b or "").strip().lower()

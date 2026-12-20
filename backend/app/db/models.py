@@ -888,6 +888,80 @@ class SemanticMemory(Base, TimestampMixin, TimeFieldsMixin, ToldMixin):
     user: Mapped["User"] = relationship(back_populates="semantic_memories")
 
 
+PAGE_PARTS = ("basics", "understanding")
+PAGE_KINDS = {"basics": ("fact", "preference", "goal", "constraint"), "understanding": ("talk", "person")}
+
+
+class PageLine(Base, TimeFieldsMixin, ToldMixin):
+    """One line of what she knows about one person (PLAN_MEMORY_SIMPLE.md, step 2; migration f3b8d6a1c9e4;
+    services/pages.py is the only writer). A person's page is their lines, in two parts:
+
+    - ``basics``: what she was told or saw ("Nora lives in Porto."), written by looking back's first call and by the
+      owner's corrections.
+    - ``understanding``: what she has come to know of them and of how to be with them (``talk`` / ``person``,
+      ``to_try`` / ``known``, with the ``evidence`` behind it), written by the second call.
+
+    Each line changes on its own, its earlier wordings kept behind it (``history``, newest first). ``sources``: the
+    messages its wording rests on, each with who sent it (``by``). ``said_at``: when the newest of them was said:
+    older words never overwrite newer ones. ``sides``: two or more when people (or one person, twice) say different
+    things and nothing settles it: ``[{"who", "by", "says", "at", "source"}]``; ``content`` is then built from them by
+    code, so letting go or erasing can take one side out."""
+
+    __tablename__ = "page_lines"
+    __table_args__ = (
+        CheckConstraint("(part = 'basics' AND kind IN ({})) OR (part = 'understanding' AND kind IN ({}))".format(
+            *(", ".join(f"'{k}'" for k in PAGE_KINDS[p]) for p in PAGE_PARTS)), name="ck_page_lines_kind"),
+        CheckConstraint("status IN ('known', 'to_try')", name="ck_page_lines_status"),
+        CheckConstraint("source IN ('hers', 'user')", name="ck_page_lines_source"),
+        CheckConstraint("importance BETWEEN 0 AND 1", name="ck_page_lines_importance"),
+        CheckConstraint("confidence BETWEEN 0 AND 1", name="ck_page_lines_confidence"),
+        CheckConstraint("btrim(content) <> ''", name="ck_page_lines_content"),
+        CheckConstraint("sides IS NULL OR jsonb_array_length(sides) >= 2", name="ck_page_lines_sides"),
+        # Recall references and evidence check the owner in the key.
+        UniqueConstraint("id", "user_id", name="uq_page_lines_id_user"),
+        # A line is nothing without its person: it goes with them.
+        ForeignKeyConstraint(["entity_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
+                             ondelete="CASCADE", name="fk_page_lines_entity"),
+        Index("ix_page_lines_page", "user_id", "entity_id", "part"),
+        Index("ix_page_lines_key", "user_id", "entity_id", "normalized_key",
+              postgresql_where=text("normalized_key IS NOT NULL")),
+        *_time_checks("page_lines"),
+        *_told_checks("page_lines"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    entity_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)  # whose page it's on
+    part: Mapped[str] = mapped_column(String(16), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    # The writer's own name for this one thing about this person: the same thing said again finds its line even when
+    # its ref wasn't given. None on understanding.
+    normalized_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    importance: Mapped[float] = mapped_column(Float, nullable=False, default=0.5, server_default="0.5")
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=1.0, server_default="1")
+    status: Mapped[str] = mapped_column(String(8), nullable=False, default="known", server_default="known")
+    # ``user``: the owner wrote or edited it on the System page (an understanding line of theirs is never rewritten by
+    # a look back; a basics line still changes when they tell her something new). ``pinned``: never changes.
+    source: Mapped[str] = mapped_column(String(8), nullable=False, default="hers", server_default="hers")
+    pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sides: Mapped[list | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    history: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    # Moves only when what the line says changes.
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    said_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # How things were, not how they are ("lived in Lisbon for six years").
+    historical: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    # Shown whenever she's with them (a request for space, services/phone_relationships.py).
+    always_shown: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(),
+                                                 onupdate=func.now())
+
+
 class EpisodicMemory(Base, TimestampMixin, TimeFieldsMixin, ToldMixin):
     """A time- and context-bound experience retained with its provenance. ``event_at`` is when it happened as
     far as code knows (a game stretch's end; for a told episode, the start of its time reading, else when it
@@ -1999,6 +2073,7 @@ class MemoryEvidence(Base):
     item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     fact_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     entity_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     message_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -2014,7 +2089,7 @@ class MemoryEvidence(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     __table_args__ = (
-        CheckConstraint("num_nonnulls(item_id, event_id, fact_id, entity_id) = 1", name="ck_memory_evidence_target"),
+        CheckConstraint("num_nonnulls(item_id, event_id, fact_id, entity_id, line_id) = 1", name="ck_memory_evidence_target"),
         CheckConstraint("num_nonnulls(message_id, session_event_id, thought_id, experience_id, observation_id) = 1",
                         name="ck_memory_evidence_source"),
         CheckConstraint(f"role IN ({_in(MEMORY_EVIDENCE_ROLES)}) AND (role <> 'resolution' OR item_id IS NOT NULL)",
@@ -2023,12 +2098,15 @@ class MemoryEvidence(Base):
                              ondelete="CASCADE", name="fk_memory_evidence_item"),
         ForeignKeyConstraint(["event_id", "user_id"], ["memory_events.id", "memory_events.user_id"],
                              ondelete="CASCADE", name="fk_memory_evidence_event"),
+        ForeignKeyConstraint(["line_id", "user_id"], ["page_lines.id", "page_lines.user_id"],
+                             ondelete="CASCADE", name="fk_memory_evidence_line"),
+        Index("ix_memory_evidence_line", "line_id", postgresql_where=sa_text("line_id IS NOT NULL")),
         ForeignKeyConstraint(["fact_id", "user_id"], ["semantic_memories.id", "semantic_memories.user_id"],
                              ondelete="CASCADE", name="fk_memory_evidence_fact"),
         ForeignKeyConstraint(["entity_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
                              ondelete="CASCADE", name="fk_memory_evidence_entity"),
         UniqueConstraint("item_id", "event_id", "fact_id", "entity_id", "role", "message_id", "session_event_id",
-                         "thought_id", "experience_id", "observation_id", name="uq_memory_evidence",
+                         "thought_id", "experience_id", "observation_id", "line_id", name="uq_memory_evidence",
                          postgresql_nulls_not_distinct=True),
         Index("ix_memory_evidence_item", "item_id"),
         Index("ix_memory_evidence_event", "event_id"),
@@ -2178,6 +2256,17 @@ def _fact_person(mapper, connection, target) -> None:
     _told_default(connection, target)
     if not target.sources and target.source_message_id is not None:
         target.sources = [{"app": str(target.source_message_id)}]
+
+
+@event.listens_for(PageLine, "before_insert")
+def _line_person(mapper, connection, target) -> None:
+    """A line that names no one is on the owner's page; told by them when the writer didn't say."""
+    if target.user_id is None:
+        return
+    if target.entity_id is None:
+        ensure_owner_row(connection, target.user_id)
+        target.entity_id = target.user_id
+    _told_default(connection, target, saw=target.part == "understanding")
 
 
 @event.listens_for(WorkingItem, "before_insert")
@@ -2624,6 +2713,7 @@ class RecallReference(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     relation: Mapped[str] = mapped_column(String(16), nullable=False)
     fact_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     episode_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
@@ -2639,13 +2729,16 @@ class RecallReference(Base):
 
     __table_args__ = (
         CheckConstraint(f"relation IN ({_in(RECALL_RELATIONS)})", name="ck_recall_references_relation"),
-        CheckConstraint("num_nonnulls(fact_id, episode_id, event_id, item_id, message_id) = 1",
+        CheckConstraint("num_nonnulls(fact_id, episode_id, event_id, item_id, message_id, line_id) = 1",
                         name="ck_recall_references_target"),
         CheckConstraint("(span_start IS NULL) = (span_end IS NULL) AND (span_start IS NULL OR "
                         "(span_start >= 0 AND span_end > span_start))", name="ck_recall_references_span"),
         CheckConstraint("relation = 'referenced' OR span_start IS NULL", name="ck_recall_references_supplied_span"),
         ForeignKeyConstraint(["receipt_id", "user_id"], ["recall_receipts.id", "recall_receipts.user_id"],
                              ondelete="CASCADE", name="fk_recall_references_receipt"),
+        ForeignKeyConstraint(["line_id", "user_id"], ["page_lines.id", "page_lines.user_id"],
+                             ondelete="CASCADE", name="fk_recall_references_line"),
+        Index("ix_recall_references_line", "line_id", postgresql_where=sa_text("line_id IS NOT NULL")),
         ForeignKeyConstraint(["fact_id", "user_id"], ["semantic_memories.id", "semantic_memories.user_id"],
                              ondelete="CASCADE", name="fk_recall_references_fact"),
         ForeignKeyConstraint(["episode_id", "user_id"], ["episodic_memories.id", "episodic_memories.user_id"],
@@ -2655,7 +2748,8 @@ class RecallReference(Base):
         ForeignKeyConstraint(["item_id", "user_id"], ["working_items.id", "working_items.user_id"],
                              ondelete="CASCADE", name="fk_recall_references_item"),
         Index("uq_recall_references_supplied", "receipt_id", "fact_id", "episode_id", "event_id", "item_id",
-              "message_id", unique=True, postgresql_where=sa_text("relation = 'supplied'"), postgresql_nulls_not_distinct=True),
+              "message_id", "line_id", unique=True,
+              postgresql_where=sa_text("relation = 'supplied'"), postgresql_nulls_not_distinct=True),
         Index("ix_recall_references_receipt", "receipt_id"),
         Index("ix_recall_references_event", "event_id", postgresql_where=sa_text("event_id IS NOT NULL")),
         Index("ix_recall_references_item", "item_id", postgresql_where=sa_text("item_id IS NOT NULL")),
@@ -2740,6 +2834,7 @@ class RecallReconstructionSource(Base):
     fingerprint: Mapped[str] = mapped_column(String(32), nullable=False)
     said_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     fact_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     episode_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
@@ -2757,12 +2852,15 @@ class RecallReconstructionSource(Base):
     __table_args__ = (
         CheckConstraint(f"speaker IN ({_in(RECALL_HISTORY_SPEAKERS)})", name="ck_recall_reconstruction_sources_speaker"),
         CheckConstraint("num_nonnulls(fact_id, episode_id, event_id, item_id, message_id, observation_id, "
-                        "experience_id, session_event_id, thought_id) = 1",
+                        "experience_id, session_event_id, thought_id, line_id) = 1",
                         name="ck_recall_reconstruction_sources_target"),
         UniqueConstraint("reconstruction_id", "label", name="uq_recall_reconstruction_sources_label"),
         ForeignKeyConstraint(["reconstruction_id", "user_id"],
                              ["recall_reconstructions.id", "recall_reconstructions.user_id"],
                              ondelete="CASCADE", name="fk_recall_reconstruction_sources_reconstruction"),
+        ForeignKeyConstraint(["line_id", "user_id"], ["page_lines.id", "page_lines.user_id"],
+                             ondelete="CASCADE", name="fk_recall_reconstruction_sources_line"),
+        Index("ix_recall_reconstruction_sources_line", "line_id", postgresql_where=sa_text("line_id IS NOT NULL")),
         ForeignKeyConstraint(["fact_id", "user_id"], ["semantic_memories.id", "semantic_memories.user_id"],
                              ondelete="CASCADE", name="fk_recall_reconstruction_sources_fact"),
         ForeignKeyConstraint(["episode_id", "user_id"], ["episodic_memories.id", "episodic_memories.user_id"],

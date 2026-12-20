@@ -152,8 +152,10 @@ def test_her_prompt_carries_notes_in_the_standing_part_and_watch_lines_in_the_mo
 
 def test_a_quiet_conversation_is_reviewed_once_and_her_questions_become_her_thoughts(db_env):
     from app.db.models import (ChatMessage, Conversation, ConversationReview, MindThought, Observation, PersonWatch,
-                               PracticeNote, User, WorkingItem)
+                               PageLine, User, WorkingItem)
     from app.services import conversation_review as service
+    from app.services import people
+    from tests.db_support import note_line
 
     with db_env.db() as db:
         user = User(email=f"{uuid.uuid4().hex}@x.test", hashed_password="x", name="T")
@@ -166,8 +168,8 @@ def test_a_quiet_conversation_is_reviewed_once_and_her_questions_become_her_thou
                               ("user", "ok")):
             db.add(ChatMessage(conversation_id=conv.id, role=role, content=content))
             db.flush()
-        theirs = PracticeNote(user_id=user.id, surface="conversation", place="conversation", kind="person",
-                              source="user", text="Short replies when busy.")  # an older place: still the owner's
+        theirs = note_line(user.id, user.id, "Short replies when busy.", source="user")
+        people.owner_entity(db, user.id)
         db.add(theirs)
         db.commit()
         user_id, conv_id = user.id, conv.id
@@ -201,10 +203,9 @@ def test_a_quiet_conversation_is_reviewed_once_and_her_questions_become_her_thou
         assert (row.outcome, row.source, row.from_sequence, row.through_sequence) == ("reviewed", "app", 1, 3)
         assert row.people == [user_id]
         assert db.get(PersonWatch, (user_id, user_id)).lines == ["Reporting the score and where things ended up."]
-        kept = {n.text: n for n in db.query(PracticeNote).filter_by(user_id=user_id).all()}
+        kept = {n.content: n for n in db.query(PageLine).filter_by(user_id=user_id).all()}
         created = kept["After the attack I reported it."]
-        assert (created.status, created.surface, created.place, created.person_id) == (
-            "to_try", "conversation", str(user_id), user_id)
+        assert (created.status, created.part, created.entity_id) == ("to_try", "understanding", user_id)
         assert "Men want it short." not in kept  # the policy check dropped it
         assert db.query(WorkingItem).filter_by(user_id=user_id).count() == 0  # memory keeps it on its own worker
         thought = db.query(MindThought).filter_by(user_id=user_id).one()

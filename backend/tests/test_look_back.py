@@ -21,10 +21,10 @@ from app.ai import conversation_review as C
 from app.ai import memory_writer as W
 from app.ai.tools.mind import build_mind_tools
 from app.db.models import (
-    ChatMessage, ConversationReview, MemoryCorrection, MemoryLetGoRequest, MemoryWrite, MindEvaluation, PhoneOutbound,
-    PracticeNote, SemanticMemory, User,
+    ChatMessage, ConversationReview, MemoryLetGoRequest, MemoryWrite, MindEvaluation, PhoneOutbound,
+    PageLine, User,
 )
-from app.services import chat_look_back, conversation_review, look_back, memory_writer, mind_turn, people, phone_people, phone_review
+from app.services import chat_look_back, conversation_review, look_back, memory_writer, mind_turn, pages, people, phone_people, phone_review
 from tests.db_support import database, db_env  # noqa: F401
 from tests.test_memory_writer import (  # noqa: F401 - trail is a fixture there
     NOW, _conversation, _fact, _m, _memory, _person, _post, _say, _theo_and_maya, _user, trail,
@@ -82,7 +82,7 @@ def _claims(db) -> list[MemoryWrite]:
 
 
 def _notes(db) -> list[str]:
-    return list(db.scalars(select(PracticeNote.text)))
+    return list(db.scalars(select(PageLine.content).where(PageLine.part == "understanding")))
 
 
 # --------------------------------------------------------------------------- #
@@ -162,8 +162,8 @@ def test_only_the_second_step_is_retried_when_it_fails(database, traces) -> None
     assert models.calls == ["happened", "understood", "understood"]
     assert "Maya's mom lives in Toronto." in models.shown["understood"][1]  # read from the stored records
     with database() as db:
-        assert db.scalar(select(func.count()).select_from(SemanticMemory).where(
-            SemanticMemory.content == "Maya's mom lives in Toronto.")) == 1
+        assert db.scalar(select(func.count()).select_from(PageLine).where(
+            PageLine.content == "Maya's mom lives in Toronto.")) == 1
         [claim] = _claims(db)
         assert (claim.status, claim.last_error, claim.steps["understood"]["attempts"]) == ("written", None, 2)
     assert [r["outcome"] for r in traces("understood")] == ["pending: RuntimeError: model down", "reviewed"]
@@ -252,7 +252,7 @@ def test_a_result_that_lost_its_lease_is_never_kept(database) -> None:
 
     assert Models(slow).run() is False
     with database() as db:
-        assert "Maya's mom lives in Toronto." not in set(db.scalars(select(SemanticMemory.content)))
+        assert "Maya's mom lives in Toronto." not in set(db.scalars(select(PageLine.content)))
 
 
 def test_a_stretch_only_she_spoke_in_writes_nothing(database) -> None:
@@ -277,7 +277,7 @@ def test_what_was_let_go_corrected_or_erased_before_the_second_step_is_read_as_i
         RuntimeError("down"))
     assert models.run()
     with database() as db:
-        by = {f.content: f for f in db.scalars(select(SemanticMemory))}
+        by = {f.content: f for f in db.scalars(select(PageLine))}
         by["Maya's mom lives in Toronto."].let_go_at = LATER
         by["Maya does pottery."].content = "Maya does ceramics."
         db.commit()
@@ -306,12 +306,12 @@ def test_a_request_to_let_go_made_while_the_first_step_thinks_starts_it_over(dat
     with database() as db:
         [claim] = _claims(db)
         assert claim.status == "pending" and claim.last_error.startswith("happened: Changed")
-        assert "Maya's mom lives in Toronto." not in set(db.scalars(select(SemanticMemory.content)))
+        assert "Maya's mom lives in Toronto." not in set(db.scalars(select(PageLine.content)))
     assert models.run(now=LATER + timedelta(hours=1))
     assert "Maya's mom lives in Toronto." not in models.shown["understood"][0]  # kept as let go: not shown
     with database() as db:
-        assert db.scalar(select(SemanticMemory.let_go_at).where(
-            SemanticMemory.content == "Maya's mom lives in Toronto.")) is not None
+        assert db.scalar(select(PageLine.let_go_at).where(
+            PageLine.content == "Maya's mom lives in Toronto.")) is not None
 
 
 def test_the_second_step_is_told_what_they_asked_to_let_go(database) -> None:
@@ -328,21 +328,22 @@ def test_the_second_step_is_told_what_they_asked_to_let_go(database) -> None:
 
 def test_a_correction_made_while_either_step_thinks_is_honoured(database) -> None:
     with database() as db:
-        user, conversation, *_ = _theo_and_maya(db)
+        user, conversation, maya, _ = _theo_and_maya(db)
         said = db.scalar(select(ChatMessage.id).where(ChatMessage.conversation_sequence == 3))
 
     def corrected():
         with database() as db:
-            db.add(MemoryCorrection(user_id=user.id, source_message_id=said, subject="Maya's mom", previous_value="Toronto",
-                                    new_value="Vancouver", kind="mistaken", user_words="since last month", said_at=NOW,
-                                    fingerprint=uuid.uuid4().hex[:32]))
+            line = _fact(db, db.get(User, user.id), "Maya's mom lives in Toronto.", entity_id=maya.id)
+            pages.settle(db, line, "Maya's mom lives in Vancouver.", told_by=user.id,
+                         sources=[pages.cited({"app": str(said)}, user.id)], said_at=NOW, reason="correction",
+                         was="Toronto", now="Vancouver", words="since last month")
             db.commit()
         return W.Writing(memories=[_memory(refs=["m1"], value="Toronto"),
                                    _memory(refs=["m3"], key="hobby:pottery", content="Maya does pottery.")])
 
     def reworded():
         with database() as db:
-            fact = db.scalar(select(SemanticMemory).where(SemanticMemory.normalized_key == "hobby:pottery"))
+            fact = db.scalar(select(PageLine).where(PageLine.normalized_key == "hobby:pottery"))
             fact.content = "Maya does ceramics."
             db.commit()
         return C.Review(summary="ok", changes=[_note(text_="They follow Maya's pottery.")])
@@ -350,7 +351,7 @@ def test_a_correction_made_while_either_step_thinks_is_honoured(database) -> Non
     models = Models(corrected, reworded)
     assert models.run()
     with database() as db:
-        assert "Maya's mom lives in Toronto." not in set(db.scalars(select(SemanticMemory.content)))
+        assert "Maya's mom lives in Toronto." not in set(db.scalars(select(PageLine.content)))
         assert _notes(db) == []  # the second step read something that changed: it starts over
         assert _claims(db)[0].last_error.startswith("understood: Changed")
     models.review = C.Review(summary="ok", changes=[_note()])
@@ -444,7 +445,7 @@ def test_a_reworded_memory_is_left_out_on_the_phone(trail, monkeypatch) -> None:
                     RuntimeError("down"))
     assert models.run(now=_soon())
     with trail.db() as db:
-        db.scalar(select(SemanticMemory)).content = "Theo's mom is in hospital, Vincent told me."
+        db.scalar(select(PageLine)).content = "Theo's mom is in hospital, Vincent told me."
         db.commit()
     models.review = C.Review(summary="ok")
     assert models.run(now=_soon() + timedelta(hours=1))

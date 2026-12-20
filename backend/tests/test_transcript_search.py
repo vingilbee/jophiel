@@ -17,6 +17,7 @@ from app.services import chat as chat_service
 from app.services import recall, recall_references, transcript_search
 from tests.db_support import database  # noqa: F401  (fixture)
 from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture)
+from tests.db_support import fact_line
 from tests.test_desktop_sessions import _user, alice, bob, db  # noqa: F401  (fixtures)
 
 RIVERS = ("Rivers carry fresh water from land to the sea, while oceans hold salt water and cover about seventy "
@@ -195,13 +196,12 @@ def test_her_tools_search_what_was_said_and_give_a_rundown_within_one_budget(db,
 
     from app.ai.recall.contracts import RecallResult
     from app.ai.tools.memory.recall import build_recall_tools
-    from app.db.models import SemanticMemory
 
     monkeypatch.setattr("app.ai.tools.memory.recall.SessionLocal", db_session.SessionLocal)
     conversation = _conversation(db, alice, "Geography chat")
     answer = _say(db, conversation, "assistant", RIVERS)
     asking = _say(db, conversation, "user", "what did you tell me about rivers and oceans?")
-    db.add(SemanticMemory(user_id=alice.id, kind="preference", normalized_key="preference:sea",
+    db.add(fact_line(user_id=alice.id, kind="preference", normalized_key="preference:sea",
                           content="The user loves the sea.", importance=0.5, confidence=0.9))
     db.commit()
     turn = recall_references.TurnRecall(alice.id, conversation.id, "UTC", NOW, None, RecallResult("not_searched"),

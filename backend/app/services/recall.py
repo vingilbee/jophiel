@@ -1,7 +1,8 @@
 """Shared recall (docs/COLUMBINA_MEMORY_SESSION3_RECALL_SPEC.md §4-8): the one read service over what she
 remembers, used by replies, hard thoughts and her read tools.
 
-Four stores, each read by its own adapter: facts (``semantic_memories``), episodes
+Four stores, each read by its own adapter: lines on people's pages (``page_lines``: basics and her
+understanding), episodes
 (``episodic_memories``), memory events (``memory_events``: what happened, in a context) and working
 items (``working_items``: goals, promises, intentions, questions). A request becomes typed records plus
 what the search covered; rendering is the caller's business (``render``).
@@ -17,11 +18,11 @@ along unmatched.
 
 The user's core: standing constraints (important preferences and constraints, the peanut allergy) ride along
 with every reply and hard thought on slots of their own (``STANDING_SLOTS``), so ranking other records higher
-can never crowd them out. It's read from the facts on every search, never kept as a copy. When more than one
+can never crowd them out. It's read from the pages on every search, never kept as a copy. When more than one
 memory fits what the message points at ("my sister" with two sisters), all of them come back and the result
 says so: recall never picks one.
 
-Read-only toward what's remembered: the only writes are access counts on facts and episodes (as before).
+Read-only toward what's remembered: the only writes are access counts on episodes.
 Reading a memory never makes it more certain. An adapter that fails makes the result ``partial``, all of
 them ``failed``; neither is ever turned into ``no_match``.
 """
@@ -52,7 +53,7 @@ from app.ai.recall.contracts import (
 from app.core.config import get_settings
 from app.db.models import (
     DESKTOP_TERMINAL_STATES, DesktopSession, DesktopSessionEvent, EpisodicMemory, GameExperience, MemoryContext,
-    MemoryConflict, MemoryEvent, MemoryEventEmbedding, MemoryEvidence, Observation, SemanticMemory, WorkingItem,
+    MemoryEvent, MemoryEventEmbedding, MemoryEvidence, Observation, PageLine, WorkingItem,
 )
 
 log = logging.getLogger(__name__)
@@ -74,7 +75,7 @@ REFERENCE_BONUS = 0.3  # the message names or points at it
 _POSSESSIVE_RE = re.compile(r"\b(?:my|our)\s+([a-z]+)(?:['’]s|s['’])?(?:\s+([a-z]+))?", re.IGNORECASE)
 _NAME_RE = re.compile(r"\b[A-Z][a-zA-Z]+")
 _WORD = re.compile(r"[A-Za-z]+")
-KIND_LABEL = {"fact": "facts", "episode": "episodes", "event": "events", "item": "goals, promises and your own conclusions",
+KIND_LABEL = {"line": "what you know and understand of people", "episode": "episodes", "event": "events", "item": "goals, promises and your own conclusions",
               "message": "what was said in your conversations"}
 
 
@@ -86,14 +87,6 @@ def _utc(moment: datetime | None) -> datetime | None:
 
 def _fingerprint(*parts) -> str:
     return hashlib.sha256("|".join("" if p is None else str(p) for p in parts).encode()).hexdigest()[:16]
-
-
-def _subject(fact: SemanticMemory):
-    """Who a fact is about besides the owner (services/people.py): the owner's own row fingerprints as no entity,
-    so a fact's fingerprint didn't change when it got one."""
-    from app.services import people
-
-    return people.subject(fact)
 
 
 _shared_embeddings: ContextVar[dict[str, list[float] | None] | None] = ContextVar("recall_shared_embeddings",
@@ -197,6 +190,7 @@ class _Candidate:
     importance: float = 0.5
     confidence: float = 1.0
     echo_of: uuid.UUID | None = None  # an event that restates this item
+    earlier: str = ""  # what a line said before, when the search is for the past too
     admitted: bool = False
 
 
@@ -261,8 +255,8 @@ def search(db: Session, req: RecallRequest) -> RecallResult:
     # have no context recorded: they're searched anyway, and the coverage says so).
     strict = bool(req.context_ids or req.context_query) and req.purpose == "explicit_search"
     if strict:
-        s.coverage["context_filter"] = ("events and goals limited to the named context; facts and episodes "
-                                        "have no context recorded and were searched without it")
+        s.coverage["context_filter"] = ("events and goals limited to the named context; what you know of "
+                                        "people and episodes have no context recorded and were searched without it")
     direct: dict[MemoryRef, MemoryRecord] = {}
     for ref in req.prior_refs:
         record = _read_one(db, req.user_id, ref, s)
@@ -281,7 +275,7 @@ def search(db: Session, req: RecallRequest) -> RecallResult:
     adapters: dict[Kind, Callable[[], list[_Candidate]]] = {
         "event": lambda: _events(db, req, s, named | anchors),
         "item": lambda: _items(db, req, s, named | anchors),
-        "fact": lambda: _facts(db, req, s),
+        "line": lambda: _lines(db, req, s),
         "episode": lambda: _episodes(db, req, s),
     }
     for kind in req.kinds:
@@ -300,10 +294,16 @@ def search(db: Session, req: RecallRequest) -> RecallResult:
         # Let go (services/memory_let_go.py): never put in front of her on its own; only when the words she's
         # answering bring it up themselves (named or matched word for word), and then marked.
         ranked = [c for c in ranked if c.record.let_go is None or {"lexical", "reference"} & set(c.record.matched)]
+    if req.skip_lines:
+        here = [c for c in ranked if c.record.ref.kind == "line" and uuid.UUID(c.record.ref.id) in req.skip_lines]
+        if here:
+            s.coverage["already_shown"] = len(here)
+            ranked = [c for c in ranked if c not in here]
     chosen, more = _choose(req, s, ranked, direct)
     if req.purpose != "explicit_search":
         _count_access(db, chosen)
-    status = ("partial" if s.errors else "matched") if chosen else ("partial" if s.errors else "no_match")
+    # What matched and is already in front of her is a match too: never "found nothing".
+    status = "partial" if s.errors else "matched" if chosen or s.coverage.get("already_shown") else "no_match"
     scope = {"contexts": sorted(s.contexts[c].label for c in named) if named else "all",
              "intent": req.intent, "kinds": list(ran)}
     if req.time_range:
@@ -382,24 +382,30 @@ def _item_record(entry: WorkingItem, s: _Search) -> MemoryRecord:
         reason=entry.reason, time=span, user_words=entry.user_words)
 
 
-def _fact_record(fact: SemanticMemory) -> MemoryRecord:
+def _line_record(line: PageLine) -> MemoryRecord:
     from app.services import memory_time
 
-    history = (fact.metadata_ or {}).get("history") or []
-    corrected = next((h for h in reversed(history) if h.get("reason") == "correction"), None)
-    note = f'corrected by the user; it said before: "{corrected["content"]}"' if corrected else None
-    if fact.status == "active" and fact.historical:
-        note = "; ".join(x for x in ("how things were, not how they are now", note) if x)
-    applicability = ("past" if fact.historical else "current") if fact.status == "active" else "no_longer_current"
+    understanding = line.part == "understanding"
+    notes = []
+    if line.sides:
+        notes.append("unresolved: both sides are in it, and nothing has settled which holds")
+    if line.historical:
+        notes.append("how things were, not how they are now")
+    if understanding and line.status == "to_try":
+        notes.append("you're not sure of it yet")
+    before = next((h for h in line.history or [] if h.get("content") and h["content"] != line.content), None)
+    if before is not None and not understanding:
+        why = {"correction": "corrected by the user; ", "edited": "reworded by the user; "}.get(before.get("reason"), "")
+        notes.append(f'{why}it said before: "{before["content"]}"')
     return MemoryRecord(
-        ref=MemoryRef("fact", str(fact.id)), subkind=fact.kind, content=fact.content, context_id=None,
+        ref=MemoryRef("line", str(line.id)), subkind=line.kind, content=line.content, context_id=None,
         context_label=None, occurred_at=None, occurred_until=None, scheduled_at=None,
-        recorded_at=_utc(fact.created_at), updated_at=_utc(fact.last_confirmed_at), status=fact.status,
-        epistemic="reported", evidence=None,
-        fingerprint=_fingerprint("fact", fact.id, fact.revision, fact.status, fact.content, _subject(fact),
-                                 fact.attribute, fact.value, fact.historical, fact.time_words, fact.time_start),
-        matched=(), applicability=applicability,
-        lifecycle=note if fact.status == "active" else "replaced by a later fact", time=memory_time.span(fact))
+        recorded_at=_utc(line.created_at), updated_at=_utc(line.updated_at), status=line.status,
+        epistemic="inferred" if understanding else "reported", evidence=None,
+        fingerprint=_fingerprint("line", line.id, line.revision, line.status, line.content, line.entity_id,
+                                 line.historical, line.time_words, line.time_start),
+        matched=(), applicability="past" if line.historical else "current", lifecycle="; ".join(notes) or None,
+        time=memory_time.span(line))
 
 
 def _episode_record(episode: EpisodicMemory) -> MemoryRecord:
@@ -459,15 +465,14 @@ def _items(db: Session, req: RecallRequest, s: _Search, pulled: set[uuid.UUID]) 
     return [_Candidate(record) for record in records]
 
 
-def _facts(db: Session, req: RecallRequest, s: _Search) -> list[_Candidate]:
-    now = req.now.astimezone(timezone.utc).replace(tzinfo=None)
-    statuses = ("active", "superseded") if req.intent == "historical" else ("active",)
-    rows = db.scalars(select(SemanticMemory).where(
-        SemanticMemory.user_id == req.user_id, SemanticMemory.status.in_(statuses),
-        or_(SemanticMemory.expires_at.is_(None), SemanticMemory.expires_at > now)))
-    rows = list(rows)
-    records = annotate(db, [_fact_record(f) for f in rows])
-    return [_Candidate(r, f.embedding, f.importance, f.confidence) for r, f in zip(records, rows)]
+def _lines(db: Session, req: RecallRequest, s: _Search) -> list[_Candidate]:
+    rows = list(db.scalars(select(PageLine).where(
+        PageLine.user_id == req.user_id, or_(PageLine.expires_at.is_(None), PageLine.expires_at > req.now))))
+    records = annotate(db, [_line_record(line) for line in rows])
+    return [_Candidate(r, line.embedding, line.importance, line.confidence,
+                       earlier=" ".join(h.get("content") or "" for h in line.history or [])
+                       if req.intent == "historical" else "")
+            for r, line in zip(records, rows)]
 
 
 def _episodes(db: Session, req: RecallRequest, s: _Search) -> list[_Candidate]:
@@ -520,9 +525,9 @@ def _rank(req: RecallRequest, s: _Search, candidates: list[_Candidate], named: s
         if c.vector is not None:
             vector = s.query_vector()
             semantic = max(0.0, _cosine(vector, c.vector)) if vector else 0.0
-        if r.ref.kind in ("fact", "episode"):
+        if r.ref.kind in ("line", "episode"):
             # The scoring the old lookup used, unchanged (long_term_memory.retrieve_for_prompt).
-            lexical = len(words & _words(r.content)) / max(1, len(words))
+            lexical = len(words & _words(f"{r.content} {c.earlier}")) / max(1, len(words))
             recency = 0.0
             if r.ref.kind == "episode" and r.occurred_at:
                 age_days = max(0.0, (req.now - r.occurred_at).total_seconds() / 86400)
@@ -577,7 +582,7 @@ def _standing(c: _Candidate) -> bool:
     message is about."""
     from app.services.long_term_memory import ALWAYS_IMPORTANCE, ALWAYS_KINDS
 
-    return c.record.ref.kind == "fact" and c.record.subkind in ALWAYS_KINDS and c.importance >= ALWAYS_IMPORTANCE
+    return c.record.ref.kind == "line" and c.record.subkind in ALWAYS_KINDS and c.importance >= ALWAYS_IMPORTANCE
 
 
 def _ambiguous(s: _Search, records: list[MemoryRecord]) -> bool:
@@ -592,7 +597,7 @@ def _ambiguous(s: _Search, records: list[MemoryRecord]) -> bool:
         return True
     for pointer in s.pointers:
         named = [_names(r.content) for r in records
-                 if r.ref.kind == "fact" and pointer in {_base(w) for w in _WORD.findall(r.content or "")}]
+                 if r.ref.kind == "line" and pointer in {_base(w) for w in _WORD.findall(r.content or "")}]
         named = [n for n in named if n]
         if any(not (a & b) for i, a in enumerate(named) for b in named[i + 1:]):
             return True
@@ -673,12 +678,10 @@ def _choose(req: RecallRequest, s: _Search, ranked: list[_Candidate],
 
 def _count_access(db: Session, records: list[MemoryRecord]) -> None:
     now = datetime.now(timezone.utc)
-    facts = [uuid.UUID(r.ref.id) for r in records if r.ref.kind == "fact"]
     episodes = [uuid.UUID(r.ref.id) for r in records if r.ref.kind == "episode"]
-    for model, ids, stamp in ((SemanticMemory, facts, now.replace(tzinfo=None)), (EpisodicMemory, episodes, now)):
-        for row in (db.scalars(select(model).where(model.id.in_(ids))) if ids else []):
-            row.last_accessed_at = stamp
-            row.access_count = (row.access_count or 0) + 1
+    for row in (db.scalars(select(EpisodicMemory).where(EpisodicMemory.id.in_(episodes))) if episodes else []):
+        row.last_accessed_at = now
+        row.access_count = (row.access_count or 0) + 1
 
 
 # --------------------------------------------------------------------------- #
@@ -686,53 +689,9 @@ def _count_access(db: Session, records: list[MemoryRecord]) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _unresolved(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
-    """A current fact a message disagreed with, not settled which holds (services/memory_conflicts.py): still
-    what memory says, marked unresolved with the user's words, so no reader takes it as settled."""
-    facts = [uuid.UUID(r.ref.id) for r in records if r.ref.kind == "fact" and r.applicability == "current"]
-    if not facts:
-        return records
-    from app.services import memory_conflicts
-
-    by_fact: dict[uuid.UUID, list[MemoryConflict]] = {}
-    for row in db.scalars(select(MemoryConflict).where(MemoryConflict.fact_id.in_(facts),
-                                                       MemoryConflict.status == "open")
-                          .order_by(MemoryConflict.created_at)):
-        by_fact.setdefault(row.fact_id, []).append(row)
-    if not by_fact:
-        return records
-    out = []
-    for record in records:
-        note = memory_conflicts.note(by_fact.get(uuid.UUID(record.ref.id), [])) if record.ref.kind == "fact" else None
-        if note:
-            record = replace(record, lifecycle="; ".join(x for x in (record.lifecycle, note) if x))
-        out.append(record)
-    return out
-
-
-def _held(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
-    """An open item a fact it relies on changed under (services/memory_dependencies.py): being rechecked, or
-    may be out of date. Said on every read path, so no reader takes it as checked."""
-    items = [uuid.UUID(r.ref.id) for r in records if r.ref.kind == "item"]
-    if not items:
-        return records
-    from app.services import memory_dependencies
-
-    held = memory_dependencies.holds(db, item_ids=items)
-    if not held:
-        return records
-    out = []
-    for record in records:
-        hold = held.get(uuid.UUID(record.ref.id)) if record.ref.kind == "item" else None
-        if hold:
-            record = replace(record, lifecycle="; ".join(x for x in (record.lifecycle, memory_dependencies.HOLD_TEXT[hold]) if x))
-        out.append(record)
-    return out
-
-
 def _about(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
     """Who or what each record is about or involves (services/memory_entities.py), in words and by id."""
-    ids = {kind: [uuid.UUID(r.ref.id) for r in records if r.ref.kind == kind] for kind in ("fact", "item", "episode")}
+    ids = {kind: [uuid.UUID(r.ref.id) for r in records if r.ref.kind == kind] for kind in ("line", "item", "episode")}
     if not records or not any(ids.values()):
         return records
     from app.services import memory_entities
@@ -740,7 +699,7 @@ def _about(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
     found = {}
     # Records carry no owner: each row's own owner, so an entity is only ever another record's of the same user.
     for user_id in _owners(db, ids):
-        found.update(memory_entities.about(db, user_id, facts=ids["fact"], items=ids["item"],
+        found.update(memory_entities.about(db, user_id, lines=ids["line"], items=ids["item"],
                                            episodes=ids["episode"]))
     out = []
     for record in records:
@@ -753,16 +712,16 @@ def _about(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
 
 
 def _told(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
-    """Who told her each fact or episode, when it wasn't the user (PLAN_PEOPLE_P2.md), and whether it was let go and
+    """Who told her each line or episode, when it wasn't the user (PLAN_PEOPLE_P2.md), and whether it was let go and
     at whose asking (services/memory_let_go.py), in words."""
-    ids = {kind: [uuid.UUID(r.ref.id) for r in records if r.ref.kind == kind] for kind in ("fact", "episode", "item")}
+    ids = {kind: [uuid.UUID(r.ref.id) for r in records if r.ref.kind == kind] for kind in ("line", "episode", "item")}
     if not records or not any(ids.values()):
         return records
     from app.db.models import MemoryEntity
     from app.services import memory_entities
 
     rows: dict[uuid.UUID, tuple] = {}
-    for model, kind in ((SemanticMemory, "fact"), (EpisodicMemory, "episode")):
+    for model, kind in ((PageLine, "line"), (EpisodicMemory, "episode")):
         if ids[kind]:
             rows.update({r.id: (r.user_id, r.told_by_entity_id, r.basis, r.let_go_by) for r in db.scalars(
                 select(model).where(model.id.in_(ids[kind])))})
@@ -792,7 +751,7 @@ def _told(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
 
 def _owners(db: Session, ids: dict[str, list[uuid.UUID]]) -> set[uuid.UUID]:
     owners: set[uuid.UUID] = set()
-    for kind, model in (("fact", SemanticMemory), ("item", WorkingItem), ("episode", EpisodicMemory)):
+    for kind, model in (("line", PageLine), ("item", WorkingItem), ("episode", EpisodicMemory)):
         if ids[kind]:
             owners |= set(db.scalars(select(model.user_id).where(model.id.in_(ids[kind])).distinct()))
     return owners
@@ -802,9 +761,8 @@ def annotate(db: Session, records: list[MemoryRecord]) -> list[MemoryRecord]:
     """What a correction changed, the same on every read path (search, ``read``, ``timeline``, the reread of
     an answer's references, history expansion): an event quoting an item's wording from before a correction
     revised it is history, no longer what the item says (docs/COLUMBINA_MEMORY_CORRECTIONS.md); an item a
-    correction revised says so; a fact a message disagreed with says it's unresolved. Never applied twice: it
-    reads only what's stored."""
-    records = _told(db, _held(db, _about(db, _unresolved(db, records))))
+    correction revised says so. Never applied twice: it reads only what's stored."""
+    records = _told(db, _about(db, records))
     wording = [int(r.ref.id) for r in records if r.ref.kind == "event" and r.subkind in _ITEM_WORDING]
     items = {uuid.UUID(r.ref.id) for r in records if r.ref.kind == "item"}
     about = dict(db.execute(select(MemoryEvent.id, MemoryEvent.item_id).where(
@@ -844,10 +802,10 @@ def _with_evidence(db: Session, records: list[MemoryRecord]) -> list[MemoryRecor
     ended = _ended_sessions(db, links)
     from app.services import attachment_memory
 
-    facts = [uuid.UUID(r.ref.id) for r in records if r.ref.kind == "fact"]
+    lines = [uuid.UUID(r.ref.id) for r in records if r.ref.kind == "line"]
     try:
-        files = attachment_memory.sources(db, facts)
-    except Exception:  # noqa: BLE001 - a fact reads without its file sources rather than not at all
+        files = attachment_memory.sources(db, lines)
+    except Exception:  # noqa: BLE001 - a line reads without its file sources rather than not at all
         log.exception("recall: reading file sources failed")
         files = {}
     out = []
@@ -861,9 +819,13 @@ def _with_evidence(db: Session, records: list[MemoryRecord]) -> list[MemoryRecor
             out.append(replace(record, evidence=evidence, lifecycle=lifecycle))
         elif record.ref.kind == "message":
             out.append(record)
-        elif record.ref.kind == "fact":
-            fact = db.get(SemanticMemory, uuid.UUID(record.ref.id))
-            evidence = (Evidence("origin", "message", str(fact.source_message_id)),) if fact and fact.source_message_id else ()
+        elif record.ref.kind == "line":
+            line = db.get(PageLine, uuid.UUID(record.ref.id))
+            # A phone message isn't kept: the conversation it was in is. The owner's own edit is its own source.
+            evidence = tuple(Evidence("origin", "message", x["app"]) if "app" in x else
+                             Evidence("origin", "phone", str(x.get("phone") or "")) for x in (line.sources if line else []))
+            if line is not None and line.source == "user":
+                evidence += (Evidence("origin", "owner", str(line.user_id)),)
             read = files.get(uuid.UUID(record.ref.id), [])
             evidence += tuple(Evidence(attachment_memory.ROLE, "observation", str(f.observation_id)) for f in read)
             out.append(replace(record, evidence=evidence, read_from=tuple(f.line for f in read)))
@@ -921,12 +883,12 @@ def _read_one(db: Session, user_id: uuid.UUID, ref: MemoryRef, s: _Search | None
         from app.services import transcript_search
 
         return transcript_search.read(db, user_id, ref.id)
-    model = {"event": MemoryEvent, "item": WorkingItem, "fact": SemanticMemory, "episode": EpisodicMemory}[ref.kind]
+    model = {"event": MemoryEvent, "item": WorkingItem, "line": PageLine, "episode": EpisodicMemory}[ref.kind]
     row = db.get(model, int(ref.id) if ref.kind == "event" else uuid.UUID(ref.id))
     if row is None or row.user_id != user_id or getattr(row, "status", None) == "deleted":
         return None
-    if ref.kind in ("fact", "episode"):
-        return annotate(db, [_fact_record(row) if ref.kind == "fact" else _episode_record(row)])[0]
+    if ref.kind in ("line", "episode"):
+        return annotate(db, [_line_record(row) if ref.kind == "line" else _episode_record(row)])[0]
     if s is None:
         s = _Search(db, RecallRequest(user_id=user_id, query="", purpose="explicit_search",
                                       now=datetime.now(timezone.utc)))
@@ -1079,9 +1041,6 @@ def _when(moment: datetime, now: datetime, zone: ZoneInfo) -> str:
     return f"{local:%a %d %b %Y, %H:%M} ({zone.key}; {_ago(moment, now)})"
 
 
-_WHOSE = {"fact": "something they told you", "episode": "an episode", "event": "an event", "item": ""}
-
-
 def _message_line(record: MemoryRecord, now: datetime, zone: ZoneInfo) -> str:
     """A transcript passage: who said it, when, where, and that it's what was said, not a checked fact."""
     where = f' in "{record.context_label}"' if record.context_label else ""
@@ -1098,7 +1057,7 @@ def _message_line(record: MemoryRecord, now: datetime, zone: ZoneInfo) -> str:
 def _record_line(record: MemoryRecord, now: datetime, zone: ZoneInfo) -> str:
     if record.ref.kind == "message":
         return _message_line(record, now, zone)
-    where = record.context_label or ("no context recorded (older memory)" if record.ref.kind in ("fact", "episode")
+    where = record.context_label or ("no context recorded (older memory)" if record.ref.kind in ("line", "episode")
                                      else "unknown context")
     head = f"- [{record.ref}] {record.subkind}"
     if record.ref.kind == "item":
@@ -1117,7 +1076,7 @@ def _record_line(record: MemoryRecord, now: datetime, zone: ZoneInfo) -> str:
                      else "when it happened is unknown")
     if record.scheduled_at and record.subkind != "plan":
         parts.append(f"due {_when(record.scheduled_at, now, zone)}")
-    if record.ref.kind in ("fact", "item"):
+    if record.ref.kind in ("line", "item"):
         parts.append(f"recorded {_when(record.recorded_at, now, zone)} (when it was written down, not when it "
                      "happened)")
     parts.append(record.epistemic)
@@ -1153,6 +1112,9 @@ def status_line(result: RecallResult) -> str:
         notes.append(f"some memory couldn't be read ({missing}): what's here is incomplete")
     if result.coverage.get("truncated") or result.coverage.get("more_matches"):
         notes.append("more matched than is shown")
+    if result.coverage.get("already_shown"):
+        notes.append(f"{result.coverage['already_shown']}{' more' if result.records else ''} matched that you already "
+                     "have in front of you, in what you know and understand of them")
     if result.coverage.get("references_gone"):
         notes.append("something your last answer used has since been removed or changed")
     if result.coverage.get("references_set_aside"):
@@ -1165,7 +1127,7 @@ def status_line(result: RecallResult) -> str:
     tail = (" (" + "; ".join(notes) + ")") if notes else ""
     if result.status == "no_match":
         return f"Memory search ran (looked in: {looked}) and found nothing that matches{tail}."
-    return f"Memory search ran (looked in: {looked}){tail}:"
+    return f"Memory search ran (looked in: {looked}){tail}{':' if result.records else '.'}"
 
 
 def render(result: RecallResult, *, now: datetime, zone: str | None) -> str:
@@ -1182,7 +1144,7 @@ def render(result: RecallResult, *, now: datetime, zone: str | None) -> str:
 BUNDLE_SECTIONS = (
     ("standing", "Always applies (a standing constraint: it holds whatever the topic, and doesn't answer the "
                  "question by itself)"),
-    ("unresolved", "Unresolved (something they said doesn't match this, and nothing has settled which holds: "
+    ("unresolved", "Unresolved (people told you different things, and nothing has settled which holds: "
                    "don't settle it yourself)"),
     ("current", "What holds now"),
     ("open", "Open plans, goals, promises and questions"),
@@ -1225,7 +1187,7 @@ def render_bundle(result: RecallResult, *, now: datetime, zone: str | None) -> s
 
 
 def render_legacy(result: RecallResult) -> str | None:
-    """The old long-term block (facts and episodes only), for callers that read it as text: the same lines
+    """The old long-term block (lines and episodes only), for callers that read it as text: the same lines
     ``retrieve_for_prompt`` always made, now ranked by this service."""
     lines = []
     for record in result.records:
@@ -1233,7 +1195,7 @@ def render_legacy(result: RecallResult) -> str | None:
             source = record.subkind if record.subkind != "episode" else None
             label = f"episode, {record.occurred_at:%Y-%m-%d}" + (f", {source}" if source else "")
             lines.append(f"- [{label}] {record.content}")
-        elif record.ref.kind == "fact":
+        elif record.ref.kind == "line":
             unresolved = next((part for part in (record.lifecycle or "").split("; ") if part.startswith("unresolved:")),
                               None)
             lines.append(f"- [{record.subkind}] {record.content}" + (f" ({unresolved})" if unresolved else ""))

@@ -19,6 +19,10 @@ from tests.test_desktop_sessions import _user, alice, db  # noqa: F401  (fixture
 from tests.test_memory_corrections import _conversation, _exchange
 from tests.test_memory_forget import on  # noqa: F401  (autouse settings fixture)
 
+import pytest
+
+pytestmark = pytest.mark.skip(reason="nothing calls it since one page per person; goes with its module at the end of step 2")
+
 VEC = [1.0, 0.0, 0.0]
 NEAR = [0.99, 0.05, 0.0]
 

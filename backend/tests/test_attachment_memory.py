@@ -12,13 +12,11 @@ from sqlalchemy import func, select
 
 from app.ai.recall.contracts import MemoryRef, RecallRequest
 from app.db.models import MemoryEvidence
-from app.schemas.long_term_memory import MemoryCandidate
-from app.services import asset_store, attachment_memory, observation, recall
-from tests.db_support import database  # noqa: F401  (fixture)
+from app.services import chat as chat_service
+from app.services import asset_store, attachment_memory, observation, pages, recall
+from tests.db_support import database, fact_line  # noqa: F401  (fixture)
 from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture)
 from tests.test_desktop_sessions import _user, alice, db  # noqa: F401  (fixtures)
-from tests.test_memory_claims import _fact, _reads, _run, _said, on  # noqa: F401  (autouse fixture)
-from tests.test_memory_corrections import _conversation
 
 NOW = datetime(2026, 11, 2, 9, 0, tzinfo=timezone.utc)
 
@@ -41,25 +39,43 @@ def _read_file(db, user, conversation, message, asset_id, *, pages="120-128", mo
     db.commit()
 
 
-def _lease_ends():
-    return _reads([MemoryCandidate(kind="fact", normalized_key="home:lease_end", content="The user's lease ends in March.",
-                                   importance=0.7, confidence=0.9, operation="upsert")])
+def _conversation(db, user):
+    return chat_service.get_or_create_conversation(db, user_id=user.id, conversation_id=None)
+
+
+def _said(db, conversation, words, answer):
+    turn = uuid.uuid4()
+    asked = chat_service.add_message(db, conversation=conversation, role="user", content=words, turn_id=turn)
+    chat_service.add_message(db, conversation=conversation, role="assistant", content=answer, turn_id=turn)
+    db.commit()
+    return asked
+
+
+def _learned(db, user, asked):
+    """What the look back keeps of it: the line, and the files she read answering that message."""
+    line = fact_line(user_id=user.id, kind="fact", normalized_key="home:lease_end", importance=0.7,
+                     content="The user's lease ends in March.", source_message_id=asked.id)
+    db.add(line)
+    db.flush()
+    pages._evidence(db, line, line.sources, "origin")
+    attachment_memory.link_reads(db, user.id, asked.id, [line.id])
+    db.commit()
+    return line
 
 
 def _shown(db, user, fact):
-    result = recall.read(db, user.id, MemoryRef("fact", str(fact.id)), include_evidence=True)
+    result = recall.read(db, user.id, MemoryRef("line", str(fact.id)), include_evidence=True)
     return result, recall.render(result, now=NOW, zone="Europe/Lisbon")
 
 
 def test_a_fact_learned_while_she_read_a_file_names_the_file_and_pages(db, alice, monkeypatch):
     conversation = _conversation(db, alice)
     asset_id = asset_store.save_bytes(alice.id, b"lease text", filename="lease.txt").asset_id
-    asked, job = _said(db, conversation, "when does my lease end? it's attached", "Page 121 says it ends in March.")
+    asked = _said(db, conversation, "when does my lease end? it's attached", "Page 121 says it ends in March.")
     _read_file(db, alice, conversation, asked, asset_id)
     _read_file(db, alice, conversation, asked, asset_id, pages="121", mode="find", query="end date")
-    _run(db, monkeypatch, job, _lease_ends())
+    fact = _learned(db, alice, asked)
 
-    fact = _fact(db, alice, "home:lease_end")
     result, text = _shown(db, alice, fact)
     (record,) = result.records
     assert record.read_from == (f'"lease.pdf", pages 120-128 [file {asset_id}]',
@@ -70,18 +86,17 @@ def test_a_fact_learned_while_she_read_a_file_names_the_file_and_pages(db, alice
     assert attachment_memory.link_reads(db, alice.id, asked.id, [fact.id]) == 2
     db.commit()
     assert db.scalar(select(func.count()).select_from(MemoryEvidence).where(
-        MemoryEvidence.fact_id == fact.id, MemoryEvidence.role == "basis")) == 2
+        MemoryEvidence.line_id == fact.id, MemoryEvidence.role == "basis")) == 2
 
 
 def test_a_deleted_file_leaves_the_fact_readable_with_its_evidence_said_gone(db, alice, monkeypatch):
     conversation = _conversation(db, alice)
     asset_id = asset_store.save_bytes(alice.id, b"lease text", filename="lease.txt").asset_id
-    asked, job = _said(db, conversation, "when does my lease end?", "It ends in March (page 121).")
+    asked = _said(db, conversation, "when does my lease end?", "It ends in March (page 121).")
     _read_file(db, alice, conversation, asked, asset_id)
-    _run(db, monkeypatch, job, _lease_ends())
+    fact = _learned(db, alice, asked)
     asset_store.delete_user_files(alice.id)
 
-    fact = _fact(db, alice, "home:lease_end")
     result, text = _shown(db, alice, fact)
     assert result.status == "matched" and fact.content in text
     (record,) = result.records
@@ -96,15 +111,14 @@ def test_a_deleted_file_leaves_the_fact_readable_with_its_evidence_said_gone(db,
 def test_only_her_reads_in_that_exchange_count_and_a_failing_file_check_claims_nothing(db, alice, monkeypatch):
     conversation = _conversation(db, alice)
     asset_id = asset_store.save_bytes(alice.id, b"lease text", filename="lease.txt").asset_id
-    earlier, _ = _said(db, conversation, "here's my lease", "Got it.")
+    earlier = _said(db, conversation, "here's my lease", "Got it.")
     _read_file(db, alice, conversation, earlier, asset_id)
     bob = _user(db, "bob")
     bobs = _conversation(db, bob)
-    asked, job = _said(db, conversation, "my lease ends in March", "Noted.")
+    asked = _said(db, conversation, "my lease ends in March", "Noted.")
     # Another user's read under the same message id can never be linked (ownership is checked).
     _read_file(db, bob, bobs, asked, asset_id)
-    _run(db, monkeypatch, job, _lease_ends())
-    fact = _fact(db, alice, "home:lease_end")
+    fact = _learned(db, alice, asked)
     result, text = _shown(db, alice, fact)
     assert result.records[0].read_from == () and "learned while" not in text
 
@@ -118,27 +132,17 @@ def test_only_her_reads_in_that_exchange_count_and_a_failing_file_check_claims_n
     assert result.records[0].read_from == ('"lease.pdf", pages 120-128',)
 
 
-def test_an_empty_or_fenced_reply_links_nothing(db, alice, monkeypatch):
-    conversation = _conversation(db, alice)
-    asset_id = asset_store.save_bytes(alice.id, b"lease text", filename="lease.txt").asset_id
-    asked, job = _said(db, conversation, "my lease ends in March", " ")
-    _read_file(db, alice, conversation, asked, asset_id)
-    _run(db, monkeypatch, job, _lease_ends())
-    assert db.scalar(select(func.count()).select_from(MemoryEvidence).where(MemoryEvidence.role == "basis")) == 0
-
-
 def test_two_files_with_one_name_stay_two_sources_when_one_is_deleted(db, alice, monkeypatch):
     conversation = _conversation(db, alice)
     old = asset_store.save_bytes(alice.id, b"old lease", filename="lease.txt").asset_id
     new = asset_store.save_bytes(alice.id, b"new lease", filename="lease.txt").asset_id
-    asked, job = _said(db, conversation, "compare my two leases", "Both end in March.")
+    asked = _said(db, conversation, "compare my two leases", "Both end in March.")
     _read_file(db, alice, conversation, asked, old)
     _read_file(db, alice, conversation, asked, new)
-    _run(db, monkeypatch, job, _lease_ends())
+    fact = _learned(db, alice, asked)
     # No single-file delete exists yet: remove the first file's record the way one would.
     (asset_store._user_dir(alice.id) / f"{old}.json").unlink()
 
-    fact = _fact(db, alice, "home:lease_end")
     result, _ = _shown(db, alice, fact)
     assert result.records[0].read_from == ('"lease.pdf", pages 120-128 (the file has since been deleted)',
                                            f'"lease.pdf", pages 120-128 [file {new}]')

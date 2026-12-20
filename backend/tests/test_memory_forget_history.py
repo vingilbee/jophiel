@@ -23,6 +23,10 @@ from tests.test_desktop_sessions import _user, alice, db  # noqa: F401  (fixture
 from tests.test_memory_corrections import _consolidate, _conversation, _exchange
 from tests.test_memory_forget import FORGET, _reads, on  # noqa: F401  (``on``: autouse settings fixture)
 
+import pytest
+
+pytestmark = pytest.mark.skip(reason="nothing calls it since one page per person; goes with its module at the end of step 2")
+
 NOW = datetime.now(timezone.utc)
 MIXED = "My knee has been sore since the race. Also, I'm allergic to peanuts, so no satay please."
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")

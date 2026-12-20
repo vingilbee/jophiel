@@ -90,12 +90,22 @@ class ForgetRequest(BaseModel):
     user_words: str = Field(min_length=3, max_length=500)  # the request, copied exactly from the USER message
 
 
-class TurnCheck(BaseModel):
-    """The per-turn pass since the memory writer keeps her memories (PLAN_PEOPLE_P2.md 2c): only what must take
-    effect at once, the owner's corrections and what disagrees with what she remembers."""
+class LineCorrection(BaseModel):
+    """The owner explicitly corrects or updates one line of a page (services/long_term_memory.py). Code checks the
+    line is one that was shown and the words are theirs."""
 
-    corrections: list[CorrectionCandidate] = Field(default_factory=list, max_length=4)
-    conflicts: list[ConflictCandidate] = Field(default_factory=list, max_length=4)
+    line: str = Field(min_length=1, max_length=12)  # its id as shown ("l4")
+    content: str = Field(min_length=3, max_length=1000)  # the whole line as it stands now
+    previous: str | None = Field(default=None, max_length=300)  # the value it had
+    value: str = Field(min_length=1, max_length=300)  # the value it has now
+    user_words: str = Field(min_length=3, max_length=500)  # copied exactly from the latest USER message
+
+
+class TurnCheck(BaseModel):
+    """The per-turn pass: only what must take effect at once, the owner's explicit corrections. Everything else waits
+    for the look back (PLAN_MEMORY_SIMPLE.md, step 2)."""
+
+    corrections: list[LineCorrection] = Field(default_factory=list, max_length=4)
 
 
 class MemoryExtraction(BaseModel):

@@ -24,6 +24,8 @@ from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture
 from tests.test_desktop_sessions import _user, alice, bob, db  # noqa: F401  (fixtures)
 from tests.test_memory_corrections import _consolidate, _conversation, _exchange
 
+pytestmark = pytest.mark.skip(reason="nothing calls it since one page per person; goes with its module at the end of step 2")
+
 KEY = "relationship:sister"
 PORTO = "The user's sister Nora moved to Porto last month."
 LISBON_SLIP = "talked to my sister in Lisbon yesterday, she says hi"

@@ -274,6 +274,16 @@ no reading), and the stretch ends there; measured 2026-12-19 on made-up chats: g
 mostly missed when typed (they wait for the goodbye or the quiet), pauses marked often in voice. Else at 40 messages, 20 quiet minutes, or 5
 once she has been with someone else or in another chat since (`conversation_review_elsewhere_seconds`). A game's session
 is looked back on by its own reviewers; it doesn't end the chat.
+One page per person (2026-12-20, step 2, the owner's decision after the step 2 comparison): migration `f3b8d6a1c9e4`
+(`page_lines`; evidence, recall references and reconstruction sources may point at a line, `line_id`). What she knows
+about someone is short lines (`services/pages.py`, the one writer and the one whole reader): basics (looking back's
+first call, the owner's corrections at once) and understanding (its second call); a line keeps its old wording, older
+words never overwrite newer, pinned and let-go lines are never written again; a disagreement is one line holding both
+sides (each side apart, code builds the sentence) until a message settles it. Pages start empty: nothing is converted;
+the old facts, notes and fixers' tables stay until a later step drops them. "Forget that" (`memory_let_go`) also reads
+watch lines, her open and waiting questions and how she describes someone (`memory_entities.relation`, owner only;
+never who a person simply is); a memory is covered when it could bring the thing back up, and a mixed memory goes
+whole (the owner's decision). A let-go question is dropped before `thought_memory` keeps it.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

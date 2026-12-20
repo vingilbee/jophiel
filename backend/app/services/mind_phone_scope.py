@@ -66,7 +66,7 @@ def _with_them(db, ev, person: PhonePerson, room: PhoneConversation | None, name
     out += phone_relationships.relationship_lines(db, ev.user_id, person.id, room.id if room is not None else None)
     linked = people.linked(db, ev.user_id, person.entity_id)
     linked.discard(ev.user_id)
-    remembered = who_comes_up.memories(db, ev.user_id, linked)
+    remembered = who_comes_up.memories(db, ev.user_id, linked, asked=False)
     if remembered:
         out.append("- What you remember of them (or that they told you):")
         out += [f"  - {m}" for m in remembered]

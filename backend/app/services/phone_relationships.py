@@ -36,11 +36,10 @@ from datetime import datetime, timezone
 from typing import Iterable
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.db.models import PhoneConversation, PhoneOutbound, PhonePerson, PhonePersonKey, SemanticMemory
+from app.db.models import PhoneConversation, PhoneOutbound, PhonePerson, PhonePersonKey, PageLine
 from app.db.session import SessionLocal
 from app.services import phone_notifications, phone_people, phone_state
 
@@ -259,6 +258,8 @@ SPACE_KEY = "request_for_space:"
 def note_request_for_space(user_id: uuid.UUID, handle: str, *, about: list[str], their_words: str) -> str:
     """Someone asked her for space or to leave something alone: kept as a memory about them, in their exact words,
     told by them, from this conversation, shown whenever she's with them. A replay has one effect."""
+    from app.services import pages
+
     try:
         cited = _cited(user_id, handle, about)
         words = _their_words(cited, their_words)
@@ -273,13 +274,11 @@ def note_request_for_space(user_id: uuid.UUID, handle: str, *, about: list[str],
             person, _ = _resolve_records(db, user_id, cited)
             name = _clean(person.display_name, 40) or "They"
             content = f'{name} asked me: "{words}"'
-            made = db.scalar(insert(SemanticMemory).values(
-                id=uuid.uuid4(), user_id=user_id, kind="constraint", normalized_key=key, content=content,
-                importance=0.95, confidence=1.0, status="active", entity_id=person.entity_id,
-                told_by_entity_id=person.entity_id, basis="said", always_shown=True,
-                sources=[{"phone": conversation_id, "event": line.event_id} for line in cited.lines
-                         if line.sender_id == cited.sender_id],
-            ).on_conflict_do_nothing(constraint="uq_semantic_memory_person_key").returning(SemanticMemory.id))
+            made = pages.keep_request(
+                db, user_id, entity_id=person.entity_id, key=key, content=content,
+                sources=[pages.cited({"phone": conversation_id, "event": line.event_id}, person.entity_id)
+                         for line in cited.lines if line.sender_id == cited.sender_id],
+                said_at=max((line.at for line in cited.lines if line.at), default=None) or _now())
     except Refused as exc:
         return f"Not kept: {exc}."
     except SQLAlchemyError:
@@ -291,15 +290,12 @@ def note_request_for_space(user_id: uuid.UUID, handle: str, *, about: list[str],
             f'("{words}"). If they take it back, let it go.')
 
 
-def shown_always(db: Session, user_id: uuid.UUID, entity_ids) -> list[SemanticMemory]:
-    """Memories about these people (a ``linked`` set) shown whenever she's with them: active, not let go."""
-    ids = [e for e in entity_ids if e is not None]
-    if not ids:
-        return []
-    return list(db.scalars(select(SemanticMemory).where(
-        SemanticMemory.user_id == user_id, SemanticMemory.always_shown.is_(True),
-        SemanticMemory.status == "active", SemanticMemory.let_go_at.is_(None),
-        SemanticMemory.entity_id.in_(ids)).order_by(SemanticMemory.created_at)))
+def shown_always(db: Session, user_id: uuid.UUID, entity_ids) -> list[PageLine]:
+    """Lines about these people (a ``linked`` set) shown whenever she's with them: not let go."""
+    from app.services import pages
+
+    return sorted((line for line in pages.basics(db, user_id, [e for e in entity_ids if e is not None], limit=None)
+                   if line.always_shown), key=lambda line: line.created_at)
 
 
 def relationship_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
@@ -330,7 +326,7 @@ def relationship_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
     if asked:
         out.append("- What they asked of you, in their words (you keep it with them; if they take it back, let it "
                    "go):")
-        out += [f"  - [fact:{m.id.hex[:8]}] {_clean(m.content, 300)}" for m in asked]
+        out += [f"  - [line:{m.id.hex[:8]}] {_clean(m.content, 300)}" for m in asked]
     return out
 
 
@@ -341,15 +337,15 @@ def relationship_lines(db: Session, user_id: uuid.UUID, person_id: uuid.UUID,
 def review(db: Session, user_id: uuid.UUID, person_id: uuid.UUID) -> dict | None:
     """Everything held about one person on the phone, for backend review: her notes on them, and what they asked of
     her (memories always shown with them)."""
-    from app.services import conversation_review, people
+    from app.services import conversation_review, pages, people
     person = db.scalar(select(PhonePerson).where(PhonePerson.id == person_id, PhonePerson.user_id == user_id))
     if person is None:
         return None
     return {
         "person": {"id": person.id, "handle": phone_people.handle(person.id), "display_name": person.display_name},
-        "notes": [{"id": n.id, "kind": n.kind, "status": n.status, "source": n.source, "text": n.text,
+        "notes": [{"id": n.id, "kind": n.kind, "status": n.status, "source": n.source, "text": n.content,
                    "evidence": n.evidence, "updated_at": n.updated_at}
-                  for n in people.note_rows(db, user_id, people.linked(db, user_id, person.entity_id, owner_side=False),
+                  for n in pages.notes(db, user_id, people.linked(db, user_id, person.entity_id, owner_side=False),
                                             ("talk", "person"))],
         "watch": conversation_review.watch_lines(db, user_id, person.entity_id),
         "asked": [{"id": m.id, "content": m.content, "created_at": m.created_at}

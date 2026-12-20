@@ -1,21 +1,22 @@
 """What happened in a talk, the service side: the first step of looking back on a chat (services/chat_look_back.py
 finds the stretch, claims it and retries it; the contract is app/ai/memory_writer.py). What it writes is kept
-(``save``) through the one save path the per-turn pass also has (services/long_term_memory.py ``keep_fact`` /
-``keep_episode`` / ``keep_plan``), in the transaction that marks the step done. The per-turn pass keeps only the
-owner's corrections and disagreements with what she knows, at once.
+(``save``): lines on people's pages (services/pages.py), episodes and plans (services/long_term_memory.py
+``keep_episode`` / ``keep_plan``), in the transaction that marks the step done. The per-turn pass only puts the
+owner's explicit corrections on the page at once.
 
 - **What it's given** (``app_stretch`` / ``phone_stretch``, the one reading both steps use): the stretch (refs
   ``m1``…; empty and forgotten messages have none), the people in it and those named, how she knows each, what she
-  remembers of each of them (per person, with everyone they're linked to; on a phone stretch never anything about or
-  told by the owner, and only what that person told her or what came from that conversation), pending requests to let
-  something go, corrections, unresolved disagreements on what's shown, each message's time and zone.
+  remembers of each of them (their page, with everyone they're linked to, whoever told her; episodes, on a phone
+  stretch only from them or from that conversation; the owner's open plans, in the app), pending requests to let
+  something go, corrections, each message's time and zone.
 - **Checked** in code (``app/ai/memory_writer.check``), corrections re-read after the model ran (one applied while it
   ran is honoured), times grounded on the cited message they come from (``memory_time.ground`` with that message's
   time and zone). No privacy check on a phone stretch (PLAN_PEOPLE_P3.md: information is open; what she tells whom
   is her judgement).
 - **Saved** under the user's memory lock, corrections read once more first; a plan said again revises the one it
-  updates (never a second copy); a disagreement leaves its fact as it was, kept unresolved; what a pending request
-  to let go covers is kept as let go (services/memory_let_go.py).
+  updates (never a second copy); the same thing said again is the same line; a disagreement is one line with both
+  sides, until a message settles it; older words never overwrite newer ones; what a pending request to let go covers
+  is kept as let go (services/memory_let_go.py).
 - **Trace** (``var/memory_writer.jsonl``): every memory in full (also on real phone chats: the owner's choice, Q15),
   who it's about and who told her as people ids, every source; erasing a person wipes their lines (``erase_trace``).
 """
@@ -36,8 +37,8 @@ from sqlalchemy.orm import Session
 from app.ai import memory_writer as W
 from app.core.config import get_settings
 from app.db.models import (
-    ChatJob, ChatMessage, EpisodicMemory, MemoryCorrection, MemoryEntity, MemoryEntityLink,
-    MemoryLetGoRequest, MemoryWrite, PhonePerson, SemanticMemory, WorkingItem,
+    ChatJob, ChatMessage, EpisodicMemory, MemoryEntity, MemoryEntityLink, MemoryLetGoRequest, MemoryWrite, PageLine,
+    PhonePerson, WorkingItem,
 )
 
 log = logging.getLogger(__name__)
@@ -45,7 +46,8 @@ log = logging.getLogger(__name__)
 TRACE_PATH = "var/memory_writer.jsonl"
 BEFORE_SHOWN = 6
 NAMED_SHOWN = 20  # people named in a stretch, at most
-KNOWN_FACTS = 25  # per person
+KNOWN_LINES = 60  # of one page: all of it when it fits, else what's always shown and the closest to this stretch
+KNOWN_LET_GO = 30  # let go lines per person, so they aren't written again
 KNOWN_EPISODES = 10  # per person
 KNOWN_PLANS = 12
 
@@ -86,10 +88,10 @@ def _zones(db: Session, user_id: uuid.UUID, messages: list[ChatMessage]) -> dict
 
 
 def _heard(message: ChatMessage, cut: bool | list) -> str | None:
-    """What was said, as far as it was heard; what was forgotten is never read (services/memory_forget.py)."""
-    from app.services import memory_forget
+    """What was said, as far as it was heard; what was forgotten is never read (services/memory_text.py)."""
+    from app.services import memory_text
 
-    text = memory_forget.memory_view(message.content or "", message.heard_chars, message.role, cut)
+    text = memory_text.memory_view(message.content or "", message.heard_chars, message.role, cut)
     return None if text is None else " ".join(text.split())
 
 
@@ -141,45 +143,44 @@ def _told(told_by: uuid.UUID | None, people: _People, user_id: uuid.UUID) -> str
 
 
 def _known(db: Session, user_id: uuid.UUID, people: _People, *, phone_conversation: str | None,
-           speakers: dict[uuid.UUID, set[uuid.UUID]]) -> list[W.Known]:
-    """What she remembers of each person here, per person (never the user-wide newest few thousand). ``speakers``:
-    each person's entity -> everyone they're linked to (on a phone stretch, never the owner's side). On a phone
-    stretch: only what came from that conversation or that person told her, and nothing about or told by the owner."""
-    from app.services import memory_conflicts, memory_time
+           speakers: dict[uuid.UUID, set[uuid.UUID]], said: str) -> list[W.Known]:
+    """What she remembers of each person here: the basics on their page (``said``, the stretch's words, picks from a
+    long one), what of it was let go, and their newest episodes. ``speakers``: each person's entity -> everyone
+    they're linked to (on a phone stretch, never the owner's side)."""
+    from app.services import memory_time, pages
 
     out: list[W.Known] = []
-    facts_shown: list[SemanticMemory] = []
     seen: set[uuid.UUID] = set()  # two linked people in one stretch: each memory once, under the first
+
+    def add(row, about: str, **values) -> None:
+        if row.id not in seen:
+            seen.add(row.id)
+            out.append(W.Known(
+                ref=f"k{len(out) + 1}", about=about, record_id=str(row.id),
+                told_by=_told(row.told_by_entity_id, people, user_id),
+                when=row.time_words if memory_time.span(row) is not None else None,
+                let_go=row.let_go_at is not None, **values))
+
     for entity_id, group in speakers.items():
         about = people.by_entity[entity_id]
-        for model, limit, order in ((SemanticMemory, KNOWN_FACTS, SemanticMemory.last_confirmed_at),
-                                    (EpisodicMemory, KNOWN_EPISODES, EpisodicMemory.event_at)):
-            query = select(model).where(model.user_id == user_id, model.entity_id.in_(list(group)),
-                                        model.status == "active")
-            if phone_conversation is not None:
-                query = query.where(
-                    model.entity_id != user_id,
-                    or_(model.told_by_entity_id.is_(None), model.told_by_entity_id != user_id),
-                    or_(model.told_by_entity_id.in_(list(group)),
-                        model.sources.contains([{"phone": phone_conversation}])))
-            for row in db.scalars(query.order_by(order.desc()).limit(limit)):
-                if row.id in seen:
-                    continue
-                seen.add(row.id)
-                span = memory_time.span(row)
-                out.append(W.Known(
-                    ref=f"k{len(out) + 1}", about=about, record_id=str(row.id),
-                    kind=row.kind if model is SemanticMemory else "episode",
-                    text=row.content if model is SemanticMemory else row.summary,
-                    key=row.normalized_key if model is SemanticMemory else (row.context or {}).get("normalized_key"),
-                    told_by=_told(row.told_by_entity_id, people, user_id),
-                    when=row.time_words if span is not None else None, let_go=row.let_go_at is not None))
-                if model is SemanticMemory:
-                    facts_shown.append(row)
-    unresolved = memory_conflicts.open_for(db, user_id, [f.id for f in facts_shown])
-    by_id = {str(f.id): f for f in facts_shown}
-    return [W.Known(**{**asdict(k), "unresolved": memory_conflicts.note(unresolved.get(by_id[k.record_id].id, []))})
-            if k.record_id in by_id and unresolved.get(by_id[k.record_id].id) else k for k in out]
+        lines = pages.nearest(pages.basics(db, user_id, group, limit=None), said, KNOWN_LINES)
+        lines += db.scalars(select(PageLine).where(
+            PageLine.user_id == user_id, PageLine.entity_id.in_(list(group)), PageLine.part == pages.BASICS,
+            PageLine.let_go_at.is_not(None)).order_by(PageLine.let_go_at.desc()).limit(KNOWN_LET_GO))
+        for line in lines:
+            add(line, about, kind=line.kind, text=line.content, key=line.normalized_key, disputed=bool(line.sides))
+        query = select(EpisodicMemory).where(
+            EpisodicMemory.user_id == user_id, EpisodicMemory.entity_id.in_(list(group)),
+            EpisodicMemory.status == "active")
+        if phone_conversation is not None:
+            query = query.where(
+                EpisodicMemory.entity_id != user_id,
+                or_(EpisodicMemory.told_by_entity_id.is_(None), EpisodicMemory.told_by_entity_id != user_id),
+                or_(EpisodicMemory.told_by_entity_id.in_(list(group)),
+                    EpisodicMemory.sources.contains([{"phone": phone_conversation}])))
+        for row in db.scalars(query.order_by(EpisodicMemory.event_at.desc()).limit(KNOWN_EPISODES)):
+            add(row, about, kind="episode", text=row.summary, key=(row.context or {}).get("normalized_key"))
+    return out
 
 
 def _plans(db: Session, user_id: uuid.UUID, people: _People, start: int) -> list[W.Known]:
@@ -208,17 +209,15 @@ def _requests(db: Session, user_id: uuid.UUID, people: _People, askers: set[uuid
 
 def corrections(db: Session, user_id: uuid.UUID, since: datetime, message_ids: list[uuid.UUID]) -> list[W.Correction]:
     """The owner's corrections during the stretch or after it began (one applied while the writer ran included)."""
-    rows = db.scalars(select(MemoryCorrection).where(
-        MemoryCorrection.user_id == user_id, MemoryCorrection.status != "failed",
-        or_(MemoryCorrection.source_message_id.in_(message_ids or [uuid.uuid4()]),
-            MemoryCorrection.said_at >= since)).order_by(MemoryCorrection.said_at))
-    return [W.Correction(ref=f"c{i}", subject=c.subject, previous=c.previous_value, new=c.new_value,
-                         words=c.user_words, said=_aware(c.said_at).strftime("%d %b %Y %H:%M UTC"))
-            for i, c in enumerate(rows, 1)]
+    from app.services import pages
+
+    return [W.Correction(ref=f"c{i}", subject=c["line"].content, previous=c.get("was"), new=c.get("now") or "",
+                         words=c.get("words") or "", said=c["at"].strftime("%d %b %Y %H:%M UTC"))
+            for i, c in enumerate(pages.corrections(db, user_id, since, message_ids), 1)]
 
 
 def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
-    from app.services import memory_forget, people as people_service
+    from app.services import memory_text, people as people_service
 
     user_id = row.user_id
     messages = list(db.scalars(select(ChatMessage).where(
@@ -227,7 +226,7 @@ def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
     before = list(db.scalars(select(ChatMessage).where(
         ChatMessage.conversation_id == row.conversation_id, ChatMessage.conversation_sequence < row.from_sequence)
         .order_by(ChatMessage.conversation_sequence.desc()).limit(BEFORE_SHOWN)))[::-1]
-    cuts = memory_forget.memory_cuts(db, user_id, [m.id for m in messages + before])
+    cuts = memory_text.memory_cuts(db, user_id, [m.id for m in messages + before])
     zones = _zones(db, user_id, messages + before)
     fallback = next((z for m in reversed(messages) if (z := zones.get(m.id))), None)
     owner = people_service.owner_entity(db, user_id)
@@ -266,7 +265,8 @@ def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
             people.add(people.next_ref("h"), entity.id, memory_entities.label(entity), "heard")
     groups = {uuid.UUID(p.entity_id): people_service.linked(db, user_id, uuid.UUID(p.entity_id))
               for p in people.people}
-    known = _known(db, user_id, people, phone_conversation=None, speakers=groups)
+    known = _known(db, user_id, people, phone_conversation=None, speakers=groups,
+                   said=" ".join(m.text for m in lines))
     known += _plans(db, user_id, people, len(known) + 1)
     since = lines[0].at if lines else _now()
     zone_note = f"times on their clock ({fallback})" if fallback else "times in UTC (their time zone unknown)"
@@ -280,8 +280,8 @@ def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
 def phone_stretch(db: Session, row: MemoryWrite, entries: list[dict],
                   sent: tuple[datetime, datetime] | None = None) -> W.Stretch:
     """A phone conversation's claimed entries as the writer reads them: the people who wrote (p1…
-    by first appearance), "the user" when they wrote there, her replies, and what she remembers of those people from this
-    conversation or from them; nothing else of the owner's. ``sent``: when her own sends
+    by first appearance), "the user" when they wrote there, her replies, and what she remembers of those people.
+    ``sent``: when her own sends
     belong to it (``phone_review.rows_for``)."""
     from app.services import people as people_service, phone_people, phone_review
 
@@ -302,17 +302,18 @@ def phone_stretch(db: Session, row: MemoryWrite, entries: list[dict],
         elif r.who == "user":
             owner = people_service.owner_entity(db, user_id)
             who = people.add(W.OWNER_REF, owner.id, "The user", "talked")
+            speakers.setdefault(owner.id, {owner.id})
         lines.append(W.Message(ref=f"m{len(lines) + 1}", at=r.at, label=_label(r.at, None), who=who,
                                text=" ".join((r.text or "").split()), source=r.source))
         if who is not None:
             people.spoke(who)
     for entity_id in speakers:
-        if entity_id != me.id:
+        if entity_id not in (me.id, user_id):
             speakers[entity_id] = people_service.linked(db, user_id, entity_id, owner_side=False)
     # People she's only heard of in this conversation: what was told her here about someone not writing now.
-    for entity in db.scalars(select(MemoryEntity).join(SemanticMemory, SemanticMemory.entity_id == MemoryEntity.id)
-                             .where(SemanticMemory.user_id == user_id, SemanticMemory.status == "active",
-                                    SemanticMemory.sources.contains([{"phone": row.phone_conversation_id}]),
+    for entity in db.scalars(select(MemoryEntity).join(PageLine, PageLine.entity_id == MemoryEntity.id)
+                             .where(PageLine.user_id == user_id, PageLine.part == "basics",
+                                    PageLine.sources.contains([{"phone": row.phone_conversation_id}]),
                                     MemoryEntity.status == "active", ~MemoryEntity.is_owner,
                                     ~MemoryEntity.is_self)
                              .distinct().limit(NAMED_SHOWN)):
@@ -323,7 +324,8 @@ def phone_stretch(db: Session, row: MemoryWrite, entries: list[dict],
                 "h", memory_entities.label(entity))
             people.add(people.next_ref(prefix), entity.id, name, how)
             speakers[entity.id] = people_service.linked(db, user_id, entity.id, owner_side=False)
-    known = _known(db, user_id, people, phone_conversation=row.phone_conversation_id, speakers=speakers)
+    known = _known(db, user_id, people, phone_conversation=row.phone_conversation_id, speakers=speakers,
+                   said=" ".join(m.text for m in lines))
     kind = "a group chat" if room is not None and room.is_group else "a direct chat"
     title = f' "{phone_people._clean(room.title, 60)}"' if room is not None and room.title else ""
     app = f" on {room.app}" if room is not None and room.app else ""
@@ -420,35 +422,15 @@ def _cite_all(record, sources: list[dict]) -> None:
     record.sources = have[-SOURCES_KEPT:]
 
 
-def _conflict(db: Session, row: MemoryWrite, fact: SemanticMemory, stated: str, message: W.Message) -> bool:
-    """A disagreement kept unresolved (services/memory_conflicts.py): memory never picks a side; her mind is woken
-    once in that conversation. App stretches only (a conflict row cites the owner's app message)."""
-    from sqlalchemy.dialects.postgresql import insert
-
-    from app.db.models import MemoryConflict
-
-    if fact.status != "active" or "app" not in message.source:
-        return False
-    message_id = uuid.UUID(message.source["app"])
-    if fact.source_message_id == message_id:
-        return False  # the same message can't disagree with itself
-    db.execute(insert(MemoryConflict).values(
-        id=uuid.uuid4(), user_id=row.user_id, fact_id=fact.id, fact_revision=fact.revision,
-        known_content=fact.content, stated=" ".join(stated.split())[:300], user_words=" ".join(message.text.split())[:500],
-        source_message_id=message_id, conversation_id=row.conversation_id, memory_job_id=None,
-    ).on_conflict_do_nothing(constraint="uq_memory_conflicts_once"))
-    return True
-
-
 def save(db: Session, row: MemoryWrite, stretch: W.Stretch, checked: W.Checked, kept: list[W.Kept]) -> dict:
-    """Keep what the writer wrote, in the caller's transaction (under the user's memory lock): facts, episodes and
-    plans through the shared save path, each about its person and told by who sent the message its words come from;
-    disagreements kept unresolved before anything is reworded; what a pending request to let go covers kept as let
-    go; requests found in the stretch recorded and matched; disagreements its messages settle closed. Each memory in
+    """Keep what the writer wrote, in the caller's transaction (under the user's memory lock): lines on people's pages,
+    episodes and plans, each about its person and told by who sent the message its words come from; disagreements
+    with both their sides before anything is reworded, and the ones a message settles; what a pending request to let
+    go covers kept as let go; requests found in the stretch recorded and matched. Each memory in
     its own savepoint: one that can't be kept never takes the others. Returns what was kept, by id."""
     from app.schemas.long_term_memory import EntityMention
     from app.services import long_term_memory as L
-    from app.services import memory_conflicts, memory_entities, memory_let_go, memory_reconcile
+    from app.services import attachment_memory, memory_entities, memory_let_go, pages
     from app.services import people as people_service
 
     user_id = row.user_id
@@ -460,7 +442,7 @@ def save(db: Session, row: MemoryWrite, stretch: W.Stretch, checked: W.Checked, 
     resolver = memory_entities.Resolver(db, user_id, dict(rows), " ".join(m.text for m in stretch.messages),
                                         app_ids[0] if app_ids else None)
     made: dict[str, MemoryEntity | None] = {}
-    out: dict = {"facts": [], "episodes": [], "plans": [], "let_go": [], "conflicts": [], "settled": [],
+    out: dict = {"lines": [], "episodes": [], "plans": [], "let_go": [], "conflicts": [], "settled": [],
                  "requests": [], "skipped": []}
 
     def person(ref: str) -> tuple[MemoryEntity | None, bool]:
@@ -481,25 +463,82 @@ def save(db: Session, row: MemoryWrite, stretch: W.Stretch, checked: W.Checked, 
             return None
         return user_id if ref == W.OWNER_REF else uuid.UUID(persons[ref].entity_id)
 
+    def sources(cited: list[str]) -> list[dict]:
+        return [pages.cited(refs[r].source, teller(refs[r].who)) for r in cited if refs[r].source]
+
     def record_of(ref: str):
         k = known.get(ref)
         if k is None:
             return None
-        model = {"plan": WorkingItem, "episode": EpisodicMemory}.get(k.kind, SemanticMemory)
+        model = {"plan": WorkingItem, "episode": EpisodicMemory}.get(k.kind, PageLine)
         found = db.get(model, uuid.UUID(k.record_id))
         return found if found is not None and found.user_id == user_id else None
 
-    # Disagreements first: a fact a message here disagrees with is left as it was (never reworded in this write).
+    # Disagreements first, and how the ones settled here stand: a memory that only repeats a side of one changes
+    # nothing after it.
     held: set[uuid.UUID] = set()
+
+    def one(label: str, write) -> None:
+        """Each in its own savepoint: one that can't be kept never takes the others."""
+        try:
+            with db.begin_nested():
+                write()
+                db.flush()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("memory writer: %s not kept: %s", label if not stretch.phone else "a memory",
+                        type(exc).__name__ if stretch.phone else exc)  # a phone chat's text is never logged
+            out["skipped"].append(f"{label}: {type(exc).__name__}")
+
+    def settle(x: dict) -> None:
+        line = record_of(x["known"])
+        if not isinstance(line, PageLine) or not line.sides:
+            return
+        wrote = pages.settle(db, line, x["content"], told_by=teller(x["by"]), sources=sources(x["refs"]),
+                             said_at=refs[x["said_in"]].at)
+        held.add(line.id)
+        if wrote.kept:
+            out["settled"].append(str(line.id))
+            out["lines"].append(str(line.id))
+        else:
+            out["skipped"].append(f"settled {x['known']}: left as it was ({wrote.how})")
+
+    def disagree(c: dict) -> None:
+        entity, ok = person(c["about"])
+        if not ok:
+            out["skipped"].append(f"{c['about']} {c['key']}: no one it can be about")
+            return
+        whose = entity.id if entity is not None else user_id
+        sides = []
+        for x in c["sides"]:
+            holder, ok = person(x["who"])
+            said = refs[x["said_in"]]
+            by = teller(x["by"])
+            sides.append(pages.side((holder.id if holder is not None else user_id) if ok else by, x["says"], by=by,
+                                    at=said.at, source=pages.cited(said.source, by), instead=x["instead"]))
+        line = record_of(c["known"]) if c["known"] else pages.find(db, user_id, whose, c["key"])
+        if isinstance(line, PageLine):
+            if line.id in held:
+                return  # settled here
+            wrote = pages.dispute(db, line, sides)
+            held.add(line.id)
+            if not wrote.kept:
+                out["skipped"].append(f"{c['about']} {c['key']}: left as it was ({wrote.how})")
+                return
+        else:
+            line = pages.new_dispute(db, user_id, entity_id=whose, kind=c["kind"], key=c["key"],
+                                     importance=c["importance"], sides=sides)
+            if line is None:
+                out["skipped"].append(f"{c['about']} {c['key']}: only one side to it")
+                return
+            held.add(line.id)
+        out["conflicts"].append(str(line.id))
+        out["lines"].append(str(line.id))
+
+    for x in checked.settled:
+        one(f"settled {x['known']}", lambda x=x: settle(x))
     for c in checked.conflicts:
-        fact = record_of(c["known"]) if c["known"] else None
-        if isinstance(fact, SemanticMemory) and row.conversation_id is not None \
-                and _conflict(db, row, fact, c["stated"], refs[c["refs"][-1]]):
-            held.add(fact.id)
-            out["conflicts"].append(str(fact.id))
+        one(f"{c['about']} {c['key']}", lambda c=c: disagree(c))
     known_plans = L._known_plans(db, user_id) if not stretch.phone else []
-    revised: list[tuple] = []
-    kept_records: list[tuple[W.Kept, object]] = []
     for k in kept:
         label = f"{k.about} {k.memory.key}"
         entity, ok = person(k.about)
@@ -516,9 +555,11 @@ def save(db: Session, row: MemoryWrite, stretch: W.Stretch, checked: W.Checked, 
         try:
             with db.begin_nested():
                 if candidate.kind == "plan":
+                    same = target if isinstance(target, WorkingItem) else None
+                    # A plan that only no longer fits keeps the words it was made in.
                     record = L.keep_plan(db, user_id, candidate, key, entity, involved, known_plans, message.text,
-                                         message_id, message.at, message.zone,
-                                         same=target if isinstance(target, WorkingItem) else None, words=k.words)
+                                         message_id, message.at, message.zone, same=same,
+                                         words=k.words or (same.user_words if same is not None else None))
                     if record is None:
                         out["skipped"].append(f"{label}: not a plan it could keep or close")
                         continue
@@ -532,62 +573,37 @@ def save(db: Session, row: MemoryWrite, stretch: W.Stretch, checked: W.Checked, 
                     out["episodes"].append(str(record.id))
                 else:
                     whose = entity.id if entity is not None else user_id
-                    existing = target if isinstance(target, SemanticMemory) and target.status == "active" else None
-                    if existing is None:  # the same thing for the same person (never someone else's under the key)
-                        existing = db.scalar(select(SemanticMemory).where(
-                            SemanticMemory.user_id == user_id, SemanticMemory.entity_id == whose,
-                            SemanticMemory.normalized_key == key))
+                    # The line it says it changes, else the one of this person's own page with its key.
+                    existing = target if isinstance(target, PageLine) else pages.find(db, user_id, whose, key)
                     if existing is not None and existing.id in held:
-                        out["skipped"].append(f"{label}: a message here disagrees with it; left as it was")
+                        out["skipped"].append(f"{label}: people here disagree on it, or it was just settled")
                         continue
-                    if existing is not None and (existing.let_go_at is not None or existing.status != "active"):
-                        out["skipped"].append(f"{label}: what it would change was let go or is gone")
+                    by = teller(k.told_by)
+                    newest = max(refs[r].at for r in k.refs if refs[r].who == k.told_by
+                                 or (k.told_by == W.SELF_REF and refs[r].who is None))
+                    wrote = pages.keep(
+                        db, user_id, candidate, entity_id=whose, existing=existing, told_by=by, basis=k.basis,
+                        sources=sources(k.refs), user_text=message.text, said_at=newest, zone=message.zone,
+                        corrects=bool(k.memory.corrects))
+                    record = wrote.line
+                    if not wrote.kept:
+                        out["skipped"].append(f"{label}: left as it was ({wrote.how})")
                         continue
-                    record, change = L.keep_fact(
-                        db, user_id, row.conversation_id, candidate, existing.normalized_key if existing else key,
-                        entity, existing, message.text, message.at, message.zone, message_id,
-                        told_by=teller(k.told_by), basis=k.basis, source=message.source,
-                        corrects=lambda _before, _after, m=k.memory: bool(m.corrects))
-                    _cite_all(record, [refs[r].source for r in k.refs])
-                    if change is not None:
-                        revised.append((change, message_id))
-                    out["facts"].append(str(record.id))
+                    out["conflicts" if wrote.how == "disputed" else "lines"].append(str(record.id))
+                    if wrote.how == "disputed":
+                        out["lines"].append(str(record.id))
+                    attachment_memory.link_reads(db, user_id, message_id, [record.id])  # files she read answering it
                 if k.covered_by in requests:
                     asked = db.get(MemoryLetGoRequest, uuid.UUID(requests[k.covered_by].request_id))
                     if asked is not None and memory_let_go.allowed(db, user_id, asked.asked_by, record):
-                        memory_let_go.mark(record, by=asked.asked_by, source=asked.source)
-                        memory_let_go.matched(asked, [record])
-                        out["let_go"].append(str(record.id))
+                        gone = memory_let_go.mark(db, record, by=asked.asked_by, source=asked.source)
+                        memory_let_go.matched(asked, [gone] if gone is not None else [])
+                        out["let_go"] += [str(gone.id)] if gone is not None else []
                 db.flush()
-                kept_records.append((k, record))
         except Exception as exc:  # noqa: BLE001 - one memory that can't be kept never takes the others
             log.warning("memory writer: %s not kept: %s", label if not stretch.phone else "a memory",
                         type(exc).__name__ if stretch.phone else exc)  # a phone chat's text is never logged
             out["skipped"].append(f"{label}: {type(exc).__name__}")
-    # A disagreement inside the stretch ("Lisbon" early, "Porto" later): kept unresolved against what was kept from
-    # its earlier words, if anything was.
-    for c in checked.conflicts:
-        if c["known"] or row.conversation_id is None:
-            continue
-        earlier, later = set(c["refs"][:-1]), refs[c["refs"][-1]]
-        for k, record in kept_records:
-            if isinstance(record, SemanticMemory) and k.about == c["about"] and earlier & set(k.refs) \
-                    and _conflict(db, row, record, c["stated"], later):
-                out["conflicts"].append(str(record.id))
-                break
-    for (fact, old_content, old_revision), message_id in revised:
-        # The revision answers any disagreement with the version it replaced; what relies on it is rechecked.
-        memory_conflicts.settle(db, fact, "fact_changed", message_id=message_id)
-        if message_id is not None:
-            memory_reconcile.queue(db, fact=fact, old_content=old_content, old_revision=old_revision,
-                                   message_id=message_id, job_id=None)
-    changed = {fact.id for (fact, _c, _r), _m in revised}
-    for ref in checked.settled:
-        fact = record_of(ref)
-        if isinstance(fact, SemanticMemory) and fact.id not in changed and fact.id not in held \
-                and fact.status == "active":
-            memory_conflicts.settle(db, fact, "known_confirmed", message_id=app_ids[-1] if app_ids else None)
-            out["settled"].append(str(fact.id))
     for asked in checked.let_go:
         # A request in the stretch she didn't act on in the moment (or did: the same source is one row).
         who = teller(asked["asked_by"])
@@ -625,9 +641,7 @@ def write_stretch(db: Session, row: MemoryWrite, stretch: W.Stretch, record: dic
     saved = save(db, row, stretch, checked, kept)
     record.update(
         memories=memories, new_people={r: n.model_dump() for r, n in checked.new_people.items()},
-        let_go=checked.let_go, conflicts=checked.conflicts, settled=[
-            {"ref": s, "record_id": next(k.record_id for k in stretch.known if k.ref == s)}
-            for s in checked.settled],
+        let_go=checked.let_go, conflicts=checked.conflicts, settled=checked.settled,
         same_person=checked.links, dropped=checked.dropped, adjusted=checked.adjusted, policy=refused,
         saved=saved)
     return "written", {"memories": len(memories), "let_go": len(checked.let_go), "conflicts": len(checked.conflicts),

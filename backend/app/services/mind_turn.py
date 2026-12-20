@@ -196,7 +196,8 @@ class Evaluation:
 
 
 _SEARCH_WORDS = {
-    "matched": "Memory was searched for this moment: what it found is under \"What you recall\".",
+    "matched": "Memory was searched for this moment: what it found is under \"What you recall\", or already in "
+               "what you know and understand of them.",
     "partial": "Memory was searched for this moment, but part of it couldn't be read: what's there is incomplete.",
     "no_match": ("Memory was searched for this moment and found nothing that matches. That isn't proof it "
                  "didn't happen: say you can't find a memory of it."),
@@ -533,7 +534,8 @@ def _memory(ev: Evaluation, query: str) -> None:
     """Memory's own search for this moment. When it fails, the answer before's references are re-read instead and
     the evaluation says the search failed (never "nothing found")."""
     turn = recall_references.for_reply(ev.user_id, ev.conversation_id, ev.trigger_message_id if not ev.is_wake
-                                       else None, query, ev.zone)
+                                       else None, query, ev.zone,
+                                       page_shown=ev.phone_scope is None)  # that wake's prompt leaves the page out
     status = turn.result.status
     searched = status != "failed"
     if not searched:

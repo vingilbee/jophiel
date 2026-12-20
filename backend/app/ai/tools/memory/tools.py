@@ -50,22 +50,9 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
     ``phone_scope``: a wake that can write to someone on the phone (its conversation: where a link is kept)."""
     source = Source("message", message_id) if message_id is not None else None
 
-    def relying(db, entry, relies_on: list[str] | None) -> str:
-        """What the item relies on (services/memory_dependencies.py), and what couldn't be linked."""
-        if not relies_on:
-            return ""
-        from app.services import memory_dependencies
-
-        linked, refused = memory_dependencies.link_refs(db, user_id, entry.id, relies_on[:6], role="required")
-        note = f" Relies on {len(linked)} fact(s)." if linked else ""
-        if refused:
-            note += f" Not linked (not one of the user's current facts): {', '.join(refused)}."
-        return note
-
     @tool
     async def set_goal(goal: str, parent: str | None = None, done_when: str | None = None,
-                       whose: Literal["user", "columbina", "shared"] = "user",
-                       relies_on: list[str] | None = None) -> str:
+                       whose: Literal["user", "columbina", "shared"] = "user") -> str:
         """Keep a goal in your memory: something the user (or you, or both) is trying to achieve that
         outlives this conversation ("prepare for Friday's interview", "plan the Japan trip").
 
@@ -74,15 +61,13 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
         closed by this: both stand. A goal in a game is set with the game tools, which keep it here too.
         parent: the id in brackets of the goal this is a sub-goal of, if it is one.
         done_when: what will show it's done, if the user said.
-        relies_on: the ids in brackets of facts from your memory (fact:...) it only makes sense while they
-        hold ("plan the trip to Nora's in Lisbon" relies on where Nora lives). If one changes, it's rechecked.
         """
         def do(db) -> str:
             parent_id = memory_manager.item(db, user_id, parent).id if parent else None
             entry = memory_manager.set_goal(db, user_id, goal, owner=whose, done_when=done_when,
                                             parent_id=parent_id, source=source,
                                             epistemic="reported" if whose != "columbina" else "inferred")
-            return f"Kept: goal [{memory_manager.ref(entry)}] \"{entry.text}\"." + relying(db, entry, relies_on)
+            return f"Kept: goal [{memory_manager.ref(entry)}] \"{entry.text}\"."
         return await _run(do, user_id, "goal")
 
     def when_of(at: str | None, in_seconds: int | None) -> datetime | None:
@@ -222,7 +207,7 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
     async def note_commitment(what: str, who_owes: Literal["columbina", "user"] = "columbina",
                               at: str | None = None, in_seconds: int | None = None, when: str | None = None,
                               awaits: str | None = None, done_when: str | None = None,
-                              relies_on: list[str] | None = None, person: str | None = None) -> str:
+                              person: str | None = None) -> str:
         """Keep a promise in your memory, once: something you agreed to do for someone ("I'll remind you about
         the dentist at 3"), or something they promised you ("I'll show you the base tomorrow"). Not for your
         own plans to yourself: those are intentions. Not for remembering what they told you ("remember that
@@ -239,7 +224,6 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
           when: the condition, in words, when it's owed on something happening ("when the report finishes").
           awaits: when that's thinking of yours under way, its id ("work:1a2b3c4d"): you're woken when it ends.
         done_when: what counts as done ("the summary reaches them in chat"), if it isn't plain.
-        relies_on: the ids in brackets of facts (fact:...) it only makes sense while they hold.
         """
         def do(db) -> str:
             due = when_of(at, in_seconds)
@@ -252,7 +236,7 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
                 evaluation.promises.append(entry.id)
             return (f'Kept: promise [{memory_manager.ref(entry)}] "{entry.text}".'
                     + timed(db, entry, moving=False, follow_up=follow_up)
-                    + relying(db, entry, relies_on) + also_open(db, entry))
+                    + also_open(db, entry))
         return await _run(do, user_id, "commitment")
 
     @tool
@@ -283,16 +267,15 @@ def build_memory_tools(user_id: uuid.UUID, *, message_id: uuid.UUID | None = Non
         return await _run(do, user_id, "commitment")
 
     @tool
-    async def note_intention(what: str, relies_on: list[str] | None = None, person: str | None = None) -> str:
+    async def note_intention(what: str, person: str | None = None) -> str:
         """Keep something you mean to do yourself, not promised to anyone ("look into that cave
         later", "ask how the interview went"). It lapses on its own after a while if you don't.
-        relies_on: the ids in brackets of facts (fact:...) it only makes sense while they hold.
         person: who it's with, when it isn't who you're talking with now (a name, or a handle you were shown)."""
         def do(db) -> str:
             person_id, follow_up = whom(db, person)
             entry = memory_manager.note_intention(db, user_id, what, source=source, person_id=person_id)
             person_promises.bind(entry, follow_up)
-            return f'Kept: intention [{memory_manager.ref(entry)}] "{entry.text}".' + relying(db, entry, relies_on)
+            return f'Kept: intention [{memory_manager.ref(entry)}] "{entry.text}".'
         return await _run(do, user_id, "intention")
 
     @tool

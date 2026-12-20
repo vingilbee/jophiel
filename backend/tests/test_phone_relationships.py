@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.db.models import (
-    PhoneConversation, PhoneOutbound, PhonePerson, PhonePersonKey, PracticeNote, SemanticMemory,
+    PhoneConversation, PhoneOutbound, PhonePerson, PhonePersonKey, PageLine, PageLine,
 )
 from app.services import phone_notifications, phone_people, phone_relationships
 from app.services import phone_reply_check as RC
@@ -21,6 +21,7 @@ from db_support import db_env, database  # noqa: F401
 from test_phone_actions import channel, headers  # noqa: F401
 from test_phone_people import _settings, chat, message, owner, report, send  # noqa: F401
 from test_phone_phase8 import _forget_this_phone  # noqa: F401
+from tests.db_support import note_line
 
 DM_KEY, BAND_KEY = "n_rina", "n_band"
 
@@ -138,9 +139,9 @@ class Judge:
 # A request for space: a memory of that person, always shown with them
 # --------------------------------------------------------------------------- #
 
-def space(env) -> list[SemanticMemory]:
+def space(env) -> list[PageLine]:
     with env.db() as db:
-        return list(db.scalars(select(SemanticMemory).where(SemanticMemory.always_shown.is_(True))))
+        return list(db.scalars(select(PageLine).where(PageLine.always_shown.is_(True))))
 
 
 def test_a_request_for_space_is_a_memory_of_them_in_their_words_shown_whenever_shes_with_them(env):
@@ -157,7 +158,7 @@ def test_a_request_for_space_is_a_memory_of_them_in_their_words_shown_whenever_s
     [memory] = space(env)
     rina = person(env)
     assert memory.entity_id == rina.entity_id and memory.told_by_entity_id == rina.entity_id
-    assert memory.basis == "said" and memory.sources == [{"phone": "c_rina", "event": "e_r1"}]
+    assert memory.basis == "said" and memory.sources == [{"phone": "c_rina", "event": "e_r1", "by": str(rina.entity_id)}]
     assert memory.content == 'Rina asked me: "please stop asking me about the audition"'
     # Shown with her, wherever she's met (no code holds anything back on it).
     report(env, band(message("e_b1", "Rina", "p_rina", "practice tonight?")))
@@ -168,7 +169,7 @@ def test_a_request_for_space_is_a_memory_of_them_in_their_words_shown_whenever_s
     assert "please stop asking me about the audition" in phone_people.read_person(env.user, "Rina")
     # Let go (they took it back): no longer shown.
     with env.db() as db:
-        db.get(SemanticMemory, memory.id).let_go_at = datetime.now(timezone.utc)
+        db.get(PageLine, memory.id).let_go_at = datetime.now(timezone.utc)
         db.commit()
         assert phone_relationships.shown_always(db, env.user, {rina.entity_id}) == []
 
@@ -191,12 +192,11 @@ def test_forgetting_a_person_removes_every_derived_record_and_keeps_her_sent_tex
                                                their_words="one question at a time please")
     rina = person(env)
     with env.db() as db:
-        db.add(PracticeNote(user_id=env.user, surface="phone_person", place=str(rina.id), kind="person",
-                            status="to_try", text="Rina likes one question at a time."))
+        db.add(note_line(env.user, rina.entity_id, "Rina likes one question at a time."))
         db.commit()
         assert phone_people.delete_person(db, env.user, rina.id)
         db.commit()
-    assert count(env, PracticeNote) == 0 and space(env) == []
+    assert count(env, PageLine) == 0 and space(env) == []
     with env.db() as db:
         assert [o.text for o in db.scalars(select(PhoneOutbound))] == [
             "Hi Rina! What do you play? And how long have you been in the band?"]

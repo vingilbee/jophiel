@@ -20,7 +20,7 @@ from app.db.models import (
     MemoryCorrection, MemoryEntity, MemoryEntityLink, MemoryLetGoRequest, PersonLink, MemoryEvent, MemoryForget, MemoryForgottenSource, MemoryUpkeepPair,
     MemoryEvidence, MemoryJob, MemoryManagerState, Observation, ObservationBinding, ObservationProcessing,
     ObservationSource, MemoryEventEmbedding, RecallReceipt, RecallReconstruction, RecallReconstructionSource,
-    RecallReference, SemanticMemory, WorkingItem, PhonePerson,
+    PageLine, RecallReference, SemanticMemory, WorkingItem, PhonePerson,
     ConversationReview, MemoryWrite, PersonWatch, PhoneConversation, PhoneOutbound, PracticeNote,
 )
 
@@ -33,6 +33,8 @@ def _kept(model, scope: str | None = None):
         if scope == "people":
             return mine
         return mine & ~select(PhonePerson.id).where(PhonePerson.entity_id == MemoryEntity.id).exists()
+    if model is PageLine:  # what she understands of people goes with them; the basics are the memories themselves
+        return PageLine.part == ("understanding" if scope == "people" else "basics")
     if scope == "people" and model is PracticeNote:
         return PracticeNote.surface == "conversation"  # her app and game notes stay: know-how she paid to learn
     if scope == "people" and model is MemoryWrite:
@@ -50,7 +52,8 @@ SCOPES: dict[str, tuple[type, ...]] = {
     # go (services/people.py).
     # Requests to let something go go with the memories (PLAN_PEOPLE_P2.md). The memory writer's claims stay: they
     # say which stretches were already written (they go with their conversations).
-    "memory": (MemoryCorrection, MemoryConflict, MemoryForgottenSource, MemoryForget, MemoryUpkeepPair, SemanticMemory, EpisodicMemory,
+    "memory": (MemoryCorrection, MemoryConflict, MemoryForgottenSource, MemoryForget, MemoryUpkeepPair, PageLine, SemanticMemory,
+               EpisodicMemory,
                MemoryEntityLink, PersonLink, MemoryLetGoRequest, MemoryEntity, LearningMemory, MemoryJob),
     # The people she knows (PLAN_HER_LIFE.md, the clean start): her looks back over conversations and what she
     # watches for in each person, her talk / person notes (never her app and game notes: kind tool / strategy /
@@ -58,7 +61,7 @@ SCOPES: dict[str, tuple[type, ...]] = {
     # and everyone's row in the people table but the owner's and hers.
     # Each person goes through ``people.forget`` (``_forget_people``): what was about them or told by them goes
     # with them, never left pointing at no one (which reads as the owner). Only when asked for by name (DEFAULT).
-    "people": (PersonWatch, ConversationReview, PracticeNote, MemoryWrite, PhoneOutbound, PhoneConversation,
+    "people": (PersonWatch, ConversationReview, PageLine, PracticeNote, MemoryWrite, PhoneOutbound, PhoneConversation,
                PhonePerson, MemoryEntity),
     # Learned moves before attempts: they point at the attempt they came from.
     "game": (AgentEventJob, GameReflectionJob, GameExperience, GameLesson, GameProposal, GameChallenge,

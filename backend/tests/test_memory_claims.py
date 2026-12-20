@@ -29,6 +29,8 @@ from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture
 from tests.test_desktop_sessions import _user, alice, db  # noqa: F401  (fixtures)
 from tests.test_memory_corrections import _conversation, _exchange
 
+pytestmark = pytest.mark.skip(reason="nothing calls it since one page per person; goes with its module at the end of step 2")
+
 SAID = datetime(2026, 10, 30, 14, 0, tzinfo=timezone.utc)
 
 

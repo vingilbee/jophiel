@@ -219,10 +219,10 @@ def _questions(db: Session, user_id: uuid.UUID, statuses: tuple[str, ...],
 def _readable(db: Session, user_id: uuid.UUID, message: ChatMessage) -> str | None:
     """A message as memory may read it: her words only as far as they were heard, forgotten spans removed (None
     when the whole message is forgotten)."""
-    from app.services import memory_forget
+    from app.services import memory_text
 
-    cuts = memory_forget.memory_cuts(db, user_id, [message.id])
-    return memory_forget.memory_view(message.content or "", message.heard_chars, message.role,
+    cuts = memory_text.memory_cuts(db, user_id, [message.id])
+    return memory_text.memory_view(message.content or "", message.heard_chars, message.role,
                                      cuts.get(message.id, False))
 
 
@@ -433,16 +433,10 @@ def hand_over(db: Session, now: datetime | None = None) -> list[str]:
         WorkingItem.kind == "question", WorkingItem.owner == "columbina", WorkingItem.status == "open",
         WorkingItem.offered_at.is_(None), WorkingItem.created_at >= now - timedelta(hours=WATCH_HOURS))
         .order_by(WorkingItem.created_at.desc())))
-    held = {}
     out, seen, busy_users = [], set(), set()
     for entry in rows:
         if entry.user_id in seen or entry.user_id in busy_users:
             continue  # one handed over per user (a quiet conversation's question isn't blocked by a busy one's)
-        if entry.user_id not in held:
-            from app.services import memory_reconcile
-            held[entry.user_id] = memory_reconcile.held_item_ids(db, entry.user_id)
-        if entry.id in held[entry.user_id]:
-            continue
         if db.scalar(select(CoordinatorWork.id).where(
                 CoordinatorWork.user_id == entry.user_id, CoordinatorWork.kind.in_(("mind", "wake")),
                 CoordinatorWork.status.in_(("queued", "waiting_for_memory", "running")),

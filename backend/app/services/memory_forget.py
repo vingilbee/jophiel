@@ -56,6 +56,7 @@ from app.db.models import (
 )
 from app.schemas.long_term_memory import ForgetRequest
 from app.services import heard, memory_corrections
+from app.services.memory_text import FORGOTTEN_MARK, memory_cuts, memory_view, merge_spans  # noqa: F401
 
 log = logging.getLogger(__name__)
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -70,7 +71,6 @@ SCAN_MAX = 3000  # past this the scan can't establish coverage: the forget is pa
 NEIGHBOURS = 2  # messages after each match read too ("that injury")
 MESSAGE_CHARS = 1500  # of a message shown to the judge (a quote past it can't be placed: the whole message is fenced)
 FAILED_NOTE_HOURS = 24
-FORGOTTEN_MARK = "[forgotten]"
 # Words of a request that say what to do, not what about: they never pick a memory.
 _REQUEST_WORDS = frozenset("""forget forgot forgotten remember told tell telling said saying say keep keeping kept
 delete erase remove stuff thing things anything everything something info information memory memories please
@@ -305,16 +305,6 @@ def _locate(body: str, quote: str) -> tuple[int, int] | None:
     return (found.start(), found.end()) if found else None
 
 
-def _merge(spans: list[list[int]]) -> list[list[int]]:
-    out: list[list[int]] = []
-    for start, end in sorted(spans):
-        if out and start <= out[-1][1]:
-            out[-1][1] = max(out[-1][1], end)
-        else:
-            out.append([start, end])
-    return out
-
-
 def _cuts(items: list[dict], judgement: ForgetJudgement) -> dict[str, dict]:
     """Per message about it: its spans (null: the whole message) and whether it also said other things. A quote
     that can't be placed exactly, or one past what the judge was shown, makes it whole."""
@@ -331,7 +321,7 @@ def _cuts(items: list[dict], judgement: ForgetJudgement) -> dict[str, dict]:
         if not cut.whole and cut.quotes:
             placed = [_locate(item["_body"], q) for q in cut.quotes]
             if all(p is not None and p[1] <= len(item["text"]) for p in placed):
-                spans = _merge([list(p) for p in placed])
+                spans = merge_spans([list(p) for p in placed])
         out[item["id"]] = {"spans": spans, "mixed": bool(cut.other_topics)}
     return out
 
@@ -488,7 +478,7 @@ def _asking_spans(content: str, request: dict) -> list[list[int]] | None:
     spans = [_locate(content, words) for words in request.get("user_words") or []]
     if not spans or any(s is None for s in spans):
         return None
-    return _merge([list(s) for s in spans])
+    return merge_spans([list(s) for s in spans])
 
 
 def _apply(db: Session, forget_id: uuid.UUID, attempts: int, chosen: list[dict], scan: dict | None = None) -> str:
@@ -637,44 +627,6 @@ def forgotten_messages(db: Session, user_id: uuid.UUID, message_ids) -> set[uuid
         return set()
     return set(db.scalars(select(MemoryForgottenSource.message_id).where(
         MemoryForgottenSource.user_id == user_id, MemoryForgottenSource.message_id.in_(ids))))
-
-
-def memory_cuts(db: Session, user_id: uuid.UUID, message_ids) -> dict[uuid.UUID, list[list[int]] | None]:
-    """Per fenced message: what memory may not read from it, as spans, or None for the whole message (any
-    forget that fenced it whole wins)."""
-    ids = [m for m in message_ids if m is not None]
-    if not ids:
-        return {}
-    out: dict[uuid.UUID, list[list[int]] | None] = {}
-    for message_id, spans in db.execute(select(MemoryForgottenSource.message_id, MemoryForgottenSource.spans).where(
-            MemoryForgottenSource.user_id == user_id, MemoryForgottenSource.message_id.in_(ids))).all():
-        if spans is None or (message_id in out and out[message_id] is None):
-            out[message_id] = None
-        else:
-            out[message_id] = _merge([*(out.get(message_id) or []), *[list(s) for s in spans]])
-    return out
-
-
-def memory_view(content: str, heard_chars: int | None, role: str,
-                cuts: list[list[int]] | None | bool = False) -> str | None:
-    """A message as memory may read it: her words as far as heard, the forgotten spans replaced by a mark.
-    None when the whole message is fenced. ``cuts``: False when nothing is fenced in it."""
-    content = content or ""
-    if cuts is None:
-        return None
-    cut = heard.heard_cut(content, heard_chars) if role == "assistant" else len(content)
-    body = content[:cut]
-    if cuts:
-        pieces, at = [], 0
-        for start, end in _merge([list(c) for c in cuts]):
-            if start >= len(body):
-                break
-            pieces += [body[at:start], FORGOTTEN_MARK]
-            at = min(end, len(body))
-        body = "".join(pieces) + body[at:]
-    if role == "assistant" and cut < len(content):
-        body = f"{body.rstrip()} {heard.INTERRUPTED_MARKER}".strip()
-    return body
 
 
 def history_fence(db: Session, user_id: uuid.UUID, assistant_message_id: uuid.UUID) -> set[str]:

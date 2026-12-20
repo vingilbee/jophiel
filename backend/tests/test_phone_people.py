@@ -14,13 +14,14 @@ from sqlalchemy.exc import OperationalError
 
 from app.core.config import get_settings
 from app.db.models import (
-    PhoneConversation, PhoneConversationMember, PhoneOutbound, PhonePerson, PhonePersonKey, PracticeNote,
+    PhoneConversation, PhoneConversationMember, PhoneOutbound, PhonePerson, PhonePersonKey, PageLine,
 )
 from app.schemas.phone import PhoneNotificationsReport
 from app.services import mind_phone, phone_notifications, phone_people, phone_state
 from db_support import database  # noqa: F401
 from test_phone_actions import channel, headers  # noqa: F401
 from test_phone_phase8 import _forget_this_phone  # noqa: F401
+from tests.db_support import note_line
 
 
 def message(event: str, sender: str, sender_id: str, text: str, *, at: datetime | None = None,
@@ -603,8 +604,7 @@ def test_forgetting_a_person_cascades_and_keeps_her_sent_text(channel):
     sent = send(channel, "hi Rina")
     with channel.db() as db:
         rina = db.scalar(select(PhonePerson.id).where(PhonePerson.display_name == "Rina"))
-        db.add(PracticeNote(user_id=channel.user, surface="phone_person", place=str(rina), kind="person",
-                            status="to_try", text="Rina asks how I am before anything else."))
+        db.add(note_line(channel.user, db.get(PhonePerson, rina).entity_id, "Rina asks how I am before anything else."))
         db.commit()
         [entry] = [p for p in phone_people.inspect(db, channel.user)[0] if p["id"] == rina]
         assert entry["sent"] == 1 and entry["notes"] == ["(to try) Rina asks how I am before anything else."]
@@ -613,8 +613,8 @@ def test_forgetting_a_person_cascades_and_keeps_her_sent_text(channel):
         assert not phone_people.delete_person(db, channel.user, rina)
         assert db.scalar(select(func.count()).select_from(PhonePersonKey).where(
             PhonePersonKey.person_id == rina)) == 0
-        assert db.scalar(select(func.count()).select_from(PracticeNote).where(
-            PracticeNote.place == str(rina))) == 0  # her notes on her go too
+        assert db.scalar(select(func.count()).select_from(PageLine).where(
+            PageLine.part == "understanding")) == 0  # her notes on her go too
         assert db.scalar(select(func.count()).select_from(PhoneConversationMember).where(
             PhoneConversationMember.person_id == rina)) == 0
         row = db.get(PhoneOutbound, sent)
