@@ -304,6 +304,13 @@ Her practice review investigates (2026-12-21; the one-call reviewer is gone): `s
 action (worked / failed only with a picture after it, else can't tell); counts are code's, from the verdicts, and a note is
 known only on a judged action. The trace keeps verdicts without what was on her screen. The strategy review takes its pictures
 from the same set. `scripts/practice_review_eval.py` runs it on a saved stretch. No migration.
+Photos (2026-12-21, `services/photos.py`): migration `b7d3e9a1f5c2` (`chat_messages.photo_notes`, `search_tsv` over
+both). She sees the photos the user attaches: the picture itself is on its message for at least `SHOWN_FOR` (10)
+messages (the boundary moves every `HISTORY_STEP`, for the prompt cache), then its description stands in and
+`look_at_photo` (`app/ai/tools/photos`) opens it again. The description is written once in the background (`photos`
+worker, `ai/vision.describe_photo`: only what's visible, never codes or card numbers); looking back waits for it and
+reads it beside the message, marked as what the photo shows, never the user's words; transcript search finds the photo by
+it; deleting a photo deletes it. A photo with no words is a message. Photos from before the migration aren't described.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

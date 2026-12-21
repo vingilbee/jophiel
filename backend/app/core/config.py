@@ -92,6 +92,8 @@ class Settings(BaseSettings):
     # a small one: this runs per *changed* frame the agent is asked about, and
     # its whole job is to compress ~1300 tokens of pixels into ~40 of text.
     screen_caption_model: str = "gpt-4.1-mini"
+    # Writes what a photo the user sent shows, once, in the background (services/photos.py). None → ``chat_model``.
+    photo_description_model: str | None = None
 
     # --- AI chatbot (LangChain + OpenAI) ---
     # Uses OPENAI_API_KEY below, shared with memory, vision, and speech.

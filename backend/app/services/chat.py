@@ -125,6 +125,7 @@ def add_message(
         content=content,
         status=status,
         image_ids=list(image_ids) if image_ids else None,
+        photo_notes=photos.to_describe(image_ids) if image_ids else None,
         asset_ids=list(asset_ids) if asset_ids else None,
         source_channel=source_channel,
         external_message_id=external_message_id,
@@ -299,7 +300,7 @@ def get_history(
         if message.image_ids:
             if message.id in pictured:
                 shown = photos.load(conversation.user_id, message.image_ids)
-            line = photos.label(message.image_ids, [p["id"] for p in shown], conversation.user_id)
+            line = photos.label(message, [p["id"] for p in shown], conversation.user_id)
             content = f"{content}\n\n{line}".strip()
         if message.asset_ids:
             content = f"{content}\n\n[Attached files: {_file_labels(conversation.user_id, message.asset_ids)}]"

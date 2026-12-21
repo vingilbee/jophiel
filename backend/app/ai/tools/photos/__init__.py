@@ -28,7 +28,7 @@ def _line(photo: photos.Sent, zone: str | None) -> str:
     at = photo.at if photo.at.tzinfo else photo.at.replace(tzinfo=timezone.utc)
     when = f"{at.astimezone(ZoneInfo(zone or 'UTC')):%a %d %b %Y, %H:%M}"
     words = f'with "{photo.words[:120]}"' if photo.words else "with no words"
-    return f"{photo.image_id}: sent {when}, {words}"
+    return f"{photo.image_id}: sent {when}, {words}" + (f"; it shows: {photo.shows[:240]}" if photo.shows else "")
 
 
 def build_photo_tools(user_id: uuid.UUID, *, zone: str | None = None) -> list[BaseTool]:

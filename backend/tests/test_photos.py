@@ -4,18 +4,22 @@ from __future__ import annotations
 import asyncio
 import io
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from PIL import Image
 from pydantic import ValidationError
+from sqlalchemy.orm.attributes import flag_modified
 
+from app.ai import memory_writer as W
 from app.ai.messages import to_lc_messages
 from app.ai.tools.desktop_control.tools import PHOTO_ARTIFACT_KEY, screenshot_hook
 from app.ai.tools.photos import build_photo_tools
 from app.schemas.chat import ChatRunRequest
+from app.db.models import MemoryWrite
 from app.services import chat as chat_service
-from app.services import image_store, photos
+from app.services import chat_look_back, image_store, memory_writer, photos, transcript_search
 from db_support import create_conversation, create_user, database, db_env  # noqa: F401
 
 
@@ -136,3 +140,94 @@ def test_an_empty_message_needs_an_attachment():
     assert ChatRunRequest(type="run", image_ids=["a" * 16]).content == ""
     with pytest.raises(ValidationError):
         ChatRunRequest(type="run", content="")
+
+
+# What a photo shows, in words
+
+
+def describe(chat, answer="A grey cat asleep on a laptop."):
+    def model(_picture):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    worked = photos.run_once(model)
+    chat.db.expire_all()
+    return worked
+
+
+def test_a_photo_is_described_once_and_stands_in_for_the_picture(chat):
+    first = chat.photo()
+    message = chat.say("look", [first])
+    assert describe(chat) and not describe(chat)
+    assert photos.descriptions(message) == {first: "A grey cat asleep on a laptop."}
+    assert "grey cat" not in chat.history()[0]["content"]  # she still sees the picture itself
+    for i in range(photos.SHOWN_FOR + chat_service.HISTORY_STEP):
+        chat.say(f"more {i}", role="assistant" if i % 2 == 0 else "user")
+    assert chat.history()[0]["content"] == f"look\n\n[Photo attached (id {first}: A grey cat asleep on a laptop.)]"
+
+
+def test_a_failed_description_is_tried_again_later_then_left(chat):
+    first = chat.photo()
+    message = chat.say("look", [first])
+    now = datetime.now(timezone.utc)
+    assert photos.still_describing(chat.db, chat.conversation.id, 0, now)
+    for _ in range(photos.MAX_TRIES):
+        assert describe(chat, RuntimeError("down"))
+        assert not describe(chat)  # not again before its time
+        message.photo_notes[first]["next"] = 0
+        flag_modified(message, "photo_notes")
+        chat.db.commit()
+    assert not describe(chat)
+    assert not photos.still_describing(chat.db, chat.conversation.id, 0, now)
+
+
+def test_deleting_a_photo_deletes_its_words(chat):
+    first = chat.photo()
+    message = chat.say("look", [first])
+    describe(chat)
+    image_store.delete_image(chat.user.id, first)
+    photos.deleted(chat.db, chat.user.id, first)
+    chat.db.expire_all()
+    assert message.photo_notes == {}
+    waiting = chat.photo()
+    other = chat.say("and this", [waiting])
+    image_store.delete_image(chat.user.id, waiting)
+    assert describe(chat) and other.photo_notes == {}
+
+
+def test_a_photo_is_found_by_what_it_shows_and_embedded_again(chat, monkeypatch):
+    monkeypatch.setattr("app.services.recall.embed", lambda _q: None)
+    first = chat.photo()
+    message = chat.say("look at her", [first])
+    empty = chat.say("", [chat.photo()])
+    now = datetime.now(timezone.utc)
+    embedded: list[str] = []
+
+    def embed(texts):
+        embedded.extend(texts)
+        return [[1.0, 0.0]] * len(texts)
+
+    assert transcript_search.embed_run_once(embed)
+    assert embedded == ["look at her"]
+    describe(chat, "A bicycle by a canal.")  # the newest first
+    describe(chat)
+    found = transcript_search.search(chat.db, chat.user.id, "grey cat", now=now)
+    assert [r.ref.id for r in found.records] == [str(message.id)]
+    assert "[A photo they sent shows: A grey cat" in found.records[0].content
+    assert transcript_search.search(chat.db, chat.user.id, "bicycle", now=now).records[0].ref.id == str(empty.id)
+    assert transcript_search.embed_run_once(embed) and any("grey cat" in t for t in embedded[1:])
+
+
+def test_looking_back_reads_a_photo_as_what_it_shows_never_as_their_words(chat):
+    message = chat.say("this is my sister", [chat.photo()])
+    row = MemoryWrite(user_id=chat.user.id, conversation_id=chat.conversation.id, from_sequence=1,
+                      through_sequence=99)
+    later = datetime.now(timezone.utc) + timedelta(minutes=30)
+    assert chat_look_back.due_app(chat.db, later) == []  # it waits for the description
+    describe(chat, "Two people at a beach.")
+    assert len(chat_look_back.due_app(chat.db, later)) == 1
+    [m] = memory_writer.app_stretch(chat.db, row).messages
+    assert m.text == "this is my sister" and "beach" in m.photo and m.source == {"app": str(message.id)}
+    assert "this is my sister [A photo they sent shows: Two people at a beach.]" in \
+        W.render(memory_writer.app_stretch(chat.db, row))
+    assert "beach" in chat_look_back.understanding(chat.db, row).lines[0].text

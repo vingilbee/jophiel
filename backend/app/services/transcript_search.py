@@ -25,13 +25,13 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Text, bindparam, select, text
+from sqlalchemy import Text, bindparam, or_, select, text
 from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.orm import Session
 
 from app.ai.recall.contracts import MemoryRecord, MemoryRef, RecallInvalid, RecallResult, TimeRange
 from app.db.models import ChatMessage, ChatMessageEmbedding, Conversation
-from app.services import heard
+from app.services import heard, photos
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ WHO = {"me": "assistant", "columbina": "assistant", "user": "user"}
 
 # Who said it and whether it reached anyone: the user's messages, and her replies that were delivered or heard.
 _ELIGIBLE = """
-    c.user_id = :user_id AND m.content <> ''
+    c.user_id = :user_id AND (m.content <> '' OR m.photo_notes IS NOT NULL)
     AND (m.role = 'user' OR (m.role = 'assistant'
          AND (m.status IN ('completed', 'partial') OR COALESCE(m.heard_chars, 0) > 0)))
     AND COALESCE(m.heard_chars, 1) > 0
@@ -121,7 +121,7 @@ def _heard_body(message: ChatMessage) -> tuple[str, bool]:
     """The text that was heard (never the interruption marker), and whether it was cut off."""
     content = message.content or ""
     if message.role != "assistant":
-        return content, False
+        return "\n".join(filter(None, (content, photos.described(message)))), False
     cut = heard.heard_cut(content, message.heard_chars)
     return content[:cut].rstrip(), cut < len(content)
 
@@ -185,7 +185,8 @@ def record(message: ChatMessage, title: str | None, *, content: str, cut_off: bo
         ref=MemoryRef("message", str(message.id)), subkind="columbina" if message.role == "assistant" else "user",
         content=content, context_id=None, context_label=title, occurred_at=said, occurred_until=None,
         scheduled_at=None, recorded_at=said, updated_at=None, status="said", epistemic="said", evidence=None,
-        fingerprint=_fingerprint("message", message.id, message.content, message.heard_chars), matched=matched,
+        fingerprint=_fingerprint("message", message.id, message.content, message.heard_chars,
+                                 *filter(None, [photos.described(message)])), matched=matched,
         applicability="past", lifecycle="; ".join(notes) or None, score=score,
         conversation_id=message.conversation_id)
 
@@ -299,7 +300,7 @@ def _by_meaning(db: Session, user_id: uuid.UUID, query: str, *, role: str | None
                  .join(ChatMessageEmbedding, ChatMessageEmbedding.message_id == ChatMessage.id)
                  .join(Conversation, Conversation.id == ChatMessage.conversation_id)
                  .where(Conversation.user_id == user_id, ChatMessageEmbedding.status == "done",
-                        ChatMessage.content != ""))
+                        _has_text()))
     if role:
         statement = statement.where(ChatMessage.role == role)
     if conversation_id:
@@ -325,13 +326,18 @@ def _by_meaning(db: Session, user_id: uuid.UUID, query: str, *, role: str | None
 
 
 def _delivered(message: ChatMessage) -> bool:
-    if not message.content:
+    if not message.content and not photos.described(message):
         return False
     if message.role != "assistant":
         return True
     if message.heard_chars == 0:
         return False
     return message.status in ("completed", "partial") or (message.heard_chars or 0) > 0
+
+
+def _has_text():
+    """SQL: words, or a photo that's been described."""
+    return or_(ChatMessage.content != "", photos.has_description())
 
 
 def _embed_text(message: ChatMessage) -> tuple[str, str]:
@@ -345,7 +351,7 @@ def embed_run_once(embed=None) -> bool:
     there was work."""
     from datetime import timedelta
 
-    from sqlalchemy import and_, or_
+    from sqlalchemy import and_
     from sqlalchemy.dialects.postgresql import insert
 
     from app.core.config import get_settings
@@ -360,7 +366,7 @@ def embed_run_once(embed=None) -> bool:
         due = list(db.execute(
             select(ChatMessage, Conversation.user_id).join(Conversation, Conversation.id == ChatMessage.conversation_id)
             .outerjoin(row, row.message_id == ChatMessage.id)
-            .where(ChatMessage.content != "",
+            .where(_has_text(),
                    or_(ChatMessage.role == "user", ChatMessage.status.in_(("completed", "partial")),
                        ChatMessage.heard_chars > 0),
                    or_(ChatMessage.heard_chars.is_(None), ChatMessage.heard_chars > 0),
@@ -417,7 +423,7 @@ def read(db: Session, user_id: uuid.UUID, message_id: uuid.UUID | str) -> Memory
     if row is None:
         return None
     message, title = row
-    if not message.content or (message.role == "assistant" and message.status not in ("completed", "partial")
+    if not (message.content or photos.described(message)) or (message.role == "assistant" and message.status not in ("completed", "partial")
                                and not (message.heard_chars or 0) > 0):
         return None
     if message.role == "assistant" and message.heard_chars == 0:

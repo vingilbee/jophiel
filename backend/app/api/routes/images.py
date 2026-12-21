@@ -18,12 +18,14 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from app.core.limiter import limiter
 from fastapi.responses import Response
+from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, validate_origin
 from app.core.config import get_settings
 from app.db.models import User
+from app.db.session import get_db
 from app.schemas.image import ImageOut
-from app.services import image_store
+from app.services import image_store, photos
 
 router = APIRouter(prefix="/images", tags=["images"])
 
@@ -117,8 +119,10 @@ def get_image_bytes(
 def delete_image(
     image_id: str,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> None:
     if not image_store.delete_image(current_user.id, image_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Image not found"
         )
+    photos.deleted(db, current_user.id, image_id)

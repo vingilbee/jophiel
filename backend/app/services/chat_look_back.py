@@ -47,7 +47,7 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal
 from app.services import conversation_review as review_service
-from app.services import look_back, memory_writer, phone_review
+from app.services import look_back, memory_writer, phone_review, photos
 from app.services.look_back import Changed, Done, Gone
 
 STRETCH_MAX = 80  # messages looked back on at once
@@ -122,6 +122,8 @@ def due_app(db: Session, now: datetime) -> list[MemoryWrite]:
         .order_by(Conversation.updated_at).limit(CANDIDATES)).all()
     out = []
     for conversation_id, user_id, newest_sequence, read, last in rows:
+        if photos.still_describing(db, conversation_id, int(read), now):
+            continue  # a photo there is still being put into words (seconds, normally)
         waiting, last = newest_sequence - read, _aware(last) if last else None
         here = and_(MindEvaluation.conversation_id.is_not_distinct_from(conversation_id),
                     MindEvaluation.phone_conversation_id.is_(None))
@@ -226,7 +228,7 @@ def _holds(row: MemoryWrite, stretch: W.Stretch) -> None:
         now = reading(fresh, row)
 
         def seen(s: W.Stretch):
-            return ([(m.ref, m.text, m.who) for m in s.messages], {r.request_id for r in s.requests},
+            return ([(m.ref, m.text, m.photo, m.who) for m in s.messages], {r.request_id for r in s.requests},
                     {k.record_id for k in s.known if k.let_go})
 
         # Someone this step just met isn't there yet for another session; someone erased is gone from it.
@@ -341,7 +343,7 @@ def understanding(db: Session, row: MemoryWrite) -> C.Stretch:
     def line(m: W.Message) -> C.Line:
         row_ = messages.get(m.source.get("app"))
         return C.Line(m.ref or None, review_service._at(m.at), "they" if m.who is not None else "you",
-                      m.text + _turn_marks(row_), m.source.get("app"), name=who(m),
+                      " ".join(filter(None, (m.text + _turn_marks(row_), m.photo))), m.source.get("app"), name=who(m),
                       source=m.source, said_at=m.at)
 
     close = {p.ref for p in wrote if p.owner}

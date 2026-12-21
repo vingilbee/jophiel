@@ -216,7 +216,7 @@ def corrections(db: Session, user_id: uuid.UUID, since: datetime, message_ids: l
 
 
 def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
-    from app.services import people as people_service
+    from app.services import people as people_service, photos
 
     user_id = row.user_id
     messages = list(db.scalars(select(ChatMessage).where(
@@ -234,8 +234,8 @@ def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
     people.add(W.SELF_REF, me.id, me.name or "Jophiel", "talked")
 
     def line(m: ChatMessage, ref: str | None) -> W.Message | None:
-        text = _heard(m)
-        if not text:
+        text, photo = _heard(m), photos.described(m)
+        if not text and not photo:
             return None
         zone = zones.get(m.id) or fallback
         at = _aware(m.created_at)
@@ -243,7 +243,7 @@ def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
         if m.role == "user":
             who = people.by_entity.get(m.speaker_entity_id or user_id, W.OWNER_REF)
         return W.Message(ref=ref or "", at=at, label=_label(at, zone), who=who, text=text, zone=zone,
-                         source={"app": str(m.id)})
+                         source={"app": str(m.id)}, photo=photo)
 
     lines = []
     for m in messages:

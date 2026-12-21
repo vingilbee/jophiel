@@ -253,7 +253,8 @@ class Conversation(Base, TimestampMixin):
 
 
 CHAT_MESSAGE_SEARCH_EXPRESSION = ("to_tsvector('english'::regconfig, CASE WHEN heard_chars IS NULL THEN content "
-                                  "ELSE left(content, heard_chars) END)")
+                                  "ELSE left(content, heard_chars) END) "
+                                  "|| COALESCE(to_tsvector('english'::regconfig, photo_notes), ''::tsvector)")
 
 
 class ChatMessage(Base, TimestampMixin):
@@ -271,6 +272,7 @@ class ChatMessage(Base, TimestampMixin):
         Index("ix_chat_messages_speaker", "speaker_entity_id", postgresql_where=text("speaker_entity_id IS NOT NULL")),
         # Transcript search (stage 5, services/transcript_search.py): what was said, as far as it was heard.
         Index("ix_chat_messages_search", "search_tsv", postgresql_using="gin"),
+        Index("ix_chat_messages_photo_notes", "created_at", postgresql_where=text("photo_notes IS NOT NULL")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -302,6 +304,9 @@ class ChatMessage(Base, TimestampMixin):
     # text for the model while the frontend can still render the thumbnails —
     # and so "the photo from earlier" survives into later turns.
     image_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    # What each of those photos shows, in a few plain words of the app's (never the user's): written in the background,
+    # {image_id: {"text", "tries", "next"}} (services/photos.py). Null: no photos, or from before they were described.
+    photo_notes: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     asset_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
     # Spoken replies cut off by the user: how many characters of `content` they
     # heard before interrupting (null = all of it, or not a voice reply).
