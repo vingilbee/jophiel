@@ -40,7 +40,6 @@ USER_NOTES_PER_PLACE = 8  # the user's own notes per place (services/practice.ke
 NOTES_SHOWN = NOTES_PER_PLACE + USER_NOTES_PER_PLACE  # with a screen, per place: all of them, bounded by the two caps
 STEP_TEXT_CHARS = 1500  # a screen's text, per step, in the review
 STEPS_REVIEWED = 120
-PICTURES_REVIEWED = 20
 PAST_SHOWN = 8  # earlier reviews of the same place the reviewer reads, newest first
 HISTORY_SHOWN = 3  # a note's earlier versions the reviewer reads, newest first
 REWORDED = 3  # a note in its third version or later is shown to the reviewer as rewritten that many times
@@ -192,8 +191,8 @@ Look for what this stretch teaches about using the tools here:
   what came of it), steps you wasted, mix-ups (the wrong card, the wrong button, the same refused spot again).
 - Your "to try" notes: if you tried one, rewrite it as known with what happened; if it didn't work, say so or remove
   it.
-- Whether a tap did what you meant shows on the screen after it, not the one you aimed on: a picture marked as the
-  next screen after a tap shows what it did (a count on a card that dropped, a troop that appeared, a message).
+- Whether a tap did what you meant shows on the screen after it, not the one you aimed on: the next picture
+  shows what it did (a count on a card that dropped, a troop that appeared, a message).
   Judge a tap from that, never from where its mark sits alone; when you don't have the screen after it, don't count
   it as worked or failed. After several taps in one call, a warning on the next screen can come from one of them
   while the others worked: count by what changed.
@@ -270,10 +269,6 @@ user, the conversation or yourself in general. A note about the place with no si
 - Notes marked as the user's are theirs: never rewrite or remove them; add your own beside them if experience
   differs. In user_notes, say for each one that applied here whether you followed it and what happened when you
   did (what the pictures and screens showed), so the user can see whether their advice works.
-- In tallies, count the one to three actions you repeated most (tried, and how many did what you meant): the same
-  wording each time for the same action, so stretches can be compared. One line per kind of action: actions with a
-  different target or a different result (selecting a card and placing what it holds; opening a menu and choosing
-  in it) are counted on separate lines, never together.
 - In watch, for each place in this stretch, write what you'll watch for there from now on: at most {watch_per}
   lines, about {watch_chars} characters each, on the mistakes that keep coming back across your stretches here (in
   looking_back: the ones you made though a note warned you), each saying what to do instead, concretely ("Select one

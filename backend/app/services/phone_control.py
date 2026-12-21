@@ -32,6 +32,7 @@ the tools are ``app/ai/tools/phone_control.py`` and every action travels the pha
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 import uuid
@@ -341,11 +342,23 @@ def recent(user_id: uuid.UUID | str, *, now: float | None = None) -> list[Rememb
 STEP_TURNS = 20
 STEPS_SHOWN = 30  # in full; earlier ones as what she did only, so none is lost
 SCREEN_CHARS = 4000  # a cut-off turn's last screen, as the next turn reads it
+PINCH_CHANGE = 1.25  # how much the gap between two fingers changes for a gesture to be a pinch
 _POINTS_SHOWN = 6
 
 
 def _xy(x, y) -> str:
     return f"({x}, {y})"
+
+
+def pinch_way(fingers: list) -> str | None:
+    """Two fingers moving clearly apart ("in") or together ("out"), whichever tool sent them; None: anything else."""
+    if len(fingers) != 2:
+        return None
+    (ax1, ay1, ax2, ay2), (bx1, by1, bx2, by2) = fingers
+    before, after = math.hypot(ax1 - bx1, ay1 - by1), math.hypot(ax2 - bx2, ay2 - by2)
+    if after > before * PINCH_CHANGE:
+        return "in"
+    return "out" if before > after * PINCH_CHANGE else None
 
 
 def step_action(action: str, args: dict) -> str:
@@ -370,7 +383,11 @@ def step_action(action: str, args: dict) -> str:
     if action == "swipe":
         return f"swiped {_xy(args.get('x1'), args.get('y1'))} → {_xy(args.get('x2'), args.get('y2'))}"
     if action == "gesture":
-        return f"{len(args.get('fingers') or [])}-finger gesture"
+        fingers = list(args.get("fingers") or [])
+        way = pinch_way(fingers)
+        if way:  # what her fingers did, not whether it worked: the screen after says that
+            return f"pinched two fingers {'apart (to zoom in)' if way == 'in' else 'together (to zoom out)'}"
+        return f"{len(fingers)}-finger gesture"
     if action == "press":
         return f"pressed {args.get('key')}"
     return action

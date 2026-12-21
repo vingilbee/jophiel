@@ -12,11 +12,17 @@ import uuid
 import pytest
 
 from app.ai import practice as P
+from app.ai import practice_look as L
 from app.ai.tools import phone_control as control_tools
 from app.ai.tools import phone_grounding
-from app.services import phone_actions, phone_control, practice
+from app.services import phone_actions, phone_control, practice, practice_look
 from test_phone_phase9 import screen, tools_by_name
 from db_support import database, db_env  # noqa: F401
+
+
+def judged(answer):
+    """A reviewer for ``practice.review`` that answers from the stretch's text and pictures, no models."""
+    return lambda stretch, pictures, plain, marks: practice_look.Looked(answer(P.render_stretch(stretch), pictures), {})
 
 
 class FakeRedis:
@@ -339,7 +345,7 @@ def test_a_review_writes_rewrites_and_leaves_the_users_notes_alone(db_env, monke
                          status="to_try", text="Drop a whole group in one phone_tap_points."),
         ])
 
-    record = practice.review(user_id, "phone", taken, judge=judge)
+    record = practice.review(user_id, "phone", taken, judge=judged(judge))
     assert '"attack this base"' in seen["text"] and len(seen["images"]) == 1
     assert record["outcome"] == "reviewed" and len(record["changes"]) == 2 and len(record["dropped"]) == 1
     with db_env.db() as db:
@@ -355,7 +361,7 @@ def test_a_review_writes_rewrites_and_leaves_the_users_notes_alone(db_env, monke
         seen.update(again=text)
         return P.Review(summary="again", result="20%, defeat")
 
-    record = practice.review(user_id, "phone", taken, judge=judge_again)
+    record = practice.review(user_id, "phone", taken, judge=judged(judge_again))
     assert record["past"] == 1 and record["result"] == "20%, defeat"
     assert "Your earlier stretches in these places (newest first):" in seen["again"]
     assert "by name missed" in seen["again"] and "57%" not in seen["again"]  # her play, not the score
@@ -426,19 +432,33 @@ def test_the_review_reads_earlier_stretches_and_earlier_versions_of_her_notes():
     assert fields.index("looking_back") < fields.index("changes")  # it looks back before it changes anything
 
 
-def test_pictures_come_with_the_screen_after_and_are_spread_over_the_whole_stretch():
-    steps = [P.Step(at=float(i), turn="t", tool="phone_tap_point", did="t", picture=i) for i in range(0, 80, 2)]
-    pics = {i: {"jpeg": "", "caption": str(i)} for i in range(80)}  # odd ones: what came after each tap
-    shown, chosen = practice._pictures(steps, pics, [79])
-    assert len(chosen) <= P.PICTURES_REVIEWED and 79 in shown  # the last look too
-    aimed = [k for k in shown if k % 2 == 0]
-    assert aimed[0] == 0 and aimed[-1] >= 70  # early and late
-    assert all(k + 1 in shown for k in aimed if k + 1 != 79)  # each aimed one with the screen after it
-    assert chosen[shown[1]]["after"] == 0 and chosen[shown[0]]["after"] is None
-    # Taps one after another: the screen after one is the next one's aim, so more of them fit.
-    steps = [P.Step(at=float(i), turn="t", tool="phone_tap_point", did="t", picture=i) for i in range(40)]
-    shown, chosen = practice._pictures(steps, {i: {"jpeg": "", "caption": str(i)} for i in range(40)}, [])
-    assert P.PICTURES_REVIEWED - 1 <= len(chosen) <= P.PICTURES_REVIEWED and 0 in shown and 39 in shown
+def test_the_review_gets_every_picture_with_and_without_her_marks_and_steps_point_into_them(db_env):
+    from app.db.models import User
+    with db_env.db() as db:
+        user = User(email=f"{uuid.uuid4().hex}@x.test", hashed_password="x", name="T")
+        db.add(user)
+        db.commit()
+        user_id = user.id
+    now = time.time()
+    pics = {k: {"jpeg": _jpeg(), "caption": f"trail {k}", "marks": [{"tap": [5, 5]}]} for k in range(3, 33)}
+    pics[4]["jpeg"] = "not a picture"  # left out: the ones after it move up
+    taken = {"meta": {"since": str(now), "last": str(now)}, "pics": pics, "steps": [
+        P.Step(at=now, turn="t", tool="phone_tap_point", did="tapped", place="Hay Day", picture=k).__dict__
+        for k in (3, 4, 5)]}
+    got = {}
+
+    def judge(stretch, pictures, plain, marks):
+        got.update(steps=[s.picture for s in stretch.steps], pictures=pictures, plain=plain, marks=marks,
+                   captions=stretch.pictures)
+        verdict = L.Verdict(step=1, kind="tap", meant="a secret aim", changed="what was on screen", outcome="worked", pictures=[1])
+        return practice_look.Looked(L.Review(summary="s"), {1: verdict}, looks=["Picture 1."], calls=3)
+
+    record = practice.review(user_id, "phone", taken, judge=judge)
+    assert got["steps"] == [0, None, 1] and got["captions"][:2] == ["trail 3", "trail 5"]
+    assert len(got["pictures"]) == len(got["plain"]) == len(got["marks"]) == 29
+    assert got["plain"][0] == pics[3]["jpeg"] != got["pictures"][0]
+    assert record["verdicts"] == {1: {"kind": "tap", "outcome": "worked", "pictures": [1]}} and record["calls"] == 3
+    assert "what was on screen" not in json.dumps(record)  # the trace keeps no words about her screen from verdicts
 
 
 def test_each_tap_on_target_is_shown_with_where_it_landed(phone, monkeypatch):
@@ -466,22 +486,28 @@ def test_the_reviewer_keeps_pixels_for_what_is_fixed_to_the_screen_only():
     assert "Deploy by tapping ground above y 560" not in prompt  # the old example aimed at the place by pixels
 
 
-def test_reviewer_has_its_own_output_limit(monkeypatch):
+def test_reviewer_has_its_own_model_and_output_limit_and_so_does_the_look_at_each_action(monkeypatch):
     """A long stretch with pictures can spend the chat's limit on reasoning alone: the reviewer gets its own."""
     from app.ai import agent
 
     calls = []
 
     class Model:
-        def with_structured_output(self, schema):
+        def bind_tools(self, tools, **_):
+            return self
+
+        def with_structured_output(self, schema, **_):
             return self
 
     monkeypatch.setattr(agent, "get_chat_model", lambda *a: calls.append(a) or Model())
-    monkeypatch.setattr(agent, "invoke_private", lambda runnable, messages: "review")
-    assert practice._judge("steps", []) == "review"
+    monkeypatch.setattr(agent, "invoke_private", lambda runnable, messages: {
+        "raw": None, "parsed": L.Review(summary="review"), "parsing_error": None})
+    nothing = _stretch(steps=[P.Step(at=0, turn="t", tool="read_phone_screen", did="read")])  # no action to judge
+    assert practice_look.investigate(nothing, [], [], []).review.summary == "review"
     settings = practice.get_settings()
-    assert calls == [(settings.practice_review_model, settings.practice_review_reasoning_effort,
-                      settings.practice_review_max_tokens)]
+    assert (settings.practice_review_model, settings.practice_review_reasoning_effort,
+            settings.practice_review_max_tokens) in calls
+    assert (settings.practice_look_model, practice_look.CHANGED_EFFORT, 4000) in calls
     assert settings.practice_review_max_tokens > settings.chat_max_tokens
 
 
@@ -590,18 +616,18 @@ def test_the_newest_review_of_a_place_says_what_she_watches_for_there(db_env):
         seen.append(text)
         return P.Review(summary="s", watch=[P.Watch(place="Clash of Clans", text="One card, then place it.")])
 
-    practice.review(user_id, "phone", taken, judge=judge)
+    practice.review(user_id, "phone", taken, judge=judged(judge))
     assert practice.watch_for(user_id, "Clash of Clans") == ["One card, then place it."]
     with db_env.db() as db:  # a review of somewhere else leaves it as it was
         db.add(PracticeReview(user_id=user_id, surface="phone", places=["Hay Day"], summary="farm", watch=[]))
         db.commit()
     assert practice.watch_for(user_id, "Clash of Clans") == ["One card, then place it."]
-    record = practice.review(user_id, "phone", taken, judge=lambda text, images: seen.append(text) or P.Review(
-        summary="better"))
+    record = practice.review(user_id, "phone", taken, judge=judged(lambda text, images: seen.append(text) or P.Review(
+        summary="better")))
     assert "- [Clash of Clans] One card, then place it." in seen[-1]  # the next review sees what she watched for
     assert record["watch"] == {"Clash of Clans": ["One card, then place it."]}  # a clean stretch keeps it
-    record = practice.review(user_id, "phone", taken, judge=lambda text, images: P.Review(summary="s", unwatch=[
-        P.Unwatch(place="Clash of Clans", text="One card, then place it.", why="shown wrong")]))
+    record = practice.review(user_id, "phone", taken, judge=judged(lambda text, images: P.Review(summary="s", unwatch=[
+        P.Unwatch(place="Clash of Clans", text="One card, then place it.", why="shown wrong")])))
     assert record["watch"] == {"Clash of Clans": []} and practice.watch_for(user_id, "Clash of Clans") == []
 
 
@@ -615,14 +641,10 @@ def test_the_review_counts_only_her_own_notes_against_the_cap():
 
 
 
-def test_her_looks_between_taps_reach_the_review_spread_with_the_last():
-    pics = {i: {"jpeg": "", "caption": str(i)} for i in range(60)}
-    steps = [P.Step(at=float(i), turn="t", tool="phone_tap_point", did="t", picture=i) for i in range(0, 30)]
+def test_the_strategy_review_gets_her_looks_spread_with_the_last():
     looks = list(range(30, 60, 2))  # 15 looks while the battle went on
-    shown, chosen = practice._pictures(steps, pics, looks)
-    kept = [k for k in shown]
-    seen = [k for k in kept if k in looks]
-    assert len(seen) == practice.LOOKS_REVIEWED and 58 in seen and len(chosen) <= P.PICTURES_REVIEWED
+    seen = practice.chosen_looks(looks, {i: {} for i in range(60)})
+    assert len(seen) == practice.LOOKS_REVIEWED and 58 in seen
     assert practice.looks_of({"looks": "3,7,9"}) == [3, 7, 9] and practice.looks_of({"last_look": "4"}) == [4]
 
 

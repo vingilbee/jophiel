@@ -7,10 +7,10 @@
   wiped with her screen memory when the phone turns control off (``wipe``). Never typed text.
 - **The stretch.** Steps of one user on one surface belong together until her hands have been still for
   ``PRACTICE_SETTLE_SECONDS``: a whole attack that the user's words cut into several turns is one stretch.
-- **The review** (``run_once``, on the ``practice`` worker thread). One vision model call over the stretch (the user's
-  words meanwhile, her replies, the steps, up to ``PICTURES_REVIEWED`` pictures with where she aimed drawn on) and her
-  notes for its places; ``app/ai/practice.check`` keeps only what the stretch can carry; the notes change in one
-  transaction. Every review is traced to ``var/practice_reviews.jsonl`` (what it read, what it changed, what was
+- **The review** (``run_once``, on the ``practice`` worker thread). The reviewer investigates the
+  stretch (``services/practice_look.py``: each action looked at alone, every picture with where she aimed drawn on, a
+  verdict per action) with the user's words meanwhile, her replies, the steps and her notes for its places;
+  ``app/ai/practice.check`` keeps only what the stretch can carry; the notes change in one transaction. Every review is traced to ``var/practice_reviews.jsonl`` (what it read, what it changed, what was
   dropped and why; never the pictures).
 - **Its history.** Every review is kept (``practice_reviews``: summary, result, counts, the user's advice), and a
   rewritten note keeps its earlier versions (``practice_notes.history``): the next review of the same place reads
@@ -39,12 +39,13 @@ from app.ai import practice as P
 from app.core.config import get_settings
 from app.db.models import ChatMessage, PracticeNote, PracticeReview
 from app.db.session import SessionLocal
+from app.services import practice_look
 
 log = logging.getLogger(__name__)
 
 SURFACES = ("phone",)
-LOOKS_REVIEWED = 6  # her turns' last screens a review sees at most (spread over the stretch, always the last)
-PICTURES_KEPT = 80  # per stretch in Redis (one turn's action limit); the review reads up to P.PICTURES_REVIEWED
+LOOKS_REVIEWED = 6  # her turns' last screens the strategy review sees at most (spread over the stretch, always the last)
+PICTURES_KEPT = 80  # per stretch in Redis (one turn's action limit); the review reads them all
 PICTURE_SIDE = 2048  # only larger pictures are shrunk: positions she reads are the pixels she taps
 MARK = (230, 30, 30)
 TRACE_PATH = "var/practice_reviews.jsonl"
@@ -159,7 +160,7 @@ def looks_of(meta: dict) -> list[int]:
 
 
 def chosen_looks(looks: list[int], pics: dict) -> list[int]:
-    """The looks a review sees: spread over the stretch, always the last."""
+    """The looks the strategy review sees: spread over the stretch, always the last."""
     there = [k for k in looks if k in pics]
     if not there:
         return []
@@ -543,57 +544,6 @@ def _spread(items: list[int], n: int) -> list[int]:
     return sorted({items[round(i * step)] for i in range(n)})
 
 
-def _pictures(steps: list[P.Step], pics: dict[int, dict], looks: list[int]) -> tuple[dict[int, int], list[dict]]:
-    """Which pictures the review sees: pictures she aimed on, each with the next picture kept after it (the screen
-    that shows what the tap did: a count that dropped, a troop that appeared, a warning), spread evenly over the
-    whole stretch when there are too many (the misses are as likely early as late), and her looks (chosen_looks).
-    Returns
-    (kept index -> shown index, shown pictures in order); a picture that comes right after an aimed one carries
-    ``after``: the kept index of the one it follows."""
-    keys = sorted(pics)
-    following = {k: keys[i + 1] for i, k in enumerate(keys[:-1])}
-    aimed = sorted({s.picture for s in steps if s.picture is not None and s.picture in pics})
-    seen = chosen_looks(looks, pics)
-    room = P.PICTURES_REVIEWED - len(seen)
-
-    def pick(n: int) -> set[int]:
-        out: set[int] = set()
-        for k in _spread(aimed, n):
-            out.add(k)
-            if k in following and following[k] not in seen:
-                out.add(following[k])
-        return out
-
-    chosen: set[int] = set()
-    for n in range(1, len(aimed) + 1):  # as many aimed pictures as fit with the screens after them
-        more = pick(n)
-        if len(chosen) <= len(more) <= room:
-            chosen = more
-    chosen |= set(seen)
-    order = sorted(chosen)
-    shown = []
-    for k in order:
-        before = next((a for a, b in following.items() if b == k), None)
-        shown.append({**pics[k], "after": before if before in chosen and before in aimed else None})
-    return {k: i for i, k in enumerate(order)}, shown
-
-
-def _judge(text: str, images: list[str]) -> P.Review:
-    from langchain_core.messages import HumanMessage, SystemMessage
-
-    from app.ai.agent import get_chat_model, invoke_private
-    settings = get_settings()
-    content: list[dict] = [{"type": "text", "text": text}]
-    for i, image in enumerate(images):
-        content.append({"type": "text", "text": f"Picture {i}:"})
-        content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image,
-                                                           "detail": "high"}})
-    model = get_chat_model(settings.practice_review_model, settings.practice_review_reasoning_effort,
-                           settings.practice_review_max_tokens)
-    return invoke_private(model.with_structured_output(P.Review),
-                          [SystemMessage(P.system_prompt()), HumanMessage(content=content)])
-
-
 def tools_for(surface: str) -> set[str]:
     if surface == "phone":
         from app.ai.tools import phone_control
@@ -601,32 +551,25 @@ def tools_for(surface: str) -> set[str]:
     return set()
 
 
-def review(user_id: uuid.UUID, surface: str, taken: dict, *, judge=_judge) -> dict:
-    """Review one taken stretch and change her notes. Returns the trace record."""
+def review(user_id: uuid.UUID, surface: str, taken: dict, *, judge=practice_look.investigate) -> dict:
+    """Review one taken stretch and change her notes. Returns the trace record. ``judge`` gets the stretch, its
+    pictures with her marks, the same without, and the marks."""
     steps = [P.Step(**s) for s in taken["steps"]]
-    meta = taken.get("meta") or {}
-    shown, chosen = _pictures(steps, taken.get("pics") or {}, looks_of(meta))
-    for s in steps:
-        s.picture = shown.get(s.picture) if s.picture is not None else None
-    images, captions = [], []
-    for pic in chosen:
+    images, plain, marks, captions = [], [], [], []
+    index: dict[int, int] = {}  # trail picture -> its number here
+    for key, pic in sorted((taken.get("pics") or {}).items()):
         try:
-            images.append(_draw(pic["jpeg"], pic.get("marks") or []))
-            captions.append(pic.get("caption") or "")
-            if pic.get("after") is not None:
-                captions[-1] += f" — also the next screen after the tap on picture {shown[pic['after']]}"
-        except Exception:  # noqa: BLE001 - a picture that won't open is left out, said in its caption
+            drawn = _draw(pic["jpeg"], pic.get("marks") or [])
+        except Exception:  # noqa: BLE001 - a picture that won't open is left out
             log.warning("practice: a picture couldn't be drawn")
-            images.append(None)
-            captions.append("(couldn't be opened)")
-    keep = [i for i, im in enumerate(images) if im is not None]
-    images = [images[i] for i in keep]
-    remap = {old: new for new, old in enumerate(keep)}
-    captions = [re.sub(r"after the tap on picture (\d+)", lambda m: f"after the tap on picture {remap[int(m[1])]}"
-                       if int(m[1]) in remap else "after a picture that couldn't be opened", captions[i])
-                for i in keep]
+            continue
+        index[key] = len(images)
+        images.append(drawn)
+        plain.append(pic["jpeg"])
+        marks.append(pic.get("marks") or [])
+        captions.append(pic.get("caption") or "")
     for s in steps:
-        s.picture = remap.get(s.picture) if s.picture is not None else None
+        s.picture = index.get(s.picture) if s.picture is not None else None
     places = sorted(P.acted_places(steps))
     from app.ai import strategy as S
     plans = sorted(taken.get("plans") or [], key=lambda p: p.get("at") or 0)
@@ -645,7 +588,8 @@ def review(user_id: uuid.UUID, surface: str, taken: dict, *, judge=_judge) -> di
         if not any(s.tool != "read_phone_screen" for s in steps):
             trace["outcome"] = "only looked: nothing to learn about using the tools"
             return trace
-        result = judge(P.render_stretch(stretch), images)
+        looked = judge(stretch, images, plain, marks)
+        result = looked.review
         kept, dropped = P.check(result, stretch, tools=tools_for(surface))
         watch = P.check_watch(result, stretch)
         by_id = {str(r.id): r for r in rows}
@@ -686,12 +630,16 @@ def review(user_id: uuid.UUID, surface: str, taken: dict, *, judge=_judge) -> di
         from app.services import strategy
         trace["strategy"] = strategy.queue(
             user_id, surface, taken=taken, steps=steps, places=places, plans=plans, hands=_hands_verdict(result),
-            images=images, captions=captions,
-            index={k: remap[v] for k, v in shown.items() if v in remap})  # trail picture -> shown picture
+            images=images, captions=captions, index=index)
     trace.update(outcome="reviewed", play=result.play, plans=len(plans), summary=result.summary, result=result.result,
                  user_notes=result.user_notes,
                  looking_back=result.looking_back, past=len(stretch.past), tallies=tallies, watch=watch, changes=changed,
-                 dropped=dropped)
+                 dropped=dropped,
+                 # How it looked: no words about what was on her screen, only its verdicts and where it looked.
+                 verdicts={n: {"kind": v.kind, "outcome": v.outcome, "pictures": v.pictures}
+                           for n, v in looked.verdicts.items()},
+                 held=looked.notes, looks=looked.looks, calls=looked.calls, tokens=looked.tokens,
+                 looker_tokens=looked.looker_tokens)
     return trace
 
 
@@ -716,7 +664,7 @@ def _trace(record: dict) -> None:
         log.warning("practice: the review trace couldn't be written")
 
 
-def run_once(*, client: redis.Redis | None = None, now: float | None = None, judge=_judge) -> bool:
+def run_once(*, client: redis.Redis | None = None, now: float | None = None, judge=practice_look.investigate) -> bool:
     """Review one stretch whose hands have been still long enough. True when one was reviewed."""
     client = client or _client()
     if client is None:

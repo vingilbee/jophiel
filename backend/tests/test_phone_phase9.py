@@ -225,6 +225,20 @@ def test_an_action_that_happened_before_the_takeover_is_said_to_have_happened(mo
     assert sent == ["read_screen", "tap"]
 
 
+def test_a_step_says_which_way_a_pinch_went():
+    step = phone_control.step_action
+    apart = [[400, 300, 200, 100], [500, 400, 700, 600]]
+    assert step("gesture", {"fingers": apart}) == "pinched two fingers apart (to zoom in)"
+    assert step("gesture", {"fingers": [[x2, y2, x1, y1] for x1, y1, x2, y2 in apart]}) == (
+        "pinched two fingers together (to zoom out)")
+    # A two-finger swipe and three fingers are no pinch.
+    assert step("gesture", {"fingers": [[100, 900, 100, 500], [300, 900, 300, 500]]}) == "2-finger gesture"
+    assert step("gesture", {"fingers": [[1, 1, 9, 9]] * 3}) == "3-finger gesture"
+    # The model that says what changed isn't told which way it was meant.
+    from app.ai import practice_look
+    assert practice_look.plain(step("gesture", {"fingers": apart})) == "2-finger gesture"
+
+
 def test_pinch_and_gesture_send_several_fingers_on_the_picture(monkeypatch):
     sent = []
 
@@ -504,15 +518,27 @@ def test_a_gridded_picture_says_how_to_read_it():
 
 def test_phone_pictures_reach_her_like_desktop_screenshots():
     messages = [HumanMessage("turn on my hotspot")]
-    for i in range(1, 5):
+    for i in range(1, 22):
         messages += [AIMessage("", tool_calls=[{"name": "phone_tap", "args": {}, "id": f"c{i}"}]),
                      ToolMessage(f"Phone screen s{i}: Settings in front.", tool_call_id=f"c{i}",
                                  artifact={"phone_screen": {"id": f"s{i}", "jpeg_b64": JPEG,
                                                             "label": f"Phone screen s{i}"}})]
     shown = screenshot_hook({"messages": messages})["llm_input_messages"]
     pictures = [m for m in shown if isinstance(m, HumanMessage) and isinstance(m.content, list)]
-    assert [p.content[1]["text"] for p in pictures] == ["Phone screen s2:", "Phone screen s3:", "Phone screen s4:"]
+    # The twenty-first is one more than she keeps: back to the newest three, and they build up again.
+    assert [p.content[1]["text"] for p in pictures] == ["Phone screen s19:", "Phone screen s20:", "Phone screen s21:"]
     assert "the user's phone screen" in pictures[0].content[0]["text"]
+
+
+def test_phone_pictures_build_up_and_drop_together():
+    """So what a request starts with stays the same for several steps (OpenAI's prompt cache)."""
+    from app.ai.tools.desktop_control.tools import PHONE_SCREENSHOTS_MOST, pictures_shown
+
+    shown = [pictures_shown(n, most=PHONE_SCREENSHOTS_MOST) for n in range(1, 41)]
+    assert shown == [*range(1, 21), *range(3, 21), 3, 4]
+    # The oldest one shown only moves when they drop.
+    assert len({n - s for n, s in enumerate(shown, 1)}) == 3
+    assert [pictures_shown(n) for n in range(1, 6)] == [1, 2, 3, 3, 3]  # her desktop: the newest few, as before
 
 
 def test_control_tools_only_on_reply_turns_with_a_phone(monkeypatch):
@@ -524,6 +550,7 @@ def test_control_tools_only_on_reply_turns_with_a_phone(monkeypatch):
     def agent(tools, **kwargs):
         built["hook"] = kwargs.get("pre_model_hook")
         built["hands"], built["hands_reasoning"] = kwargs.get("hands"), kwargs.get("hands_reasoning")
+        built["hands_model"] = kwargs.get("hands_model")
         return {tool.name for tool in tools}
 
     monkeypatch.setattr(ai_chat, "build_agent", agent)
@@ -543,6 +570,7 @@ def test_control_tools_only_on_reply_turns_with_a_phone(monkeypatch):
     assert built["hook"] is screenshot_hook and config == {"recursion_limit": ai_chat.DESKTOP_RECURSION_LIMIT}
     # She thinks before each step once her hands are on the screen.
     assert set(control_tools.TOOL_NAMES) <= built["hands"] and built["hands_reasoning"] == "low"
+    assert built["hands_model"] == settings.phone_control_model
     assert finished == [str(reply.turn_id)]
     # Never on her own turns, a turn someone else's words caused, a nudge, or without a phone.
     for other in (replace(reply, source_message_id=None, wake="late result", phone_control=None),
@@ -716,3 +744,28 @@ def test_she_thinks_once_her_hands_are_on_the_screen(monkeypatch):
     out = graph.invoke({"messages": [HumanMessage("look at my phone")]})
     assert isinstance(out["messages"][2], ToolMessage)
     assert calls == [None, "low"]
+
+
+def test_her_hands_run_on_their_own_model_and_talking_does_not(monkeypatch):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    from app.ai import agent as ai_agent
+
+    built = []
+
+    class Fake(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    def chat_model(model=None, reasoning=None, max_tokens=None):
+        built.append((model, reasoning))
+        return Fake(messages=iter([]))
+
+    monkeypatch.setattr(ai_agent, "get_chat_model", chat_model)
+    # A typed message already thinks for the whole turn: her hands still get their own model.
+    ai_agent.build_agent([], model="talk", reasoning="low", hands=frozenset({"read_phone_screen"}),
+                         hands_reasoning="low", hands_model="play")
+    assert built == [("talk", "low"), ("play", "low")]
+    built.clear()
+    ai_agent.build_agent([], model="talk", reasoning="low", hands_model="play")  # no phone hands in this turn
+    assert built == [("talk", "low")]

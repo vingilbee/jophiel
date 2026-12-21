@@ -8,13 +8,15 @@ the orchestrator itself: she looks, acts and looks again in one loop.
 
 - **Seeing.** Every action but ``end_phone_control`` answers with the screen after it settles: its numbered items
   and text in reading order (``services/phone_control.render``), and its picture with the numbered boxes drawn on,
-  shown by the screenshot hook (the newest few in context, older ones as their text only).
+  shown by the screenshot hook (the newest 3 to 20 in context, older ones as their text only).
 - **Acting.** By number (the phone presses that exact item) normally; by a pixel of the picture only for something
   without a number; several fingers at once (``phone_pinch``, ``phone_gesture``) for zooming and multi-touch.
   Numbers belong to the latest screen only (``stale_screen`` otherwise).
 - **Aiming by point** (``app/ai/tools/phone_picture.py``): the picture after a tap, swipe or gesture by point marks
   where the fingers went (magenta); ``phone_zoom`` enlarges part of the latest picture with a fine grid in its
   pixels (in the backend: nothing sent to the phone, not an action of the turn).
+- **What a swipe did** (``app/ai/tools/phone_changed.py``): after a swipe or several fingers, a stronger model sees
+  only the picture before and the one after and says what's different, as the second line of the answer.
 - **Whose say-so.** Her own judgement of what the user asked on a reply turn (no operation check: the user's
   decision, 2026-11-24). She starts with ``read_phone_screen``. Nothing on the screen ever asks for anything.
 - **Limits.** ``MAX_ACTIONS_PER_TURN`` per turn; the user tapping Stop on the banner or their new words end her control for the turn
@@ -43,7 +45,7 @@ from langchain_core.tools import BaseTool, tool
 
 from app.ai.tools.desktop_control.tools import PHONE_ARTIFACT_KEY
 from app.ai.messages import refused
-from app.ai.tools import phone_grounding, phone_picture, phone_under
+from app.ai.tools import phone_changed, phone_grounding, phone_picture, phone_under
 from app.ai import practice as practice_notes
 from app.ai import place_memory as place_pictures
 from app.ai import strategy as strategy_notes
@@ -267,6 +269,7 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
             did += f" ({said[:200]})"
         marks = aimed(action, args)
         fingers, aimed_on = _fingers(action, args), control.size
+        before = control.picture
         shown = None
         if marks and control.picture:  # the picture she aimed on, kept for her practice review
             size = f"; the picture is {control.size[0]}x{control.size[1]}" if control.size else ""
@@ -283,6 +286,15 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         text, artifact = await answer(outcome, fingers, aimed_on)
         await asyncio.to_thread(phone_control.note_step, user_id, turn, index,
                                 f"{did} → {phone_control.record_line(text).rstrip('.')}", place=where)
+        if action in phone_changed.ACTIONS and outcome.status == "done" and outcome.screen and control.place == where:
+            # What it did, said by a stronger model that sees only the two pictures: right after the first line, and
+            # in her steps, so a later turn doesn't remember it otherwise.
+            line = await phone_changed.changed(before, control.picture, did, marks)
+            if line:
+                first, _, rest = text.partition("\n")
+                text = f"{first}\n{line}" + (f"\n{rest}" if rest else "")
+                await asyncio.to_thread(phone_control.note_step, user_id, turn, index,
+                                        f"{did} → {phone_control.record_line(text).rstrip('.')}. {line}", place=where)
         screen_text = text.split("\n", 1)[1] if "\n" in text and outcome.screen else None
         await asyncio.to_thread(practice.record, user_id, practice_notes.Step(
             at=time.time(), turn=turn, tool=tool_name or ACTION_TOOLS.get(action, action), did=did, said=said,
@@ -569,13 +581,15 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
         fingers = [[a[0], a[1], b[0], b[1]], [a[2], a[3], b[2], b[3]]]
         width, height = control.size or (10**6, 10**6)
         fingers = [[max(0, min(v, (width if i % 2 == 0 else height) - 1)) for i, v in enumerate(f)] for f in fingers]
-        return await send("gesture", {"screen": screen_from(screen), "fingers": fingers, "ms": 500})
+        return await send("gesture", {"screen": screen_from(screen), "fingers": fingers, "ms": 500},
+                          tool_name="phone_pinch")
 
     @tool(response_format="content_and_artifact")
     async def phone_gesture(fingers: list[list[int]], ms: int = 400,
                             screen: str | None = None) -> tuple[str, dict | None]:
         """Several fingers at once on the phone screen (pixels of the picture), for what phone_pinch and phone_swipe
-        can't do: a two-finger swipe, a rotate, a three-finger gesture. fingers: one [x1, y1, x2, y2] per finger
+        can't do: a two-finger swipe, a rotate, a three-finger gesture. To zoom, use phone_pinch: it only needs "in"
+        or "out" and places the fingers itself. fingers: one [x1, y1, x2, y2] per finger
         (from x1,y1 to x2,y2; the same point twice holds it there), 1 to 5, all moving together for ms (100 to
         2000). screen: whose picture (default the latest). Answers with the screen after it."""
         if not 1 <= len(fingers or []) <= MAX_FINGERS or any(len(f) != 4 for f in fingers):
