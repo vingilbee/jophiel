@@ -59,7 +59,7 @@ Tool learning (2026-11-26): migration `b9d4e2f7a1c3` (`practice_notes`). The old
 memory lessons, game trials, learning's follow-ups and proposals, phone lessons) is removed, code and tables
 (migration `c1e5a9d3f7b2`, not reversible). In its place, practice: every action of her phone hands goes on a trail in Redis (tool, what she said to it, item or point, what
 came back, the screen as text, the picture she aimed on with her marks; never typed text; wiped with her screens), a
-stretch is reviewed once her hands are still `PRACTICE_SETTLE_SECONDS` (one vision model call, `services/practice.py`,
+stretch is reviewed once her hands are still `PRACTICE_SETTLE_SECONDS` (`services/practice.py`,
 contract `app/ai/practice.py`, trace `var/practice_reviews.jsonl`), and she keeps plain notes per app and tool, and on how the
 place itself behaves (`known` / `to_try`: something seen once is to try; the user's own never rewritten). She reads an app's notes with its first screen in a turn;
 `keep_phone_note` keeps one the user gives her; `/api/practice/notes` + the System page's Learning part edit them.
@@ -77,7 +77,7 @@ it saw, at most three lines on the mistakes that keep coming back there and what
 place holds them, and they come with every screen there (read once a turn), not only with her notes every
 `REMIND_EVERY` actions. A line stays (she doesn't change between sessions): it leaves only when a newer mistake needs
 its slot or a review shows it wrong (`unwatch`); `practice.check_watch` keeps the rest. The reviewer's pictures come in pairs
-(the one she aimed on and the next one kept, captioned as the screen after that tap): a tap is judged by what it did. Her notes per place are capped at 6 (was 12): a review merges instead of piling up.
+(the one she aimed on and the next one kept, captioned as the screen after that tap): a tap is judged by what it did (since 2026-12-21 it sees every picture: below). Her notes per place are capped at 6 (was 12): a review merges instead of piling up.
 Her phone hands think (`phone_control_reasoning_effort`, `low`) from their first answer in a turn (`agent.build_agent`
 `hands`); a reply that only talks stays quick.
 Working memory of a place (2026-11-27): migration `e4b9a2c7d1f3` (`place_layouts`). Each turn's moment carries what
@@ -289,6 +289,21 @@ the fixers' and the old forgetting's tables, every `fact_id`, `working_items.pre
 the talk / person practice notes (`practice_notes` is tool / strategy / thing only). Their modules went too
 (`memory_corrections`, `memory_reconcile`, `memory_dependencies`, `memory_conflicts`, `memory_upkeep`, `memory_forget`):
 older sections above that name any of these are history.
+
+Her phone hands' model (2026-12-20): `phone_control_model` (`gpt-6.1-terra`): from her hands' first answer in a turn every
+later call of her loop runs on it (`agent.build_agent` `hands_model`); talking stays on luna. After a swipe or gesture
+`app/ai/tools/phone_changed.py` has a model that sees only the picture before and after say what changed (second line
+of the answer, kept in her steps). Tokens per call: `var/phone_usage.jsonl`, read with
+`uv run python scripts/phone_usage_report.py`. No migration. Her phone screenshots build up to
+`PHONE_SCREENSHOTS_MOST` (20) and then drop back to the newest 3 together (`desktop_control/tools.pictures_shown`), so
+OpenAI's prompt cache serves most of each step.
+Her practice review investigates (2026-12-21; the one-call reviewer is gone): `services/practice_look.py` (contract
+`app/ai/practice_look.py`), called by `practice.review`. Each action is first looked at alone by `practice_look_model`
+(`gpt-6.1-terra`: only the screen before and after it, never what she meant or said); the reviewer
+(`practice_review_model`, terra too) then sees every picture small, opens, zooms or compares the ones it wants, and gives a verdict per
+action (worked / failed only with a picture after it, else can't tell); counts are code's, from the verdicts, and a note is
+known only on a judged action. The trace keeps verdicts without what was on her screen. The strategy review takes its pictures
+from the same set. `scripts/practice_review_eval.py` runs it on a saved stretch. No migration.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

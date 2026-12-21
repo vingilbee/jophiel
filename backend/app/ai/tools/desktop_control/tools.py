@@ -26,6 +26,11 @@ PHONE_ARTIFACT_KEY = "phone_screen"
 PICTURE_KEYS = (ARTIFACT_KEY, PHONE_ARTIFACT_KEY)
 # Pictures a model call sees at once: the newest few. Older ones stay as their text line only.
 SCREENSHOTS_SHOWN = 3
+# On the phone they build up to this many before the older ones go, all at once, back to the newest few (2026-12-21).
+# Dropping one at every step changed the middle of the request each time, so OpenAI's prompt cache served only the
+# start of it: 41% of the input over 16 steps, against 83% with 8, at 40% of the cost. 20 on trial (2026-12-21): with 8,
+# sending everything again after each drop was still 39% of a session's cost.
+PHONE_SCREENSHOTS_MOST = 20
 MAX_ACTIONS_PER_TURN = 80
 MAX_SCREENSHOTS_PER_TURN = 40
 # Graph steps for a desktop turn. Each action is three: the picture hook (``screenshot_hook``, a node of its own
@@ -184,6 +189,14 @@ def _picture(message: BaseMessage) -> dict | None:
     return next((message.artifact[key] for key in PICTURE_KEYS if key in message.artifact), None)
 
 
+def pictures_shown(total: int, *, most: int = SCREENSHOTS_SHOWN) -> int:
+    """How many of the newest pictures a model call sees when there are ``total``: they build up to ``most``, then
+    drop back to ``SCREENSHOTS_SHOWN`` and build up again."""
+    if total <= most:
+        return total
+    return SCREENSHOTS_SHOWN + (total - most - 1) % (most - SCREENSHOTS_SHOWN + 1)
+
+
 def screenshot_hook(state: dict) -> dict:
     """Images in tool results don't reach OpenAI chat models, so each screenshot's picture goes in a
     message of its own right after the tool answers it belongs to (only the newest few; older ones keep
@@ -192,7 +205,8 @@ def screenshot_hook(state: dict) -> dict:
     shots = [i for i, m in enumerate(messages) if _picture(m) is not None]
     if not shots:
         return {"llm_input_messages": messages}
-    shown = set(shots[-SCREENSHOTS_SHOWN:])
+    phone = PHONE_ARTIFACT_KEY in messages[shots[-1]].artifact
+    shown = set(shots[-pictures_shown(len(shots), most=PHONE_SCREENSHOTS_MOST if phone else SCREENSHOTS_SHOWN):])
     out: list[BaseMessage] = []
     pending: list[dict] = []
     for i, message in enumerate(messages):

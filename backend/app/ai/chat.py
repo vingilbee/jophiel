@@ -42,6 +42,7 @@ from app.ai.context import AgentRuntimeContext
 from app.ai.mcp_registry import build_server_config
 from app.ai.messages import ChatTurn, extract_text, refused, to_lc_messages
 from app.ai.loop_timing import LoopTimer
+from app.ai.phone_usage import UsageMeter
 from app.ai.prompts import build_prompt_parts
 from app.ai.subagents import SUBAGENT_TAG, build_subagent_tool, subagents_for
 from app.ai.subagents.registry import SubAgentSpec
@@ -285,6 +286,7 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     hook = None
     reasoning = None
     hands: frozenset[str] = frozenset()  # her phone-screen tools: thinking from their first answer on
+    hands_model = None if context.model_override else settings.phone_control_model
     base_model = model  # specialists keep the turn's usual model (their calls run without reasoning)
     # In a game (a session on, or a game event woke her): her mind there thinks before it answers. An explicit
     # override wins; her desktop's own model below wins over this.
@@ -405,13 +407,15 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         # No specialists, but possibly still the eye. `get_agent` is the cached
         # tool-less agent and can only serve the genuinely tool-less case.
         yield (build_agent(direct_tools, model=model, pre_model_hook=hook, reasoning=reasoning,
-                           hands=hands, hands_reasoning=settings.phone_control_reasoning_effort) if direct_tools or reasoning else get_agent(model)), []
+                           hands=hands, hands_reasoning=settings.phone_control_reasoning_effort,
+                           hands_model=hands_model) if direct_tools or reasoning else get_agent(model)), []
         return
 
     subagent_tools = await _load_subagent_tools(server_config, specs, base_model, queue=queue)
     if not subagent_tools:
         yield (build_agent(direct_tools, model=model, pre_model_hook=hook, reasoning=reasoning,
-                           hands=hands, hands_reasoning=settings.phone_control_reasoning_effort) if direct_tools or reasoning else get_agent(model)), []
+                           hands=hands, hands_reasoning=settings.phone_control_reasoning_effort,
+                           hands_model=hands_model) if direct_tools or reasoning else get_agent(model)), []
         return
 
     # Keep specs in step with the tools that actually built, so the prompt
@@ -419,7 +423,8 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     live = {tool.name for tool in subagent_tools}
     specs = [spec for spec in specs if spec.tool_name in live]
     yield build_agent([*direct_tools, *subagent_tools], model=model, pre_model_hook=hook, reasoning=reasoning,
-                           hands=hands, hands_reasoning=settings.phone_control_reasoning_effort), specs
+                           hands=hands, hands_reasoning=settings.phone_control_reasoning_effort,
+                           hands_model=hands_model), specs
 
 def _run_config(context: AgentRuntimeContext) -> dict | None:
     """A desktop or phone-control turn alternates looking and acting many times: more graph steps than a chat turn
@@ -495,6 +500,10 @@ async def stream_chat(
                 config = _run_config(context)
                 if on_stage is not None:
                     config = {**(config or {}), "callbacks": [LoopTimer(on_stage)]}
+                control = context.phone_control
+                if control is not None:  # what her phone play costs (app/ai/phone_usage.py)
+                    config = {**(config or {}), "callbacks": [*(config or {}).get("callbacks", []),
+                                                              UsageMeter(control.turn, lambda: control.steps > 0)]}
                 calls = _ToolArgs()
                 async for chunk, metadata in agent.astream(inputs, config, stream_mode="messages"):
                     if SUBAGENT_TAG in (metadata.get("tags") or ()):

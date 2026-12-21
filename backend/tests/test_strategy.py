@@ -14,7 +14,7 @@ from app.ai import strategy as S
 from app.ai.tools import phone_control as control_tools
 from app.services import phone_actions, phone_control, practice, strategy
 from test_phone_phase9 import screen, tools_by_name
-from test_practice import FakeRedis as _TrailRedis, _jpeg
+from test_practice import FakeRedis as _TrailRedis, _jpeg, judged
 from db_support import database, db_env  # noqa: F401
 
 
@@ -295,7 +295,7 @@ def test_play_goes_on_to_the_strategy_review_with_the_planners_picture(db_env, r
         return P.Review(summary="hands ok", play=True, looking_back="better than before",
                         tallies=[P.Tally(what="place a troop", tried=4, worked=3)])
 
-    record = practice.review(user_id, "phone", taken, judge=judge)
+    record = practice.review(user_id, "phone", taken, judge=judged(judge))
     assert "Your plans in this stretch" in seen["text"] and "Plan p1" in seen["text"]
     assert record["strategy"].startswith("queued")
     token = next(iter(redis_client.data["strategy:due"])).decode()
@@ -305,7 +305,7 @@ def test_play_goes_on_to_the_strategy_review_with_the_planners_picture(db_env, r
     assert "hands ok" in job["hands"] and "3 of 4" in job["hands"] and job["places"] == ["Clash of Clans"]
     # Not play and no plan: no strategy review.
     quiet = practice.review(user_id, "phone", _taken(now, conv_id, asked_id),
-                            judge=lambda text, images: P.Review(summary="opened settings"))
+                            judge=judged(lambda text, images: P.Review(summary="opened settings")))
     assert "strategy" not in quiet
 
 

@@ -121,6 +121,14 @@ class Settings(BaseSettings):
     # thinks before each next step (a fast attack otherwise drops her notes' rules: one card at a time, look before a
     # batch). A reply that only talks stays quick. None: no thinking there. Desktop and game efforts win.
     phone_control_reasoning_effort: str | None = "low"
+    # The model her hands on the phone screen run on, from their first answer in a turn (2026-12-20, the user's
+    # choice): on saved Hay Day pictures gpt-6-luna found the sickle 1 of 12 times and saw a harvest 3 of 8, terra
+    # 11 of 12 and 8 of 8. Talking stays on the turn's own model. None: that one here too.
+    phone_control_model: str | None = "gpt-6.1-terra"
+    # What changed after a swipe or gesture of hers on the phone, from only the two pictures (tools/phone_changed.py).
+    # Stronger than her own model: gpt-6-luna missed a harvest in 5 of 5 such looks that this one saw (2026-12-20).
+    phone_changed_model: str = "gpt-6.1-terra"
+    phone_changed_reasoning_effort: str | None = "low"
     wake_mind_reasoning_effort: str | None = "low"
     # Replies to a typed message of theirs: she thinks before she decides what they meant (2026-11-28, the user's
     # choice; before, these stayed on chat_reasoning_effort "none"). Voice replies stay quick. None: no thinking.
@@ -558,7 +566,10 @@ class Settings(BaseSettings):
     # Her practice notes (services/practice.py): a stretch of her hands on a device is reviewed once they've been
     # still for PRACTICE_SETTLE_SECONDS; its trail (steps, screens as text, a few pictures) waits in Redis at most
     # PRACTICE_TRAIL_SECONDS and is deleted once read. The reviewer looks at pictures, so it needs a vision model.
-    practice_review_model: str = "gpt-6-luna"
+    practice_review_model: str = "gpt-6.1-terra"  # the owner's decision, 2026-12-21 (luna missed why her swipes failed)
+    # Looks at each action alone, before and after, for the reviewer (services/practice_look.py). Measured 2026-12-20 and
+    # 21 on one Hay Day stretch: with terra here a real harvest was found in 15 of 16 reviews.
+    practice_look_model: str = "gpt-6.1-terra"
     practice_review_reasoning_effort: str | None = "medium"  # in the background: time to look back
     # Its output limit, reasoning included: a long stretch with pictures can spend the chat's 4096 on reasoning
     # alone and answer nothing.
