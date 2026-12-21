@@ -7,8 +7,6 @@ export interface User {
   is_owner: boolean
 }
 
-export type ChatRole = 'user' | 'assistant'
-
 export type MessagePart =
   | { kind: 'text'; content: string }
   | { kind: 'subagent'; agent: string; content: string }

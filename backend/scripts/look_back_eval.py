@@ -231,17 +231,10 @@ def _state(db, user_id) -> dict:
     def line(about, words, row) -> str:
         return f"[about {who.get(about, who.get(user_id))}] {words}" + (" (LET GO)" if row.let_go_at else "")
 
-    if hasattr(models, "PageLine"):  # one page per person (PLAN_MEMORY_SIMPLE.md, step 2)
-        rows = list(db.scalars(select(models.PageLine).order_by(models.PageLine.created_at)))
-        facts = [line(x.entity_id, x.content, x) for x in rows if x.part == "basics"]
-        notes = [f"[{x.kind}, about {who.get(x.entity_id)}] {x.content}" + (" (LET GO)" if x.let_go_at else "")
-                 for x in rows if x.part == "understanding"]
-    else:  # the version before it, so the two can be read side by side
-        facts = [line(f.entity_id, f.content, f) for f in db.scalars(select(models.SemanticMemory).where(
-            models.SemanticMemory.status == "active").order_by(models.SemanticMemory.created_at))]
-        facts += [f"(unresolved) someone also said: {c.stated}" for c in db.scalars(select(models.MemoryConflict))]
-        notes = [f"[{n.kind}, about {who.get(n.person_id)}] {n.text}" for n in db.scalars(select(
-            models.PracticeNote).order_by(models.PracticeNote.created_at))]
+    rows = list(db.scalars(select(models.PageLine).order_by(models.PageLine.created_at)))
+    facts = [line(x.entity_id, x.content, x) for x in rows if x.part == "basics"]
+    notes = [f"[{x.kind}, about {who.get(x.entity_id)}] {x.content}" + (" (LET GO)" if x.let_go_at else "")
+             for x in rows if x.part == "understanding"]
 
     return {
         "facts": facts,

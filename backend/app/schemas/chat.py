@@ -14,7 +14,7 @@ The REST endpoints expose stored conversations and their messages.
 """
 import uuid
 from datetime import datetime
-from typing import Annotated, Literal, Union
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
@@ -283,10 +283,3 @@ class ConversationDetailOut(ConversationOut):
     messages: list[ChatMessageOut]
 
 
-class ChatStickerEvent(BaseModel):
-    """A server-to-client assistant sticker frame."""
-
-    type: Literal["sticker"]
-    turn_id: uuid.UUID | None = None
-    message_id: uuid.UUID | None = None
-    sticker: str = Field(pattern=r"^[a-z0-9-]+$")

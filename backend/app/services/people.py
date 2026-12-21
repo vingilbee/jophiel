@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     EpisodicMemory, MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PageLine, PhonePerson,
-    PracticeNote, SemanticMemory, ensure_owner_row, ensure_self_row, self_id,
+    ensure_owner_row, ensure_self_row, self_id,
 )
 
 BASES = ("owner", "seen", "claimed")
@@ -82,12 +82,6 @@ def is_self(user_id: uuid.UUID, entity_id: uuid.UUID | None) -> bool:
 
 def is_owner(user_id: uuid.UUID, entity_id: uuid.UUID | None) -> bool:
     return entity_id is not None and entity_id == user_id
-
-
-def subject(fact: SemanticMemory) -> uuid.UUID | None:
-    """Who a fact is about besides the owner: None for the owner's own (or a fact from before the owner had a row),
-    as every reader took a fact with no entity before phase 1."""
-    return None if fact.entity_id is None or fact.entity_id == fact.user_id else fact.entity_id
 
 
 def known_how(db: Session, user_id: uuid.UUID, entity_ids) -> dict[uuid.UUID, str]:
@@ -552,10 +546,8 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
         db.delete(phone)
     conversation_review.forget(db, user_id, entity_id)  # out of her looks back; their watch lines go with the row
     pages.erase_person(db, user_id, entity_id)  # a line others told her too keeps their side
-    for model in (SemanticMemory, EpisodicMemory):  # the old facts too, until their table goes
-        db.execute(delete(model).where(model.user_id == user_id, or_(model.entity_id == entity_id,
-                                                                     model.told_by_entity_id == entity_id)))
-    db.execute(delete(PracticeNote).where(PracticeNote.user_id == user_id, PracticeNote.person_id == entity_id))
+    db.execute(delete(EpisodicMemory).where(EpisodicMemory.user_id == user_id, or_(
+        EpisodicMemory.entity_id == entity_id, EpisodicMemory.told_by_entity_id == entity_id)))
     _close_items(db, user_id, entity_id)
     db.execute(delete(PersonLink).where(PersonLink.user_id == user_id,
                                         or_(PersonLink.entity_a == entity_id, PersonLink.entity_b == entity_id)))

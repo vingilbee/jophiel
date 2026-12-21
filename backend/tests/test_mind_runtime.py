@@ -1,7 +1,6 @@
 """The general mind's attention and lifecycle (services/mind_hard.py; conversations' memory events in
 services/mind_conversation.py;
 docs/MIND_ARCHITECTURE.md): what replaying ticks can't show. No network, no database."""
-import json
 import uuid
 from types import SimpleNamespace
 

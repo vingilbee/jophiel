@@ -14,7 +14,6 @@ from langchain_core.tools import BaseTool, tool
 
 from app.db.session import SessionLocal
 
-MAX_MINUTES = 60 * 24 * 60
 
 
 async def _run(fn: Callable[..., str]) -> str:

@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select, func
 
 from app.core.config import get_settings
-from app.db.models import CoordinatorWork, CoordinatorOutput, ChatMessage, MemoryManagerState
+from app.db.models import CoordinatorWork, CoordinatorOutput, ChatMessage
 from app.services import background_components as components, coordinator, memory_manager, observation, observation_memory
 from app.services.background_components import PreparationResult
 from app.services import observation_adapters, chat as chat_service

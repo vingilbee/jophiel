@@ -2,10 +2,10 @@
 // which. Positions are in field units (FIELD_W × FIELD_H); they never move, the cells only drift a little.
 import type { PartId } from '../../types/system'
 
-export const FIELD_W = 1600
-export const FIELD_H = 1000
+const FIELD_W = 1600
+const FIELD_H = 1000
 
-export interface SubPart {
+interface SubPart {
   id: string
   label: string
 }

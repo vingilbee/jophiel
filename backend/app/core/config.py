@@ -502,11 +502,6 @@ class Settings(BaseSettings):
     memory_intention_hours: float = Field(default=2.0, gt=0, le=720)
     memory_context_idle_hours: float = Field(default=2.0, gt=0, le=720)
     memory_manager_log_path: str = "var/memory_manager.jsonl"
-    # Corrections (docs/COLUMBINA_MEMORY_CORRECTIONS.md; services/memory_corrections.py): semantic
-    # consolidation also reads explicit corrections, and the memory manager applies each one to the facts and
-    # current working items it affects (one model call to judge them, code for every write).
-    # Who judges which memories a correction affects. None: memory_model.
-    memory_correction_model: str | None = None
     # Her thoughts reaching memory (docs/COLUMBINA_THOUGHT_MEMORY_SPEC.md; services/thought_memory.py): a hard
     # thought's conclusion is handed over as an observation; one small call judges keep/skip and whether it
     # repeats or replaces an open memory. None: subagent_model. A suspicion nothing settles is unresolved after

@@ -592,7 +592,7 @@ def test_migration_on_real_shaped_data() -> None:
                 "SELECT column_name FROM information_schema.columns WHERE table_name = 'semantic_memories'"))}
             assert not {"basis", "told_by_entity_id", "sources", "let_go_at"} & columns
             assert c.execute(text("SELECT count(*) FROM semantic_memories")).scalar() == 3
-        alembic("upgrade", "head")
+        alembic("upgrade", "c2e7a4f9d1b6")
         with engine.begin() as c:
             check(c)
     finally:

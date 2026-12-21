@@ -5,15 +5,31 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
+import app.core.config as config
+import app.db.session as db_session
 from app.db.models import EpisodicMemory, MemoryEntity, PageLine
-from app.services import memory_directory, memory_entities, memory_manager
+from app.services import long_term_memory, memory_directory, memory_entities, memory_manager, recall
 from tests.db_support import database  # noqa: F401  (fixture)
 from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture)
 from tests.test_desktop_sessions import _user, alice, db  # noqa: F401  (fixtures)
 from tests.db_support import fact_line
-from tests.test_memory_forget import on  # noqa: F401  (autouse settings fixture)
 
 NOW = datetime.now(timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def on(monkeypatch, tmp_path, database):
+    settings = config.get_settings().model_copy(update={
+        "memory_manager_log_path": str(tmp_path / "memory.jsonl"), "recall_log_path": str(tmp_path / "recall.jsonl"),
+        "redis_url": None})
+    for module in (memory_manager, long_term_memory, recall, config):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(db_session, "SessionLocal", database)
+    monkeypatch.setattr(long_term_memory, "_embedding", lambda text: None)
+    monkeypatch.setattr(recall, "embed", lambda text: None)
+    return settings
 
 
 def _fact(db, user, key, content, kind="fact", **values):

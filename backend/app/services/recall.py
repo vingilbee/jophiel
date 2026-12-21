@@ -260,10 +260,6 @@ def search(db: Session, req: RecallRequest) -> RecallResult:
     direct: dict[MemoryRef, MemoryRecord] = {}
     for ref in req.prior_refs:
         record = _read_one(db, req.user_id, ref, s)
-        if record is not None and record.forgotten:
-            # History she was shown when asked; never carried on as memory (docs/COLUMBINA_MEMORY_SYSTEM_STATUS.md, stage 5).
-            s.coverage.setdefault("references_set_aside", []).append(str(ref))
-            continue
         if record is None:
             s.coverage.setdefault("references_gone", []).append(str(ref))
         else:
@@ -923,20 +919,17 @@ def reread(db: Session, user_id: uuid.UUID, refs: list[MemoryRef]) -> RecallResu
     try:
         s = _Search(db, RecallRequest(user_id=user_id, query="", purpose="explicit_search",
                                       now=datetime.now(timezone.utc)))
-        records, gone, aside = [], [], []
+        records, gone = [], []
         for ref in refs:
             record = _read_one(db, user_id, ref, s)
-            if record is not None and record.forgotten:
-                aside.append(str(ref))  # history she was shown when asked: not carried on as memory
-            elif record is None:
+            if record is None:
                 gone.append(str(ref))
             else:
                 records.append(replace(record, matched=("direct_reference",)))
     except Exception:  # noqa: BLE001
         log.exception("recall: rereading %d references failed", len(refs))
         return RecallResult.failed("read_failed", tuple(sorted({r.kind for r in refs})))
-    coverage = ({"source": "cache"} | ({"references_gone": gone} if gone else {})
-                | ({"references_set_aside": aside} if aside else {}))
+    coverage = {"source": "cache"} | ({"references_gone": gone} if gone else {})
     kinds = tuple(sorted({r.kind for r in refs}))
     if not records:
         return RecallResult("not_searched", searched_kinds=kinds, coverage=coverage | {"reason": "nothing cached"})
@@ -1048,9 +1041,6 @@ def _message_line(record: MemoryRecord, now: datetime, zone: ZoneInfo) -> str:
              "conversation history, not a checked fact"]
     if record.lifecycle and "stopped it here" in record.lifecycle:
         parts.append("the user stopped this reply here and didn't hear the rest")
-    if record.forgotten:
-        parts.append("they asked you to forget something in it: you may tell them what was said if they ask about "
-                     "that conversation, but it isn't something you remember, and don't bring it up yourself")
     return f"- [{record.ref}] " + " · ".join(parts) + f'\n  "{record.content}"'
 
 
@@ -1117,9 +1107,6 @@ def status_line(result: RecallResult) -> str:
                      "have in front of you, in what you know and understand of them")
     if result.coverage.get("references_gone"):
         notes.append("something your last answer used has since been removed or changed")
-    if result.coverage.get("references_set_aside"):
-        notes.append("conversation history your last answer quoted was about something they asked you to forget: "
-                     "not carried on")
     if result.coverage.get("dropped_unheard"):
         notes.append("some matches were in words the user never heard and are left out")
     if result.coverage.get("contexts_matched"):

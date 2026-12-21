@@ -1,6 +1,6 @@
 // Field geometry, drawn once from a seed so it keeps its shape between visits: the curved fibres between nodes.
 
-export type Pt = [number, number]
+type Pt = [number, number]
 
 /** Small deterministic PRNG (mulberry32). */
 export function rng(seed: number): () => number {

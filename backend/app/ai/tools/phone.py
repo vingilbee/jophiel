@@ -185,6 +185,8 @@ def _record_interrupted(evaluation, attempt) -> None:
     import threading
 
     def run():
+        from app.services import follow_through
+
         try:
             follow_through.finish(evaluation, attempt, "unconfirmed", "interrupted before the device answered")
         except Exception:  # noqa: BLE001 - follow_through.sweep picks a stranded attempt up

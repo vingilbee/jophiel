@@ -31,8 +31,6 @@ FRAME_TTL_SECONDS = 10
 # like the frames themselves: a sense, not a recording.
 HISTORY_KEEP = 30
 HISTORY_TTL_SECONDS = 20
-# A frame older than this is "stale" on the card, not live.
-STALE_AFTER_SECONDS = 5.0
 
 
 @dataclass(frozen=True)

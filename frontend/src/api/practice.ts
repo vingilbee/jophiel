@@ -9,7 +9,7 @@ export const practiceApi = {
       place,
       text,
       kind,
-      surface: kind === 'talk' || kind === 'person' ? 'conversation' : 'phone',
+      surface: 'phone',
     }),
   update: (id: string, change: { text?: string; status?: PracticeNoteStatus; pinned?: boolean }) =>
     api.patch<PracticeNote>(`/practice/notes/${id}`, change),

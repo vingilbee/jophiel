@@ -92,8 +92,6 @@ def test_a_fact_saved_with_no_one_named_is_the_owners(database) -> None:
         assert fact.entity_id == user.id
         assert db.scalar(select(func.count()).select_from(PageLine).where(
             PageLine.entity_id.is_(None))) == 0
-        # Readers see it as before: about the user, no entity named.
-        assert people.subject(fact) is None
         assert memory_entities.about(db, user.id, lines=[fact.id]) == {}
 
 
@@ -432,7 +430,7 @@ def test_migration_on_real_shaped_data() -> None:
                 "SELECT content AS text, user_id, entity_id FROM semantic_memories"))}
             assert after == before
             assert c.execute(text("SELECT count(*) FROM memory_entities")).scalar() == 1
-        alembic("upgrade", "head")
+        alembic("upgrade", "a1d5f8c3e7b9")
         with engine.begin() as c:
             check(c)
     finally:
@@ -774,7 +772,7 @@ def test_a_database_that_ran_the_earlier_revision_gets_the_per_place_index() -> 
                 c.execute(text("INSERT INTO memory_entities (id, user_id, kind, name) VALUES (:e, :u, 'person', 'P')"),
                           {"e": e, "u": user})
             add_link(c, None)
-        alembic("upgrade", "head")
+        alembic("upgrade", "b8e3f6a2d9c4")
         with engine.begin() as c:
             assert "coalesce" in index(c)
             add_link(c, "chat-1")  # the same pair, another place: allowed now
@@ -786,7 +784,7 @@ def test_a_database_that_ran_the_earlier_revision_gets_the_per_place_index() -> 
             assert "coalesce" not in index(c)
             live = c.execute(text("SELECT phone_conversation_id FROM person_links WHERE undone_at IS NULL")).all()
             assert live == [(None,)]  # the earliest stays live
-        alembic("upgrade", "head")
+        alembic("upgrade", "b8e3f6a2d9c4")
         with engine.begin() as c:
             assert "coalesce" in index(c)
     finally:

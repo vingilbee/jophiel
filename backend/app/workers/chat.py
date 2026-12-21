@@ -29,7 +29,7 @@ from app.services import desktop_control, desktop_game, game_correction, securit
 from app.services import asset_store, chat as chat_service, google_account
 from app.services import her_life, memory_manager
 from app.services import heard
-from app.services import image_store, long_term_memory as memory_service
+from app.services import long_term_memory as memory_service
 from app.services import recall_references
 from app.services import coordinator, mind_turn, personality, promise_check
 from app.services import agent_say, phone_look, phone_notifications, push

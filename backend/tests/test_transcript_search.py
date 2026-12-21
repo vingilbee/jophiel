@@ -12,7 +12,7 @@ from sqlalchemy.exc import DBAPIError
 import app.core.config as config
 import app.db.session as db_session
 from app.ai.recall.contracts import MemoryRef, RecallInvalid, TimeRange
-from app.db.models import ChatMessage, MemoryForget, MemoryForgottenSource, RecallReference
+from app.db.models import ChatMessage, RecallReference
 from app.services import chat as chat_service
 from app.services import recall, recall_references, transcript_search
 from tests.db_support import database  # noqa: F401  (fixture)
@@ -170,27 +170,6 @@ def test_a_supplied_passage_is_a_receipt_reference_owned_and_reread(db, alice, b
     assert recall.reread(db, alice.id, [MemoryRef("message", str(answer.id))]).records == []
 
 
-def test_a_message_something_was_forgotten_from_is_history_marked_and_not_carried_on(db, alice):
-    conversation = _conversation(db, alice)
-    knee = _say(db, conversation, "user", "my knee has been sore since the race")
-    asked = _say(db, conversation, "user", "please forget what I told you about my knee")
-    forget = MemoryForget(user_id=alice.id, source_message_id=asked.id, conversation_id=conversation.id,
-                          status="done", finished_at=NOW, removed={"episode": 1})
-    db.add(forget)
-    db.flush()
-    db.add(MemoryForgottenSource(forget_id=forget.id, message_id=knee.id, user_id=alice.id, spans=None))
-    db.commit()
-    found = _search(db, alice, "knee")
-    assert {r.ref.id for r in found.records} == {str(knee.id), str(asked.id)}  # the request stays history too
-    marked = {r.ref.id: r.forgotten for r in found.records}
-    assert marked[str(knee.id)] is True and marked[str(asked.id)] is False
-    assert "asked you to forget" in recall.render(found, now=NOW, zone="UTC")
-    # Asked about, it can be read; carried to the next reply as memory, it can't.
-    assert recall.read(db, alice.id, f"message:{knee.id}").status == "matched"
-    again = recall.reread(db, alice.id, [MemoryRef("message", str(knee.id))])
-    assert again.records == [] and again.coverage["references_set_aside"] == [f"message:{knee.id}"]
-
-
 def test_her_tools_search_what_was_said_and_give_a_rundown_within_one_budget(db, alice, monkeypatch):
     import asyncio
 
@@ -218,7 +197,7 @@ def test_her_tools_search_what_was_said_and_give_a_rundown_within_one_budget(db,
     assert "used up" in asyncio.run(tools["what_i_know"].ainvoke({}))
 
 
-def test_a_passage_her_last_answer_used_comes_along_to_the_next_reply_unless_it_was_forgotten(db, alice):
+def test_a_passage_her_last_answer_used_comes_along_to_the_next_reply(db, alice):
     conversation = _conversation(db, alice)
     answer = _say(db, conversation, "assistant", RIVERS)
     reply = _say(db, conversation, "assistant", "I told you rivers carry fresh water.")
@@ -233,16 +212,6 @@ def test_a_passage_her_last_answer_used_comes_along_to_the_next_reply_unless_it_
     carried = [r for r in nxt.result.records if r.ref == MemoryRef("message", str(answer.id))]
     assert carried and "direct_reference" in carried[0].matched
     assert "Your own words" in nxt.rendered and "The past" in nxt.rendered
-    # Once something in it is forgotten, it isn't carried on.
-    forget = MemoryForget(user_id=alice.id, source_message_id=follow.id, conversation_id=conversation.id,
-                          status="done", finished_at=NOW)
-    db.add(forget)
-    db.flush()
-    db.add(MemoryForgottenSource(forget_id=forget.id, message_id=answer.id, user_id=alice.id, spans=[[0, 10]]))
-    db.commit()
-    again = recall_references.for_reply(alice.id, conversation.id, follow.id, follow.content, "UTC")
-    assert all(r.ref != MemoryRef("message", str(answer.id)) for r in again.result.records)
-    assert again.result.coverage.get("references_set_aside") == [f"message:{answer.id}"]
 
 
 def test_a_question_worded_unlike_the_answer_is_found_by_meaning(db, alice, monkeypatch):

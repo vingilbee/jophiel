@@ -87,12 +87,11 @@ def _zones(db: Session, user_id: uuid.UUID, messages: list[ChatMessage]) -> dict
     return {m.id: by_turn.get(m.turn_id) for m in messages}
 
 
-def _heard(message: ChatMessage, cut: bool | list) -> str | None:
-    """What was said, as far as it was heard; what was forgotten is never read (services/memory_text.py)."""
+def _heard(message: ChatMessage) -> str:
+    """What was said, as far as it was heard (services/memory_text.py)."""
     from app.services import memory_text
 
-    text = memory_text.memory_view(message.content or "", message.heard_chars, message.role, cut)
-    return None if text is None else " ".join(text.split())
+    return memory_text.heard(message.content, message.heard_chars, message.role)
 
 
 class _People:
@@ -217,7 +216,7 @@ def corrections(db: Session, user_id: uuid.UUID, since: datetime, message_ids: l
 
 
 def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
-    from app.services import memory_text, people as people_service
+    from app.services import people as people_service
 
     user_id = row.user_id
     messages = list(db.scalars(select(ChatMessage).where(
@@ -226,7 +225,6 @@ def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
     before = list(db.scalars(select(ChatMessage).where(
         ChatMessage.conversation_id == row.conversation_id, ChatMessage.conversation_sequence < row.from_sequence)
         .order_by(ChatMessage.conversation_sequence.desc()).limit(BEFORE_SHOWN)))[::-1]
-    cuts = memory_text.memory_cuts(db, user_id, [m.id for m in messages + before])
     zones = _zones(db, user_id, messages + before)
     fallback = next((z for m in reversed(messages) if (z := zones.get(m.id))), None)
     owner = people_service.owner_entity(db, user_id)
@@ -236,7 +234,7 @@ def app_stretch(db: Session, row: MemoryWrite) -> W.Stretch:
     people.add(W.SELF_REF, me.id, me.name or "Jophiel", "talked")
 
     def line(m: ChatMessage, ref: str | None) -> W.Message | None:
-        text = _heard(m, cuts.get(m.id, False))
+        text = _heard(m)
         if not text:
             return None
         zone = zones.get(m.id) or fallback

@@ -29,7 +29,6 @@ QUOTE_LIMIT = 120
 SKILL_FAILED = frozenset({"failed", "lost", "blocked", "refused", "timeout"})
 SOURCE_LABELS = {"conversation": "the conversation", "minecraft_pack": "Minecraft", "desktop": "your desktop",
                  "desktop_security": "your desktop's security logs"}
-DESKTOP_NOT_DONE = frozenset({"failed", "refused", "unconfirmed"})
 
 
 class ObservationInvalid(ValueError):

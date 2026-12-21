@@ -29,9 +29,3 @@ export const FitIcon = () => (
     <path d="M3 6V3h3M10 3h3v3M13 10v3h-3M6 13H3v-3" />
   </svg>
 )
-
-export const CloseIcon = () => (
-  <svg {...base}>
-    <path d="M4 4l8 8M12 4l-8 8" />
-  </svg>
-)

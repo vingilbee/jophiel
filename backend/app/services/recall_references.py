@@ -111,7 +111,7 @@ def _prior(db: Session, user_id: uuid.UUID, conversation_id: uuid.UUID,
                                                     RecallReceipt.user_id == user_id))
     if receipt is None:
         return [], None, 0
-    rows = list(db.scalars(select(RecallReference).where(RecallReference.fact_id.is_(None), RecallReference.receipt_id == receipt.id)
+    rows = list(db.scalars(select(RecallReference).where(RecallReference.receipt_id == receipt.id)
                            .order_by(RecallReference.id)))
     heard_upto = heard.heard_cut(answer.content or "", answer.heard_chars)
     referenced = [r for r in rows if r.relation == "referenced" and r.span_end is not None and r.span_end <= heard_upto]
@@ -216,9 +216,6 @@ def cached_for_reply(user_id: uuid.UUID, conversation_id: uuid.UUID | None, user
     else:
         lines = ["Memories from your last answer, re-read now:"]
         lines += recall.render_records(result.records, now=now, zone=zone)
-    if result.coverage.get("references_set_aside"):
-        lines.append("(Conversation history your last answer told them was about something they asked you to "
-                     "forget: it isn't carried on as something you remember.)")
     if (result.coverage.get("references_gone") or deleted) and not note:
         lines.append("(Something your last answer used has since been removed or changed.)")
     if note:
@@ -375,7 +372,7 @@ def associate(receipt_id: int, *, ask=None) -> str:
         if receipt is None or receipt.association_status != "pending":
             return receipt.association_status if receipt else "gone"
         message = db.get(ChatMessage, receipt.assistant_message_id)
-        rows = list(db.scalars(select(RecallReference).where(RecallReference.fact_id.is_(None), RecallReference.receipt_id == receipt.id,
+        rows = list(db.scalars(select(RecallReference).where(RecallReference.receipt_id == receipt.id,
                                                               RecallReference.relation == "supplied")))
         records = {}
         for row in rows:
@@ -437,7 +434,7 @@ def inspect(db: Session, user_id: uuid.UUID, limit: int = 10) -> dict:
                                .order_by(RecallReceipt.created_at.desc()).limit(limit)))
     out = []
     for receipt in receipts:
-        rows = list(db.scalars(select(RecallReference).where(RecallReference.fact_id.is_(None), RecallReference.receipt_id == receipt.id)))
+        rows = list(db.scalars(select(RecallReference).where(RecallReference.receipt_id == receipt.id)))
         out.append((receipt, {"supplied": [str(_ref_of(r)) for r in rows if r.relation == "supplied"],
                               "referenced": [str(_ref_of(r)) for r in rows if r.relation == "referenced"],
                               "histories": _histories(db, receipt.id)}))
@@ -454,7 +451,7 @@ def _histories(db: Session, receipt_id: int) -> list[dict]:
         for source in db.scalars(select(RecallReconstructionSource).where(
                 RecallReconstructionSource.reconstruction_id == row.id).order_by(RecallReconstructionSource.id)):
             target = next(f"{column.removesuffix('_id')}:{getattr(source, column)}" for column in (
-                "line_id", "fact_id", "episode_id", "event_id", "item_id", "message_id", "observation_id", "experience_id",
+                "line_id", "episode_id", "event_id", "item_id", "message_id", "observation_id", "experience_id",
                 "session_event_id", "thought_id") if getattr(source, column) is not None)
             sources.append({"label": source.label, "source": target, "speaker": source.speaker,
                             "cited": source.cited, "in_scope": source.in_scope, "depth": source.depth,

@@ -4,9 +4,7 @@ fact, and finding it never makes memory learn it again.
 
 What's searchable: the user's messages; her replies as far as the user heard them (``heard_chars``; a reply that
 failed or was cancelled with nothing delivered isn't searchable at all); her unprompted messages. The message
-being answered is left out. A message something was forgotten from (``memory_forgotten_sources``) is still
-history the user can ask about, and says so: the record is marked ``forgotten``. A deleted conversation or
-message is gone.
+being answered is left out. A deleted conversation or message is gone.
 
 Matching is Postgres full text (``chat_messages.search_tsv``, English stemming) over the heard text: first every
 word of the query (``websearch_to_tsquery``), then any of them, ranked by ``ts_rank_cd`` with a small recency
@@ -32,7 +30,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.orm import Session
 
 from app.ai.recall.contracts import MemoryRecord, MemoryRef, RecallInvalid, RecallResult, TimeRange
-from app.db.models import ChatMessage, ChatMessageEmbedding, Conversation, MemoryForgottenSource
+from app.db.models import ChatMessage, ChatMessageEmbedding, Conversation
 from app.services import heard
 
 log = logging.getLogger(__name__)
@@ -173,33 +171,23 @@ def _snippet(body: str, headline: str | None) -> str:
     return ("…" if start > 0 else "") + body[start:end].strip() + ("…" if end < len(body) else "")
 
 
-def forgotten_ids(db: Session, user_id: uuid.UUID, message_ids) -> set[uuid.UUID]:
-    ids = [m for m in message_ids if m is not None]
-    if not ids:
-        return set()
-    return set(db.scalars(select(MemoryForgottenSource.message_id).where(
-        MemoryForgottenSource.user_id == user_id, MemoryForgottenSource.message_id.in_(ids))))
-
-
 def _fingerprint(*parts) -> str:
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()[:32]
 
 
-def record(message: ChatMessage, title: str | None, *, content: str, cut_off: bool, forgotten: bool,
+def record(message: ChatMessage, title: str | None, *, content: str, cut_off: bool,
            matched: tuple = ("lexical",), score: float = 0.0) -> MemoryRecord:
     said = _aware(message.created_at)
     notes = []
     if cut_off:
         notes.append("the user stopped it here and didn't hear the rest")
-    if forgotten:
-        notes.append("something in it was asked to be forgotten")
     return MemoryRecord(
         ref=MemoryRef("message", str(message.id)), subkind="columbina" if message.role == "assistant" else "user",
         content=content, context_id=None, context_label=title, occurred_at=said, occurred_until=None,
         scheduled_at=None, recorded_at=said, updated_at=None, status="said", epistemic="said", evidence=None,
         fingerprint=_fingerprint("message", message.id, message.content, message.heard_chars), matched=matched,
         applicability="past", lifecycle="; ".join(notes) or None, score=score,
-        conversation_id=message.conversation_id, forgotten=forgotten)
+        conversation_id=message.conversation_id)
 
 
 def _owned(db: Session, user_id: uuid.UUID, ids: list[uuid.UUID]) -> dict[uuid.UUID, tuple[ChatMessage, str | None]]:
@@ -271,12 +259,11 @@ def search(db: Session, user_id: uuid.UUID, query: str, *, now: datetime, who: s
         scored.append((ranked[message_id] + 0.1 * math.exp(-age / RECENCY_DAYS), message_id))
     scored.sort(key=lambda pair: (-pair[0], str(pair[1])))
     page = scored[offset:offset + limit]
-    forgotten = forgotten_ids(db, user_id, [m for _, m in page])
     records = []
     for score, message_id in page:
         message, title = rows[message_id]
         records.append(record(message, title, content=_snippet(bodies[message_id], checked[message_id] or None),
-                              cut_off=cut[message_id], forgotten=message_id in forgotten, score=round(score, 4),
+                              cut_off=cut[message_id], score=round(score, 4),
                               matched=("lexical",) if message_id in queries else ("semantic",)))
     if len(ranked) >= CANDIDATES:
         coverage["truncated"] = True
@@ -437,55 +424,7 @@ def read(db: Session, user_id: uuid.UUID, message_id: uuid.UUID | str) -> Memory
         return None
     body, cut_off = _heard_body(message)
     content = body if len(body) <= READ_CHARS else body[:READ_CHARS].rsplit(" ", 1)[0] + "…"
-    return record(message, title, content=content, cut_off=cut_off,
-                  forgotten=bool(forgotten_ids(db, user_id, [message.id])), matched=("direct_reference",))
-
-
-def matching_ids(db: Session, user_id: uuid.UUID, words: list[str], *, before: datetime | None,
-                 cap: int) -> list[uuid.UUID]:
-    """Messages (either speaker, heard text) with any of ``words``, oldest first, up to ``cap``: for a forget's
-    scan, which then reads each one."""
-    words = terms(" ".join(words))
-    if not words:
-        return []
-    tsq = db.scalar(text("SELECT CAST(to_tsquery('english', :q) AS text)"), {"q": " | ".join(words)})
-    if not tsq:
-        return []
-    params: dict = {"user_id": user_id, "tsq": tsq, "cap": cap}
-    bound = ""
-    if before is not None:
-        bound = "AND m.created_at <= :before"
-        params["before"] = _naive_utc(before)
-    rows = db.execute(text(f"""
-        SELECT m.id FROM chat_messages m JOIN conversations c ON c.id = m.conversation_id,
-             (SELECT CAST(:tsq AS tsquery) AS q) q
-        WHERE {_ELIGIBLE} AND m.search_tsv @@ q.q {bound}
-        ORDER BY m.created_at, m.id LIMIT :cap
-    """), params)
-    return [row[0] for row in rows]
-
-
-def neighbours(db: Session, user_id: uuid.UUID, message_ids: list[uuid.UUID], *, after: int,
-               before: datetime | None) -> list[uuid.UUID]:
-    """The ``after`` messages that follow each of these in its conversation (a reply saying "that injury"
-    without its name), oldest first."""
-    if not message_ids or after <= 0:
-        return []
-    params: dict = {"user_id": user_id, "ids": message_ids, "after": after}
-    bound = ""
-    if before is not None:
-        bound = "AND n.created_at <= :before"
-        params["before"] = _naive_utc(before)
-    rows = db.execute(text(f"""
-        SELECT DISTINCT n.id, n.created_at FROM chat_messages h
-        JOIN conversations c ON c.id = h.conversation_id
-        JOIN chat_messages n ON n.conversation_id = h.conversation_id
-             AND n.conversation_sequence > h.conversation_sequence
-             AND n.conversation_sequence <= h.conversation_sequence + :after
-        WHERE c.user_id = :user_id AND h.id = ANY(:ids) AND n.content <> '' {bound}
-        ORDER BY n.created_at, n.id
-    """).bindparams(bindparam("ids", type_=ARRAY(UUID(as_uuid=True)))), params)
-    return [row[0] for row in rows]
+    return record(message, title, content=content, cut_off=cut_off, matched=("direct_reference",))
 
 
 # --------------------------------------------------------------------------- #

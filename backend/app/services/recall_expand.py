@@ -330,17 +330,12 @@ def _passages(walk: _Walk, seeds: list[MemoryRecord], scope: set[uuid.UUID] | No
         from app.services import memory_text
 
         wanted = [uuid.UUID(i) for i in by_kind["message"]]
-        # What was forgotten never comes back through a memory's sources: its spans are marked, a message fenced
-        # whole is left out (docs/COLUMBINA_MEMORY_SYSTEM_STATUS.md, stage 5).
-        cuts = memory_text.memory_cuts(walk.db, user_id, wanted)
         for message in walk.scalars(select(ChatMessage).join(Conversation, Conversation.id == ChatMessage.conversation_id)
                                     .where(Conversation.user_id == user_id, ChatMessage.id.in_(wanted))):
             node = NodeRef("message", str(message.id))
             content = message.content or ""
             # Her words count only as far as the user heard them, and only as hers.
-            text = memory_text.memory_view(content, message.heard_chars, message.role, cuts.get(message.id, False))
-            if text is None:
-                continue
+            text = memory_text.memory_view(content, message.heard_chars, message.role)
             speaker = "user" if message.role == "user" else "columbina"
             said = recall._utc(message.created_at)
             drafts[node] = _Draft(node, speaker, text, said, (said, 0, message.conversation_sequence or 0),

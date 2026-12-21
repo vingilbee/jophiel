@@ -83,6 +83,3 @@ def read_scope_token(token: str) -> uuid.UUID | None:
         return None
 
 
-def authorization_header(user_id: uuid.UUID | str) -> dict[str, str]:
-    """The header dict a client passes to reach the mounted server as this user."""
-    return {SCOPE_HEADER: f"{SCOPE_PREFIX}{mint_scope_token(user_id)}"}

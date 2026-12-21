@@ -441,13 +441,6 @@ def _her_words(metadata: dict | None) -> bool:
     return "|" not in str(metadata.get("langgraph_checkpoint_ns") or "")
 
 
-async def _speaker_from_tags(tags: Sequence[str] | None) -> str | None:
-    """Return the specialist's name if this chunk came from a subagent run."""
-    for tag in tags or ():
-        if tag.startswith("subagent:"):
-            return tag.removeprefix("subagent:")
-    return None
-
 ARGS_NOT_KEPT = {"phone_type"}  # what she types on their phone is never stored, refused or not
 
 

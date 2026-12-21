@@ -114,12 +114,6 @@ def get_session(token: str) -> dict | None:
     return record
 
 
-def session_expires_in(token: str) -> int | None:
-    """Seconds until the session ends, or None if it doesn't exist."""
-    left = get_redis().ttl(_session_key(token))
-    return left if isinstance(left, int) and left >= 0 else None
-
-
 def session_alive(session_hash: str) -> bool:
     """Whether the session stored under this hash still exists (a phone device dies with its session)."""
     return bool(get_redis().exists(f"session:{session_hash}"))

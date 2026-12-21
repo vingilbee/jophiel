@@ -105,8 +105,6 @@ export function PartPage({ part, status, signals, anchor, onClose }: {
             )}
           >
             <Feed part={part.id} anchor={anchor} />
-            {part.id === 'learning' && <PracticeNotes kind="talk" />}
-            {part.id === 'learning' && <PracticeNotes kind="person" />}
             {part.id === 'learning' && <OwnerLookingBack />}
             {part.id === 'learning' && <PeopleKnown />}
             {part.id === 'learning' && <PersonLinks />}

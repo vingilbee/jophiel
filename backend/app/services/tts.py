@@ -18,7 +18,6 @@ user experiences as lag, and `pick_filler` is how it gets covered.
 from __future__ import annotations
 
 import json
-import os
 import random
 import re
 import wave
@@ -220,12 +219,3 @@ async def synthesize(text: str, report: SpeechReport | None = None) -> AsyncIter
         return
 
 
-async def sidecar_healthy() -> bool:
-    settings = get_settings()
-    url = f"{settings.tts_sidecar_url.rstrip('/')}/health"
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            r = await client.get(url)
-            return r.status_code == 200 and bool(r.json().get("ok"))
-    except (httpx.HTTPError, OSError, ValueError):
-        return False

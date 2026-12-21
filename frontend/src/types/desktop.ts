@@ -9,9 +9,9 @@ export type DesktopSessionState =
   | 'ended'
   | 'failed'
 
-export type DesktopControlOwner = 'none' | 'gameplay' | 'manual'
-export type DesktopCommentaryMode = 'quiet' | 'occasional' | 'commentary'
-export type DesktopStepState = 'pending' | 'active' | 'done' | 'skipped' | 'abandoned'
+type DesktopControlOwner = 'none' | 'gameplay' | 'manual'
+type DesktopCommentaryMode = 'quiet' | 'occasional' | 'commentary'
+type DesktopStepState = 'pending' | 'active' | 'done' | 'skipped' | 'abandoned'
 
 export interface DesktopProfile {
   id: string
@@ -54,13 +54,13 @@ export interface DesktopEnvironment {
   controller_status_at: string | null
 }
 
-export interface DesktopCapability {
+interface DesktopCapability {
   available: boolean
   reason: string | null
 }
 
 /** A controller's report about its machine (desktop_controller.link.ControllerStatus). Display only. */
-export interface DesktopMachineStatus {
+interface DesktopMachineStatus {
   machine: string
   platform: 'windows' | 'macos' | 'linux' | 'other'
   os: string
@@ -75,7 +75,7 @@ export interface DesktopMachineStatus {
 }
 
 /** A network the relay could listen on (GET /desktop/relay). */
-export interface DesktopRelayNetwork {
+interface DesktopRelayNetwork {
   interface: string
   address: string
   network: string
@@ -150,7 +150,7 @@ export interface DesktopPairing {
   relay_fingerprint: string
 }
 
-export interface DesktopPlanStepInput {
+interface DesktopPlanStepInput {
   do: string
   done_when: string
 }
@@ -162,12 +162,12 @@ export interface DesktopPlanInput {
   constraints?: string[]
 }
 
-export interface DesktopPlanStep extends DesktopPlanStepInput {
+interface DesktopPlanStep extends DesktopPlanStepInput {
   id: string
   state: DesktopStepState
 }
 
-export interface DesktopPlan {
+interface DesktopPlan {
   plan_revision: number
   goal: string
   steps: DesktopPlanStep[]

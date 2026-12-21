@@ -14,7 +14,7 @@ enforces audience boundaries; her mind judges who was addressed, what an exchang
   (services/phone_review.py: notes per person, from a short-lived trail). ``relationship_lines`` shows those notes.
 - **Requests for space** (``note_request_for_space``, PLAN_PEOPLE_P3.md): her own choice, kept as a memory about
   that person in their own words, told by them, from the conversation they said it in, and always shown when she's
-  with them (``semantic_memories.always_shown``: ``shown_always``), never left to recall. Nothing in code holds her
+  with them (``page_lines.always_shown``: ``shown_always``), never left to recall. Nothing in code holds her
   back on it: what it asks is hers to honour. Taking it back is letting it go (services/memory_let_go.py).
 - **What she knows of someone** (``relationship_lines``): her notes on them, who else they are, and what they asked
   of her. Information is open (PLAN_PEOPLE_P3.md): what she tells whom is her own judgement.

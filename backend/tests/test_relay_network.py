@@ -15,7 +15,7 @@ import pytest
 
 from app.ai.desktop import firewall, network
 from app.ai.desktop import relay as relay_module
-from app.ai.desktop.network import Approval, Interface
+from app.ai.desktop.network import Interface
 from app.ai.desktop.tls import ensure_relay_certificate
 from app.services import desktop_relay
 

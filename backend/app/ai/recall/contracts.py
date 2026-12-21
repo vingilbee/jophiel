@@ -178,10 +178,8 @@ class MemoryRecord:
     about: tuple[str, ...] = ()
     entity_ids: tuple[str, ...] = ()
     user_words: str | None = None  # a plan's own words, as the user said them
-    # A transcript passage (kind ``message``): its conversation, and whether something in it was asked to be
-    # forgotten (it's still history the user can ask about; it's never remembered again from it).
+    # A transcript passage (kind ``message``): its conversation.
     conversation_id: uuid.UUID | None = None
-    forgotten: bool = False
     # A fact learned while she read a file: which file and pages, in words (services/attachment_memory.py); a file
     # deleted since is said to be. Filled with the evidence.
     read_from: tuple[str, ...] = ()

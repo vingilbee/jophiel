@@ -71,9 +71,6 @@ class User(Base, TimestampMixin):
     conversations: Mapped[list["Conversation"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
-    semantic_memories: Mapped[list["SemanticMemory"]] = relationship(
-        back_populates="user", cascade="all, delete-orphan"
-    )
     episodic_memories: Mapped[list["EpisodicMemory"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
@@ -759,8 +756,8 @@ def _told_checks(table: str) -> tuple:
 
 
 class MemoryEntity(Base):
-    """Someone or something the user's memories are about: their sister, their dog, a pottery class. Claims
-    point at it (``semantic_memories.entity_id``), plans and episodes link to it (``memory_entity_links``), so
+    """Someone or something the user's memories are about: their sister, their dog, a pottery class. Page lines
+    point at it (``page_lines.entity_id``), plans and episodes link to it (``memory_entity_links``), so
     "my sister" finds what's known about her and a renamed dog keeps everything else said about it. A new
     mention is a new entity unless the message makes clear it's the same one: two of the same name stay two
     (recall says it's ambiguous), and nothing merges them on similar wording. ``name`` follows its current
@@ -807,85 +804,6 @@ class MemoryEntity(Base):
         UniqueConstraint("id", "user_id", name="uq_memory_entities_id_user"),
         Index("ix_memory_entities_user", "user_id", "status"),
     )
-
-
-class SemanticMemory(Base, TimestampMixin, TimeFieldsMixin, ToldMixin):
-    """A durable user fact or generalized belief consolidated from experience.
-
-    ``embedding`` is deliberately JSONB for the first version: memory sets are
-    small per user and can be ranked in application code without requiring a
-    database extension. It can be migrated to pgvector without changing the
-    rest of the memory contract when scale warrants an ANN index.
-    """
-
-    __tablename__ = "semantic_memories"
-    __table_args__ = (
-        # Keyed by person (PLAN_PEOPLE_P2.md, migration c2e7a4f9d1b6): Theo's and Maya's mom are two memories.
-        UniqueConstraint("user_id", "entity_id", "normalized_key", name="uq_semantic_memory_person_key",
-                         postgresql_nulls_not_distinct=True),
-        CheckConstraint("importance BETWEEN 0 AND 1", name="ck_semantic_memory_importance"),
-        CheckConstraint("confidence BETWEEN 0 AND 1", name="ck_semantic_memory_confidence"),
-        CheckConstraint("status IN ('active', 'superseded', 'deleted')", name="ck_semantic_memory_status"),
-        # Recall references check the owner in the key (docs/COLUMBINA_MEMORY_SESSION3_RECALL_SPEC.md §10).
-        UniqueConstraint("id", "user_id", name="uq_semantic_memories_id_user"),
-        ForeignKeyConstraint(["entity_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
-                             ondelete="SET NULL (entity_id)", name="fk_semantic_memories_entity"),
-        Index("ix_semantic_memories_entity", "entity_id", postgresql_where=text("entity_id IS NOT NULL")),
-        CheckConstraint("attribute IS NULL OR btrim(attribute) <> ''", name="ck_semantic_memory_attribute"),
-        *_time_checks("semantic_memory"),
-        *_told_checks("semantic_memories"),
-    )
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
-    )
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
-    )
-    kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    normalized_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    content: Mapped[str] = mapped_column(Text, nullable=False)
-    embedding: Mapped[list[float] | None] = mapped_column(JSONB, nullable=True)
-    importance: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
-    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
-    source_conversation_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True
-    )
-    source_message_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True
-    )
-    last_confirmed_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), nullable=False
-    )
-    last_accessed_at: Mapped[datetime | None] = mapped_column(nullable=True)
-    access_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
-    supporting_episode_ids: Mapped[list[str]] = mapped_column(
-        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
-    )
-    contradicting_episode_ids: Mapped[list[str]] = mapped_column(
-        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
-    )
-    # How often the user said it (each restatement counts); never a change of what it says.
-    evidence_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
-    # The content version: it moves only when what the fact says changes (wording, value, entity, time), so a
-    # restatement is never a changed premise for what depends on it.
-    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
-    metadata_: Mapped[dict | None] = mapped_column("metadata", JSONB, nullable=True)
-    # A claim (stage 3): one assertion about one entity's attribute. Older facts have none of these and may hold
-    # several claims in one sentence; they're split into claims only when the user next changes them.
-    entity_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
-    attribute: Mapped[str | None] = mapped_column(String(120), nullable=True)  # "name", "lives_in", "dislikes"
-    value: Mapped[str | None] = mapped_column(Text, nullable=True)  # "Pretzel", "Porto", "rain"
-    qualifier: Mapped[str | None] = mapped_column(Text, nullable=True)  # "as a child", "at work"
-    # It tells how things were, not how they are ("lived in Lisbon for six years"): true, but not current.
-    historical: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
-    # Shown whenever she's with the person it's about, not left to recall (PLAN_PEOPLE_P3.md, migration
-    # d9f3b6a1e4c7): a request for space, in their own words (services/phone_relationships.py).
-    always_shown: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
-
-    user: Mapped["User"] = relationship(back_populates="semantic_memories")
 
 
 PAGE_PARTS = ("basics", "understanding")
@@ -1141,7 +1059,6 @@ event.listen(ChatMessage.__table__, "after_create", DDL(CHAT_MESSAGE_SEQUENCE_DD
 
 # --- Desktop agent (docs/DESKTOP_AGENT_IMPLEMENTATION_PLAN.md §6, §17) -------
 
-DESKTOP_SESSION_STATES = ("starting", "running", "paused", "manual", "disconnected", "ended", "failed")
 DESKTOP_TERMINAL_STATES = ("ended", "failed")
 
 
@@ -1926,14 +1843,8 @@ class WorkingItem(Base, TimeFieldsMixin, LetGoMixin):
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
-    # Which revision of each fact it was last checked against after that fact changed: {fact id: revision}.
-    checked_facts: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict,
-                                                server_default=sa_text("'{}'::jsonb"))
     # A plan's own words, copied from the user's message ("going to see Nora in Lisbon in December").
     user_words: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # The unresolved disagreement it depends on (a question her mind raised about a conflict): settling the
-    # conflict closes it (services/memory_conflicts.settle).
-    premise_conflict_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     # A promise owed when something happens rather than at a time (services/memory_manager.note_commitment):
     # {"kind": "event", "text": "when the report finishes"} (her mind recognises it), or {"kind": "work", "work_id",
     # "request_id", "text"} (background work of hers: its end is recognised by code). ``trigger_met_at``: when code
@@ -1965,10 +1876,6 @@ class WorkingItem(Base, TimeFieldsMixin, LetGoMixin):
                              ondelete="SET NULL (person_id)", name="fk_working_items_person"),
         Index("ix_working_items_person", "person_id",
               postgresql_where=sa_text("person_id IS NOT NULL AND closed_at IS NULL")),
-        ForeignKeyConstraint(["premise_conflict_id", "user_id"], ["memory_conflicts.id", "memory_conflicts.user_id"],
-                             ondelete="SET NULL (premise_conflict_id)", name="fk_working_items_premise_conflict"),
-        Index("ix_working_items_premise_conflict", "premise_conflict_id",
-              postgresql_where=sa_text("premise_conflict_id IS NOT NULL")),
         CheckConstraint(f"kind IN ({_in(WORKING_ITEM_KINDS)})", name="ck_working_items_kind"),
         CheckConstraint(_WORKING_ITEM_STATUS_CHECK, name="ck_working_items_status"),
         CheckConstraint("owner IN ('user', 'columbina', 'shared')", name="ck_working_items_owner"),
@@ -2072,7 +1979,6 @@ class MemoryEvidence(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    fact_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     entity_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     role: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -2089,7 +1995,7 @@ class MemoryEvidence(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     __table_args__ = (
-        CheckConstraint("num_nonnulls(item_id, event_id, fact_id, entity_id, line_id) = 1", name="ck_memory_evidence_target"),
+        CheckConstraint("num_nonnulls(item_id, event_id, entity_id, line_id) = 1", name="ck_memory_evidence_target"),
         CheckConstraint("num_nonnulls(message_id, session_event_id, thought_id, experience_id, observation_id) = 1",
                         name="ck_memory_evidence_source"),
         CheckConstraint(f"role IN ({_in(MEMORY_EVIDENCE_ROLES)}) AND (role <> 'resolution' OR item_id IS NOT NULL)",
@@ -2101,16 +2007,13 @@ class MemoryEvidence(Base):
         ForeignKeyConstraint(["line_id", "user_id"], ["page_lines.id", "page_lines.user_id"],
                              ondelete="CASCADE", name="fk_memory_evidence_line"),
         Index("ix_memory_evidence_line", "line_id", postgresql_where=sa_text("line_id IS NOT NULL")),
-        ForeignKeyConstraint(["fact_id", "user_id"], ["semantic_memories.id", "semantic_memories.user_id"],
-                             ondelete="CASCADE", name="fk_memory_evidence_fact"),
         ForeignKeyConstraint(["entity_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
                              ondelete="CASCADE", name="fk_memory_evidence_entity"),
-        UniqueConstraint("item_id", "event_id", "fact_id", "entity_id", "role", "message_id", "session_event_id",
+        UniqueConstraint("item_id", "event_id", "entity_id", "role", "message_id", "session_event_id",
                          "thought_id", "experience_id", "observation_id", "line_id", name="uq_memory_evidence",
                          postgresql_nulls_not_distinct=True),
         Index("ix_memory_evidence_item", "item_id"),
         Index("ix_memory_evidence_event", "event_id"),
-        Index("ix_memory_evidence_fact", "fact_id", postgresql_where=sa_text("fact_id IS NOT NULL")),
         Index("ix_memory_evidence_entity", "entity_id", postgresql_where=sa_text("entity_id IS NOT NULL")),
         Index("ix_memory_evidence_message", "message_id"),
         Index("ix_memory_evidence_session_event", "session_event_id"),
@@ -2244,20 +2147,6 @@ def _told_default(connection, target, *, saw: bool = False) -> None:
     target.basis = "said" if target.entity_id == target.user_id else "told"
 
 
-@event.listens_for(SemanticMemory, "before_insert")
-def _fact_person(mapper, connection, target) -> None:
-    """A fact that names no one is the owner's (PLAN_PEOPLE_P1.md §2): it points at their row, never at nothing.
-    Who told her and where from, when the writer didn't say (PLAN_PEOPLE_P2.md): the owner, from its message."""
-    if target.user_id is None:
-        return
-    if target.entity_id is None:
-        ensure_owner_row(connection, target.user_id)
-        target.entity_id = target.user_id
-    _told_default(connection, target)
-    if not target.sources and target.source_message_id is not None:
-        target.sources = [{"app": str(target.source_message_id)}]
-
-
 @event.listens_for(PageLine, "before_insert")
 def _line_person(mapper, connection, target) -> None:
     """A line that names no one is on the owner's page; told by them when the writer didn't say."""
@@ -2341,7 +2230,6 @@ class MemoryLetGoRequest(Base):
 # pending -> running -> written / nothing (no one but her spoke) / failed (attempts spent, error kept); backlog: what
 # was there before the writer existed (migration c2e7a4f9d1b6), never written.
 MEMORY_WRITE_STATUSES = ("pending", "running", "written", "nothing", "failed", "backlog")
-MEMORY_WRITE_FINISHED = ("written", "nothing", "failed", "backlog")
 
 
 class MemoryWrite(Base):
@@ -2712,7 +2600,6 @@ class RecallReference(Base):
     receipt_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     relation: Mapped[str] = mapped_column(String(16), nullable=False)
-    fact_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     episode_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -2729,7 +2616,7 @@ class RecallReference(Base):
 
     __table_args__ = (
         CheckConstraint(f"relation IN ({_in(RECALL_RELATIONS)})", name="ck_recall_references_relation"),
-        CheckConstraint("num_nonnulls(fact_id, episode_id, event_id, item_id, message_id, line_id) = 1",
+        CheckConstraint("num_nonnulls(episode_id, event_id, item_id, message_id, line_id) = 1",
                         name="ck_recall_references_target"),
         CheckConstraint("(span_start IS NULL) = (span_end IS NULL) AND (span_start IS NULL OR "
                         "(span_start >= 0 AND span_end > span_start))", name="ck_recall_references_span"),
@@ -2739,21 +2626,18 @@ class RecallReference(Base):
         ForeignKeyConstraint(["line_id", "user_id"], ["page_lines.id", "page_lines.user_id"],
                              ondelete="CASCADE", name="fk_recall_references_line"),
         Index("ix_recall_references_line", "line_id", postgresql_where=sa_text("line_id IS NOT NULL")),
-        ForeignKeyConstraint(["fact_id", "user_id"], ["semantic_memories.id", "semantic_memories.user_id"],
-                             ondelete="CASCADE", name="fk_recall_references_fact"),
         ForeignKeyConstraint(["episode_id", "user_id"], ["episodic_memories.id", "episodic_memories.user_id"],
                              ondelete="CASCADE", name="fk_recall_references_episode"),
         ForeignKeyConstraint(["event_id", "user_id"], ["memory_events.id", "memory_events.user_id"],
                              ondelete="CASCADE", name="fk_recall_references_event"),
         ForeignKeyConstraint(["item_id", "user_id"], ["working_items.id", "working_items.user_id"],
                              ondelete="CASCADE", name="fk_recall_references_item"),
-        Index("uq_recall_references_supplied", "receipt_id", "fact_id", "episode_id", "event_id", "item_id",
+        Index("uq_recall_references_supplied", "receipt_id", "episode_id", "event_id", "item_id",
               "message_id", "line_id", unique=True,
               postgresql_where=sa_text("relation = 'supplied'"), postgresql_nulls_not_distinct=True),
         Index("ix_recall_references_receipt", "receipt_id"),
         Index("ix_recall_references_event", "event_id", postgresql_where=sa_text("event_id IS NOT NULL")),
         Index("ix_recall_references_item", "item_id", postgresql_where=sa_text("item_id IS NOT NULL")),
-        Index("ix_recall_references_fact", "fact_id", postgresql_where=sa_text("fact_id IS NOT NULL")),
         Index("ix_recall_references_episode", "episode_id", postgresql_where=sa_text("episode_id IS NOT NULL")),
         Index("ix_recall_references_message", "message_id", postgresql_where=sa_text("message_id IS NOT NULL")),
     )
@@ -2833,7 +2717,6 @@ class RecallReconstructionSource(Base):
     truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     fingerprint: Mapped[str] = mapped_column(String(32), nullable=False)
     said_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    fact_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     episode_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -2851,7 +2734,7 @@ class RecallReconstructionSource(Base):
 
     __table_args__ = (
         CheckConstraint(f"speaker IN ({_in(RECALL_HISTORY_SPEAKERS)})", name="ck_recall_reconstruction_sources_speaker"),
-        CheckConstraint("num_nonnulls(fact_id, episode_id, event_id, item_id, message_id, observation_id, "
+        CheckConstraint("num_nonnulls(episode_id, event_id, item_id, message_id, observation_id, "
                         "experience_id, session_event_id, thought_id, line_id) = 1",
                         name="ck_recall_reconstruction_sources_target"),
         UniqueConstraint("reconstruction_id", "label", name="uq_recall_reconstruction_sources_label"),
@@ -2861,8 +2744,6 @@ class RecallReconstructionSource(Base):
         ForeignKeyConstraint(["line_id", "user_id"], ["page_lines.id", "page_lines.user_id"],
                              ondelete="CASCADE", name="fk_recall_reconstruction_sources_line"),
         Index("ix_recall_reconstruction_sources_line", "line_id", postgresql_where=sa_text("line_id IS NOT NULL")),
-        ForeignKeyConstraint(["fact_id", "user_id"], ["semantic_memories.id", "semantic_memories.user_id"],
-                             ondelete="CASCADE", name="fk_recall_reconstruction_sources_fact"),
         ForeignKeyConstraint(["episode_id", "user_id"], ["episodic_memories.id", "episodic_memories.user_id"],
                              ondelete="CASCADE", name="fk_recall_reconstruction_sources_episode"),
         ForeignKeyConstraint(["event_id", "user_id"], ["memory_events.id", "memory_events.user_id"],
@@ -2873,7 +2754,6 @@ class RecallReconstructionSource(Base):
         Index("ix_recall_reconstruction_sources_message", "message_id", postgresql_where=sa_text("message_id IS NOT NULL")),
         Index("ix_recall_reconstruction_sources_event", "event_id", postgresql_where=sa_text("event_id IS NOT NULL")),
         Index("ix_recall_reconstruction_sources_item", "item_id", postgresql_where=sa_text("item_id IS NOT NULL")),
-        Index("ix_recall_reconstruction_sources_fact", "fact_id", postgresql_where=sa_text("fact_id IS NOT NULL")),
         Index("ix_recall_reconstruction_sources_episode", "episode_id",
               postgresql_where=sa_text("episode_id IS NOT NULL")),
         Index("ix_recall_reconstruction_sources_observation", "observation_id",
@@ -2962,303 +2842,6 @@ event.listen(RecallReconstructionSource.__table__, "after_create",
              DDL(RECALL_RECONSTRUCTION_SOURCE_OWNER_DDL).execute_if(dialect="postgresql"))
 
 
-# --------------------------------------------------------------------------- #
-# Corrections (docs/COLUMBINA_MEMORY_CORRECTIONS.md): the user correcting something said or recorded earlier
-# --------------------------------------------------------------------------- #
-
-MEMORY_CORRECTION_KINDS = ("changed", "mistaken", "unspecified")
-MEMORY_CORRECTION_STATUSES = ("pending", "processing", "applied", "failed")
-
-
-class MemoryCorrection(Base):
-    """One explicit correction by the user, as semantic consolidation read it from their message: what it's
-    about, what was said or recorded before (when known), what holds now, and whether the thing changed
-    or the earlier statement was a mistake. Written in the same transaction as the consolidated facts, then
-    applied by the memory manager to the current memories it affects (``result`` says which and how). The
-    queue and the structured record behind the ``corrected`` memory event; deleting the message deletes it."""
-
-    __tablename__ = "memory_corrections"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    source_message_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("chat_messages.id", ondelete="CASCADE"), nullable=False)
-    memory_job_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("memory_jobs.id", ondelete="SET NULL"), nullable=True)
-    subject: Mapped[str] = mapped_column(Text, nullable=False)
-    attribute: Mapped[str | None] = mapped_column(Text, nullable=True)
-    previous_value: Mapped[str | None] = mapped_column(Text, nullable=True)
-    new_value: Mapped[str] = mapped_column(Text, nullable=False)
-    kind: Mapped[str] = mapped_column(String(16), nullable=False)
-    user_words: Mapped[str] = mapped_column(Text, nullable=False)
-    # When the user said it (their message's time): corrections apply in this order.
-    said_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    fingerprint: Mapped[str] = mapped_column(String(32), nullable=False)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", server_default="pending")
-    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
-                                                      nullable=False)
-    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    result: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb"))
-    event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    __table_args__ = (
-        CheckConstraint(f"kind IN ({_in(MEMORY_CORRECTION_KINDS)})", name="ck_memory_corrections_kind"),
-        CheckConstraint(f"status IN ({_in(MEMORY_CORRECTION_STATUSES)})", name="ck_memory_corrections_status"),
-        CheckConstraint("btrim(subject) <> '' AND btrim(new_value) <> '' AND btrim(user_words) <> ''",
-                        name="ck_memory_corrections_text"),
-        CheckConstraint("(status = 'applied') = (applied_at IS NOT NULL)", name="ck_memory_corrections_applied"),
-        UniqueConstraint("user_id", "source_message_id", "fingerprint", name="uq_memory_corrections_once"),
-        ForeignKeyConstraint(["event_id", "user_id"], ["memory_events.id", "memory_events.user_id"],
-                             ondelete="SET NULL (event_id)", name="fk_memory_corrections_event"),
-        Index("ix_memory_corrections_due", "status", "next_attempt_at"),
-        Index("ix_memory_corrections_user", "user_id", "said_at"),
-        Index("ix_memory_corrections_message", "source_message_id"),
-    )
-
-
-MEMORY_CORRECTION_OWNER_DDL = """
-CREATE OR REPLACE FUNCTION memory_corrections_owner_check() RETURNS trigger AS $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM chat_messages m JOIN conversations c ON c.id = m.conversation_id
-                   WHERE m.id = NEW.source_message_id AND c.user_id = NEW.user_id AND m.role = 'user') THEN
-        RAISE EXCEPTION 'a correction must come from its owner''s own message' USING ERRCODE = 'check_violation';
-    END IF;
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-CREATE TRIGGER memory_corrections_owner_check BEFORE INSERT OR UPDATE OF source_message_id, user_id
-    ON memory_corrections FOR EACH ROW EXECUTE FUNCTION memory_corrections_owner_check();
-"""
-
-event.listen(MemoryCorrection.__table__, "after_create",
-             DDL(MEMORY_CORRECTION_OWNER_DDL).execute_if(dialect="postgresql"))
-
-
-# pending -> processing -> applying (its corrections are queued) -> done; or failed (retried daily until
-# ``daily_until`` first), or superseded (a newer change of the same fact took its items over). What's held is
-# kept in ``memory_dependencies`` (stage 4), not by this status: a failure never lifts a hold.
-MEMORY_FACT_REVISION_STATUSES = ("pending", "processing", "applying", "done", "failed", "superseded")
-MEMORY_FACT_REVISION_HOLDING = ("pending", "processing", "applying")
-MEMORY_FACT_REVISION_SETTLED = ("done", "failed", "superseded")
-
-
-class MemoryFactRevision(Base):
-    """A fact's wording changed in consolidation (``services/memory_reconcile.py``). Kept as evidence: the old
-    and new versions and the message behind the change, then read for the change it supports (or none: a
-    paraphrase); a supported change becomes a ``memory_corrections`` row that reaches the working items.
-    ``held_item_ids``: open items that share a source with the old version, held from autonomous use until
-    this is settled (only potentially affected, never assumed to state the fact)."""
-
-    __tablename__ = "memory_fact_revisions"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    fact_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("semantic_memories.id", ondelete="CASCADE"),
-                                               nullable=False)
-    from_revision: Mapped[int] = mapped_column(Integer, nullable=False)
-    to_revision: Mapped[int] = mapped_column(Integer, nullable=False)
-    old_content: Mapped[str] = mapped_column(Text, nullable=False)
-    new_content: Mapped[str] = mapped_column(Text, nullable=False)
-    source_message_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("chat_messages.id", ondelete="CASCADE"), nullable=False)
-    memory_job_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("memory_jobs.id", ondelete="SET NULL"), nullable=True)
-    held_item_ids: Mapped[list] = mapped_column(JSONB, nullable=False, default=list,
-                                                server_default=sa_text("'[]'::jsonb"))
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", server_default="pending")
-    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
-                                                      nullable=False)
-    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    result: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb"))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # Set when its quick retries ran out: retried once a day until then, then failed (its items stay held).
-    daily_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    __table_args__ = (
-        CheckConstraint(f"status IN ({_in(MEMORY_FACT_REVISION_STATUSES)})", name="ck_memory_fact_revisions_status"),
-        CheckConstraint("to_revision > from_revision", name="ck_memory_fact_revisions_order"),
-        CheckConstraint(f"(status IN ({_in(MEMORY_FACT_REVISION_SETTLED)})) = (settled_at IS NOT NULL)",
-                        name="ck_memory_fact_revisions_settled"),
-        UniqueConstraint("fact_id", "to_revision", name="uq_memory_fact_revisions_once"),
-        Index("ix_memory_fact_revisions_due", "status", "next_attempt_at"),
-        Index("ix_memory_fact_revisions_user", "user_id", "status"),
-    )
-
-
-# required: the item only makes sense while the fact holds ("visit Nora in Lisbon" on where Nora lives);
-# context: it mentions or was thought with the fact, without relying on it; none: checked, unrelated; unknown:
-# not known yet (an older item that shares a source or a person with the fact).
-MEMORY_DEPENDENCY_ROLES = ("required", "context", "none", "unknown")
-# valid: checked against ``checked_revision``; pending: the fact changed and it's being rechecked; review: the
-# recheck couldn't settle it (failed, or the item needs a look): it may be out of date.
-MEMORY_DEPENDENCY_STATES = ("valid", "pending", "review")
-# derived: written when the item was made; judged: by a recheck's reading; candidate: queued for one;
-# confirmed: the user's turn said it still stands.
-MEMORY_DEPENDENCY_ORIGINS = ("derived", "judged", "candidate", "confirmed")
-# Only these hold an item from autonomous use while not valid (an incidental link never blocks it).
-MEMORY_DEPENDENCY_HOLDING_ROLES = ("required", "unknown")
-
-
-class MemoryDependency(Base):
-    """What a working item relies on (stage 4, ``services/memory_dependencies.py``): one row per item and fact,
-    separate from provenance (``memory_evidence`` says where it came from; this says what must still hold for
-    it to be usable). Both ends are owner-keyed and go with either side. ``pending_revision_id``: the fact's
-    change (``memory_fact_revisions``) that owns the recheck; a newer change takes it over."""
-
-    __tablename__ = "memory_dependencies"
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    item_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    fact_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    role: Mapped[str] = mapped_column(String(16), nullable=False)
-    state: Mapped[str] = mapped_column(String(16), nullable=False)
-    origin: Mapped[str] = mapped_column(String(16), nullable=False)
-    checked_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    pending_revision_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("memory_fact_revisions.id", ondelete="SET NULL"), nullable=True)
-    note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-
-    __table_args__ = (
-        CheckConstraint(f"role IN ({_in(MEMORY_DEPENDENCY_ROLES)})", name="ck_memory_dependencies_role"),
-        CheckConstraint(f"state IN ({_in(MEMORY_DEPENDENCY_STATES)})", name="ck_memory_dependencies_state"),
-        CheckConstraint(f"origin IN ({_in(MEMORY_DEPENDENCY_ORIGINS)})", name="ck_memory_dependencies_origin"),
-        CheckConstraint("state <> 'valid' OR checked_revision IS NOT NULL", name="ck_memory_dependencies_checked"),
-        ForeignKeyConstraint(["item_id", "user_id"], ["working_items.id", "working_items.user_id"],
-                             ondelete="CASCADE", name="fk_memory_dependencies_item"),
-        ForeignKeyConstraint(["fact_id", "user_id"], ["semantic_memories.id", "semantic_memories.user_id"],
-                             ondelete="CASCADE", name="fk_memory_dependencies_fact"),
-        UniqueConstraint("item_id", "fact_id", name="uq_memory_dependencies"),
-        Index("ix_memory_dependencies_fact", "user_id", "fact_id"),
-        Index("ix_memory_dependencies_item", "user_id", "item_id"),
-        Index("ix_memory_dependencies_unsettled", "user_id", "state", postgresql_where=sa_text("state <> 'valid'")),
-        Index("ix_memory_dependencies_revision", "pending_revision_id",
-              postgresql_where=sa_text("pending_revision_id IS NOT NULL")),
-    )
-
-
-# open -> known_confirmed (the user settled it: the memory holds), fact_changed (the fact was revised since), or
-# forgotten (the fact was forgotten).
-MEMORY_CONFLICT_STATUSES = ("open", "known_confirmed", "fact_changed", "forgotten")
-
-
-class MemoryConflict(Base):
-    """A message disagreed with a fact without saying it changed or was wrong (services/memory_conflicts.py,
-    docs/COLUMBINA_MEMORY_CONFLICTS.md). Memory never decides which holds: the fact is left as it was, this row
-    keeps the disagreement visible (recall marks the fact unresolved), and her mind gets it as a problem, so
-    her mind chooses whether to ask, think it over or leave it. ``fact_revision`` is the version that was
-    contradicted; a later revision of the fact settles it as ``fact_changed``."""
-
-    __tablename__ = "memory_conflicts"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    fact_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    fact_revision: Mapped[int] = mapped_column(Integer, nullable=False)
-    known_content: Mapped[str] = mapped_column(Text, nullable=False)  # the fact as it read then
-    stated: Mapped[str] = mapped_column(Text, nullable=False)
-    user_words: Mapped[str] = mapped_column(Text, nullable=False)
-    source_message_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("chat_messages.id", ondelete="CASCADE"), nullable=False)
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False)
-    memory_job_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("memory_jobs.id", ondelete="SET NULL"), nullable=True)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="open", server_default="open")
-    offered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # to her mind
-    settled_by_message_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    __table_args__ = (
-        # The fact must be this user's: ownership is a key, not a convention.
-        ForeignKeyConstraint(("fact_id", "user_id"), ("semantic_memories.id", "semantic_memories.user_id"),
-                             ondelete="CASCADE", name="fk_memory_conflicts_fact_owner"),
-        CheckConstraint(f"status IN ({_in(MEMORY_CONFLICT_STATUSES)})", name="ck_memory_conflicts_status"),
-        CheckConstraint("(status = 'open') = (settled_at IS NULL)", name="ck_memory_conflicts_settled"),
-        UniqueConstraint("fact_id", "source_message_id", name="uq_memory_conflicts_once"),
-        UniqueConstraint("id", "user_id", name="uq_memory_conflicts_id_user"),
-        Index("ix_memory_conflicts_user", "user_id", "status"),
-        Index("ix_memory_conflicts_fact", "fact_id", "status"),
-    )
-
-
-# ``partial``: forgotten, but some messages that also held other things are set aside whole from memory.
-MEMORY_FORGET_STATUSES = ("pending", "done", "partial", "nothing_found", "failed")
-
-
-class MemoryForget(Base):
-    """A user's request to forget something (services/memory_forget.py). Content-free once settled: the request
-    words live only in ``request`` while it's pending and are cleared when it ends; what remains is which message
-    asked, how many records of each kind went, and the messages they came from (``memory_forgotten_sources``)."""
-
-    __tablename__ = "memory_forgets"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    source_message_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("chat_messages.id", ondelete="CASCADE"), nullable=False)
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False)
-    memory_job_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("memory_jobs.id", ondelete="SET NULL"), nullable=True)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", server_default="pending")
-    request: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)  # pending only
-    removed: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb"))
-    # Hashes of the request's word stems (stage 5), kept once it's done: a reply that went back over the forgotten
-    # history can't make memory learn it again. No words, only hashes.
-    fence: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb"))
-    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
-                                                      nullable=False)
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    __table_args__ = (
-        CheckConstraint(f"status IN ({_in(MEMORY_FORGET_STATUSES)})", name="ck_memory_forgets_status"),
-        CheckConstraint("(status = 'pending') = (finished_at IS NULL)", name="ck_memory_forgets_finished"),
-        CheckConstraint("status = 'pending' OR request IS NULL", name="ck_memory_forgets_request_cleared"),
-        UniqueConstraint("source_message_id", name="uq_memory_forgets_message"),
-        UniqueConstraint("id", "user_id", name="uq_memory_forgets_id_user"),
-        Index("ix_memory_forgets_due", "next_attempt_at", postgresql_where=sa_text("status = 'pending'")),
-        Index("ix_memory_forgets_user", "user_id", "created_at"),
-    )
-
-
-class MemoryForgottenSource(Base):
-    """A message that something forgotten came from: memory never re-reads it as context or re-extracts from it,
-    so what was forgotten can't come back from its source (the message itself stays in the chat)."""
-
-    __tablename__ = "memory_forgotten_sources"
-
-    forget_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
-    message_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("chat_messages.id", ondelete="CASCADE"), primary_key=True)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    # Which characters of the message are about what was forgotten, as [start, end) pairs (stage 5); null: the
-    # whole message (it couldn't be separated safely). Memory reads the rest; transcript search keeps it all.
-    spans: Mapped[list | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
-
-    __table_args__ = (
-        ForeignKeyConstraint(["forget_id", "user_id"], ["memory_forgets.id", "memory_forgets.user_id"],
-                             ondelete="CASCADE", name="fk_memory_forgotten_sources_forget"),
-        Index("ix_memory_forgotten_sources_message", "user_id", "message_id"),
-    )
-
-
 class ChatMessageEmbedding(Base):
     """A message's embedding for transcript search by meaning (stage 5, services/transcript_search.py): what was
     said, as far as it was heard, filled in the background. Search works without it (by words); a vector whose
@@ -3283,38 +2866,6 @@ class ChatMessageEmbedding(Base):
         CheckConstraint("(status = 'done') = (vector IS NOT NULL)", name="ck_chat_message_embeddings_vector"),
         Index("ix_chat_message_embeddings_user", "user_id", postgresql_where=sa_text("status = 'done'")),
         Index("ix_chat_message_embeddings_due", "status", "next_attempt_at"),
-    )
-
-
-MEMORY_UPKEEP_VERDICTS = ("different", "merged", "skipped")
-
-
-class MemoryUpkeepPair(Base):
-    """Two current facts upkeep looked at as possible duplicates (services/memory_upkeep.py, stage 5), and what it
-    decided. ``different`` pairs aren't judged again until either fact's fingerprint changes. Content-free: ids and
-    fingerprints only. A merged pair's duplicate is gone (its row with it); the row then keeps only the verdict."""
-
-    __tablename__ = "memory_upkeep_pairs"
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    fact_a: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    fact_b: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    fingerprint_a: Mapped[str] = mapped_column(String(32), nullable=False)
-    fingerprint_b: Mapped[str] = mapped_column(String(32), nullable=False)
-    verdict: Mapped[str] = mapped_column(String(16), nullable=False)
-    reason: Mapped[str | None] = mapped_column(String(120), nullable=True)  # a code reason, never memory text
-    judged_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-
-    __table_args__ = (
-        CheckConstraint(f"verdict IN ({_in(MEMORY_UPKEEP_VERDICTS)})", name="ck_memory_upkeep_pairs_verdict"),
-        CheckConstraint("fact_a < fact_b", name="ck_memory_upkeep_pairs_order"),
-        ForeignKeyConstraint(["fact_a", "user_id"], ["semantic_memories.id", "semantic_memories.user_id"],
-                             ondelete="CASCADE", name="fk_memory_upkeep_pairs_a"),
-        ForeignKeyConstraint(["fact_b", "user_id"], ["semantic_memories.id", "semantic_memories.user_id"],
-                             ondelete="CASCADE", name="fk_memory_upkeep_pairs_b"),
-        UniqueConstraint("fact_a", "fact_b", name="uq_memory_upkeep_pairs"),
-        Index("ix_memory_upkeep_pairs_user", "user_id", "judged_at"),
     )
 
 
@@ -3522,12 +3073,9 @@ class PracticeNote(Base):
     __table_args__ = (
         CheckConstraint("status IN ('known', 'to_try')", name="ck_practice_notes_status"),
         CheckConstraint("source IN ('practice', 'user')", name="ck_practice_notes_source"),
-        CheckConstraint("kind IN ('tool', 'strategy', 'thing', 'talk', 'person')", name="ck_practice_notes_kind"),
+        CheckConstraint("kind IN ('tool', 'strategy', 'thing')", name="ck_practice_notes_kind"),
         CheckConstraint("basis IN ('seen', 'general')", name="ck_practice_notes_basis"),
         Index("ix_practice_notes_place", "user_id", "surface", "place"),
-        ForeignKeyConstraint(["person_id", "user_id"], ["memory_entities.id", "memory_entities.user_id"],
-                             ondelete="CASCADE", name="fk_practice_notes_person"),
-        Index("ix_practice_notes_person", "user_id", "person_id", postgresql_where=text("person_id IS NOT NULL")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -3537,14 +3085,9 @@ class PracticeNote(Base):
     tool: Mapped[str | None] = mapped_column(String(40), nullable=True)
     # tool: how to use her tools well there (her hands read it with the screen); strategy: free text on how to play
     # there (her planner reads it; migration d1f4b7a2c9e5, services/strategy.py), or ``thing``: what one kind of
-    # thing in the place is and does (her planner and her mind read it; migration e6c3a9f1d4b8).
-    # On surface ``conversation`` (migration c3f8a1d6e9b2, services/conversation_review.py): ``talk``, her own habits
-    # with this person, and ``person``, what she's learned about them; place ``conversation``.
+    # thing in the place is and does (her planner and her mind read it; migration e6c3a9f1d4b8). What she knows and
+    # understands of people is on their pages (``page_lines``).
     kind: Mapped[str] = mapped_column(String(10), nullable=False, default="tool", server_default="tool")
-    # Who a talk or person note is about (migration a1d5f8c3e7b9): the app chat's are the owner's row, the
-    # phone's that phone person's. ``surface`` / ``place`` still say where it was learned. Filled in on insert
-    # from them when left out (``_note_person`` below).
-    person_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="known")
     source: Mapped[str] = mapped_column(String(8), nullable=False, default="practice")
     text: Mapped[str] = mapped_column(Text, nullable=False)
@@ -3971,18 +3514,3 @@ class TrajectoryChunk(Base):
         Index("ix_trajectory_chunks_session", "game_session_id", "started_at"),
         Index("ix_trajectory_chunks_expires", "expires_at"),
     )
-
-
-@event.listens_for(PracticeNote, "before_insert")
-def _note_person(mapper, connection, target) -> None:
-    """A talk or person note is about someone (``place`` = their row in the people table; the owner's for an older
-    place), when the writer didn't say."""
-    if target.person_id is not None or target.kind not in ("talk", "person") or target.user_id is None:
-        return
-    if target.surface != "conversation":
-        return
-    try:  # one surface for everyone (PLAN_PEOPLE_P4.md P11): place = the person's row in the people table
-        target.person_id = uuid.UUID(str(target.place))
-    except ValueError:  # the owner's, written before people had places
-        ensure_owner_row(connection, target.user_id)
-        target.person_id = target.user_id

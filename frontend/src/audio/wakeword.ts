@@ -30,7 +30,7 @@ export interface WakeWordDetector {
 }
 
 /** Stand-in used while no trained model is present. Never fires. */
-export function createNullWakeWord(): WakeWordDetector {
+function createNullWakeWord(): WakeWordDetector {
   return {
     push: () => {},
     reset: () => {},

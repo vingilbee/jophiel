@@ -274,31 +274,6 @@ def test_an_explicit_scope_marks_what_lies_outside_it(db, alice):
 # --- one lifecycle on every read path -----------------------------------------------------------------
 
 
-def test_correction_labels_agree_on_search_read_timeline_rereads_and_history(db, alice):
-    lab = _pottery(db, alice)
-    c = db.get(WorkingItem, lab["c"].id)
-    added = db.scalar(select(MemoryEvent).where(MemoryEvent.item_id == c.id, MemoryEvent.kind == "item_added"))
-    fix = _say(db, lab["conversation"], "Correction: it's the east annex, not the annex.")
-    memory_manager.revise_item(db, alice.id, c, field="text", replaced="in the annex", replacement="in the east annex",
-                               source=Source("message", fix.id), dedupe_key=f"fix:{fix.id}")
-    db.commit()
-    ref = MemoryRef("event", str(added.id))
-    read = recall.read(db, alice.id, ref).records[0]
-    timeline = next(r for r in recall.timeline(db, alice.id, lab["pottery"].id).records if r.ref == ref)
-    reread = next(r for r in recall.search(db, RecallRequest(user_id=alice.id, query="anything", purpose="reply",
-                                                             now=NOW, prior_refs=(ref,))).records if r.ref == ref)
-    searched = next(r for r in recall.search(db, RecallRequest(
-        user_id=alice.id, query="pottery class 7 pm annex", purpose="explicit_search", now=NOW,
-        kinds=("event",), intent="historical")).records if r.ref == ref)
-    passage = _nodes(_expand(db, alice, MemoryRef("item", str(c.id))))[str(ref)]
-    for record in (read, timeline, reread, searched, passage.record):
-        assert record.applicability == "no_longer_current" and "corrected it later" in record.lifecycle
-    assert "no longer current" in passage.status
-    item = recall.read(db, alice.id, MemoryRef("item", str(c.id))).records[0]  # without include_evidence
-    assert item.corrected and "corrected by the user since it was first noted" in recall.render(
-        recall.read(db, alice.id, MemoryRef("item", str(c.id))), now=NOW, zone="UTC")
-
-
 # --- the reader's account, checked --------------------------------------------------------------------
 
 

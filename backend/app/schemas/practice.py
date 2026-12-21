@@ -15,7 +15,7 @@ class PracticeNoteOut(BaseModel):
     surface: str
     place: str
     tool: str | None
-    kind: Literal["tool", "strategy", "thing", "talk", "person"]
+    kind: Literal["tool", "strategy", "thing"]
     status: Literal["known", "to_try"]
     source: Literal["practice", "user"]
     text: str
@@ -23,7 +23,6 @@ class PracticeNoteOut(BaseModel):
     revision: int
     pinned: bool
     basis: Literal["seen", "general"] = "seen"
-    person_id: uuid.UUID | None = None  # talk / person notes: whom it's about (the people table)
     created_at: datetime
     updated_at: datetime
 
@@ -33,11 +32,8 @@ class PracticeNoteCreate(BaseModel):
     text: str = Field(min_length=1, max_length=800)
     tool: str | None = Field(None, max_length=40)
     # strategy: free text on how to play there, read by her planner; thing: what one thing there is and does
-    # talk / person: how she is with you and what she knows of you, from her conversation reviews
-    # (services/conversation_review.py); always on surface "conversation", place = the owner's id (their row in the
-    # people table: PLAN_PEOPLE_P4.md P11; everyone's talk / person notes have place = their person id there)
-    kind: Literal["tool", "strategy", "thing", "talk", "person"] = "tool"
-    surface: Literal["phone", "conversation"] = "phone"
+    kind: Literal["tool", "strategy", "thing"] = "tool"
+    surface: Literal["phone"] = "phone"
 
 
 class PracticeNoteUpdate(BaseModel):

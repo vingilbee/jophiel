@@ -21,7 +21,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.db.models import (
-    CaptureGap, DecisionAttempt, DecisionExecution, DesktopEnvironment, DesktopSession, MemoryEvent, Observation,
+    DecisionAttempt, DecisionExecution, DesktopEnvironment, DesktopSession, MemoryEvent, Observation,
     TrajectoryChunk, TrajectoryStream,
 )
 from app.services import capture_chains, learning_capture, trajectory, trajectory_capture
@@ -330,9 +330,11 @@ def test_retention_deletion_and_access_cover_the_trajectory(db_env, capture, des
         db.commit()
         assert _count(db, TrajectoryChunk) == 0
         # The memory reset's capture scope clears what's left of her trajectory.
-        out = learning_capture.forget_user_raw(db, user.id)
+        from app.services import memory_reset
+
+        memory_reset.reset(db, user_ids=[user.id], scopes=["capture"])
         db.commit()
-        assert out["trajectory_streams"] == 1 and _count(db, TrajectoryStream) == 0
+        assert _count(db, TrajectoryStream) == 0
 
 
 def test_the_api_serves_only_the_owners_own_trajectory(db_env, capture, desktop_on, tmp_path, monkeypatch):
@@ -379,7 +381,6 @@ def test_the_api_serves_only_the_owners_own_trajectory(db_env, capture, desktop_
 # 1, 2, 5: planner, hard thought and hands on one session, reconstructed
 # --------------------------------------------------------------------------- #
 
-from app.ai.desktop.driver import ModelReply  # noqa: E402
 from app.ai.mind.hard import HardInput, HardThought, Problem  # noqa: E402
 from app.ai.mind.plan import PlanDecision, PlanStep  # noqa: E402
 from app.ai.mind.contracts import CommandResult, Scope  # noqa: E402

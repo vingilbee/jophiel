@@ -31,14 +31,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-SURFACE = "conversation"  # practice_notes.surface for every talk / person note; place = the person's entity id
 KINDS = ("talk", "person")
 NOTE_CHARS = 400
 NOTE_AIM = 250
 EVIDENCE_CHARS = 400
 NOTES_PER_KIND = {"talk": 10, "person": 20}  # hers on the owner, held by check(): past it a review merges
 PERSON_NOTES_PER_KIND = {"talk": 5, "person": 8}  # hers on anyone else, per person
-USER_NOTES_PER_KIND = 8
 WATCH_LINES = 3  # per person
 WATCH_CHARS = 200
 QUESTIONS = 3  # per review

@@ -58,10 +58,6 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class SecurityRefused(ValueError):
-    """For the owner: monitoring can't be switched for this environment."""
-
-
 # --------------------------------------------------------------------------- #
 # The owner's switch
 # --------------------------------------------------------------------------- #
@@ -626,5 +622,3 @@ def _has_records(db: Session, env: DesktopEnvironment) -> bool:
                      .limit(1)) is not None
 
 
-def as_local(moment: datetime, zone: str | None) -> datetime:
-    return moment.astimezone(zone_of(zone))

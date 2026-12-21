@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.models import (
-    ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryJob, PageLine, SemanticMemory, self_id,
+    ChatJob, ChatMessage, EpisodicMemory, MemoryJob, PageLine, self_id,
 )
 from app.db.session import SessionLocal
 from app.schemas.long_term_memory import MemoryCandidate, TurnCheck
@@ -164,8 +164,8 @@ EARLIER_MESSAGES = 6  # before the latest exchange, so "yes, always" or a repeat
 
 
 def _earlier_messages(db: Session, conversation_id: uuid.UUID, before_message_id: uuid.UUID) -> list[str]:
-    """The few messages before the extracted exchange, oldest first, as "USER: ..." lines. What was forgotten is
-    left out (services/memory_text.py): its spans are marked, a message fenced whole is skipped."""
+    """The few messages before the extracted exchange, oldest first, as "USER: ..." lines, her words as far as
+    heard (services/memory_text.py)."""
     from app.services import memory_text
 
     before = db.get(ChatMessage, before_message_id)
@@ -177,15 +177,9 @@ def _earlier_messages(db: Session, conversation_id: uuid.UUID, before_message_id
         .order_by(ChatMessage.created_at.desc())
         .limit(EARLIER_MESSAGES)
     ).all()
-    conversation = db.get(Conversation, conversation_id)
-    cuts = memory_text.memory_cuts(db, conversation.user_id, [m.id for m in rows]) if conversation else {}
     lines = []
     for message in reversed(rows):
-        text = memory_text.memory_view(message.content, message.heard_chars, message.role,
-                                         cuts.get(message.id, False))
-        if text is None:
-            continue  # the whole message is fenced
-        text = " ".join(text.split())
+        text = memory_text.heard(message.content, message.heard_chars, message.role)
         if text:
             lines.append(f"{message.role.upper()}: {text}")
     return lines
@@ -283,23 +277,6 @@ def _apply_corrections(db: Session, user_id: uuid.UUID, check: TurnCheck, shown:
             out.append(line.id)
     attachment_memory.link_reads(db, user_id, message.id, out)
     return out
-
-
-HISTORY_KEPT = 10  # earlier wordings kept on a fact
-
-
-def _keep_history(fact: SemanticMemory, *, by_message_id: uuid.UUID | None, reason: str,
-                  correction_id: uuid.UUID | None = None) -> None:
-    """Keep the wording a fact is about to lose, with where it came from (never just overwrite it)."""
-    entry = {"content": fact.content, "revision": fact.revision,
-             "source_message_id": str(fact.source_message_id) if fact.source_message_id else None,
-             "replaced_at": datetime.now(timezone.utc).isoformat(), "replaced_by_message_id":
-             str(by_message_id) if by_message_id else None, "reason": reason}
-    if correction_id is not None:
-        entry["correction_id"] = str(correction_id)
-    meta = dict(fact.metadata_ or {})
-    meta["history"] = ([*meta.get("history", []), entry])[-HISTORY_KEPT:]
-    fact.metadata_ = meta  # reassign: JSONB doesn't track in place
 
 
 def _plan_words(candidate: MemoryCandidate, user_text: str) -> str:
@@ -423,11 +400,8 @@ def process_job(db: Session, job_id: uuid.UUID) -> bool:
     try:
         turn = _turn_for_job(db, job)
         if turn is not None:
-            from app.services import memory_text
-
             user_id, (user_text, reply, message_id) = job.user_id, turn
-            cuts = memory_text.memory_cuts(db, user_id, [message_id])
-            user_text = memory_text.memory_view(user_text, None, "user", cuts.get(message_id, False)) or ""
+            user_text = user_text or ""
             earlier = _earlier_messages(db, job.conversation_id, message_id)
             lines = _correctable(db, user_id, user_text) if user_text.strip() else []
             if lines:  # with nothing written down there's nothing to correct

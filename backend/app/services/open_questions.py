@@ -217,13 +217,10 @@ def _questions(db: Session, user_id: uuid.UUID, statuses: tuple[str, ...],
 
 
 def _readable(db: Session, user_id: uuid.UUID, message: ChatMessage) -> str | None:
-    """A message as memory may read it: her words only as far as they were heard, forgotten spans removed (None
-    when the whole message is forgotten)."""
+    """A message as memory may read it: her words only as far as they were heard."""
     from app.services import memory_text
 
-    cuts = memory_text.memory_cuts(db, user_id, [message.id])
-    return memory_text.memory_view(message.content or "", message.heard_chars, message.role,
-                                     cuts.get(message.id, False))
+    return memory_text.memory_view(message.content or "", message.heard_chars, message.role)
 
 
 def process(db: Session, claimed: tuple[int, int], *, judge: Callable[[dict], Reading] | None = None) -> str:

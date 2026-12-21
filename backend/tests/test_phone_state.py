@@ -1,9 +1,8 @@
 """Her phone as a source (services/phone_state.py, services/mind_phone.py): the store, what counts as news, the
 tick rules for a source that sits unchanged for hours, and where her phone thoughts go. Fake Redis, no database,
 no network."""
-import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 

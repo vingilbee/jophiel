@@ -284,6 +284,11 @@ the old facts, notes and fixers' tables stay until a later step drops them. "For
 watch lines, her open and waiting questions and how she describes someone (`memory_entities.relation`, owner only;
 never who a person simply is); a memory is covered when it could bring the thing back up, and a mixed memory goes
 whole (the owner's decision). A let-go question is dropped before `thought_memory` keeps it.
+The old memory is gone (2026-12-20, step 2's end): migration `a2c6e8f1d4b7` (not reversible) drops `semantic_memories`,
+the fixers' and the old forgetting's tables, every `fact_id`, `working_items.premise_conflict_id` / `checked_facts` and
+the talk / person practice notes (`practice_notes` is tool / strategy / thing only). Their modules went too
+(`memory_corrections`, `memory_reconcile`, `memory_dependencies`, `memory_conflicts`, `memory_upkeep`, `memory_forget`):
+older sections above that name any of these are history.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -325,7 +330,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   LogDrawer (watch log / signals / errors), TraceView (a turn or decision through every part),
                        #   GoalCard (her hands' goal + plan), log.tsx + format.ts (timeline pieces), anatomy, shapes,
                        #   icons, LearningDetails = what the Learning page was)
-    /pages             # route-level pages: LandingPage, LoginPage, DashboardPage (voice), ChatPage, PredictPage, IntegrationsPage,
+    /pages             # route-level pages: LandingPage, LoginPage, HousePage (/dashboard), ChatPage, PredictPage, IntegrationsPage,
                        #   SystemPage (owner only: her parts as a live field; replaced LearningPage, /learning redirects)
     /audio             # mic capture worklet client, PCM playback, VAD, wake word
     /senses            # the eye: screen.ts (getDisplayMedia + sampling) + screen.worker.ts (diff/encode)
@@ -483,9 +488,6 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   GET /api/memory/recall inspects it;
                        #   recall_expand.py + recall_history.py: source-backed history, evidence links followed
                        #   to the user's words across contexts, rebuilt and checked;
-                       #   memory_corrections.py: a user's correction reaching every current fact and working item
-                       #   it affects; memory_conflicts.py: a message that disagrees with a fact, kept unresolved
-                       #   and handed to her mind;
                        #   memory_reset.py: wipe user memory for tests, `uv run python scripts/reset_memory.py`;
                        #   learning_capture.py: what each learner was given and produced, and what executed (background
                        #   writer, gaps; planner and hard thoughts too); trajectory_capture.py + trajectory.py: her
@@ -497,7 +499,6 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   attachment_memory.py: facts learned while she read a file linked to her reads of it
                        #   (shown as file + pages when read back; a deleted file is said to be, never an error);
                        #   memory_directory.py: her rundown by area (what_i_know), built when read;
-                       #   memory_upkeep.py: duplicate facts merged on the memory worker;
                        #   look_back.py + chat_look_back.py: looking back on a chat (one claim, two steps: memory_writer.py
                        #   what happened, conversation_review.py what she understands now);
                        #   her_life.py: her own life (her sessions as episodes about her, her recent days per turn);
@@ -680,7 +681,7 @@ Each line is the rule you need while coding. The detail lives in the module docs
   keeps going); her mind judges progress and the cause, and a look back that finds no progress asks her planner to rethink.
 
 **Memory** (`services/memory_manager.py`, `services/recall*.py`, `services/memory_*.py`)
-- Working memory (contexts, items, events, evidence), observation, shared recall, source-backed history, corrections, conflicts, forgetting, claims/entities/time, dependencies, transcript search and upkeep.
+- Working memory (contexts, items, events, evidence), observation, shared recall, source-backed history, people's pages (`services/pages.py`), letting go, entities/time and transcript search.
 - Invariants: memory never picks a side in a conflict; a failed or partial search is never reported as `no_match`; observations are immutable; evidence links cascade, memories don't.
 
 **Wakes and delivery** (`services/coordinator.py`, `services/autonomous_speech.py`)
