@@ -18,16 +18,16 @@ from app.ai.context import AgentRuntimeContext
 from app.ai.recall.contracts import MemoryRef, RecallInvalid, RecallRequest, TimeRange
 from app.ai.tools.memory import recall as recall_tools
 from app.db.models import (
-    ChatMessage, DesktopSession, MemoryContext, MemoryEvent, MemoryEventEmbedding, MemoryManagerState,
-    RecallReceipt, RecallReference, SemanticMemory, User, WorkingItem,
+    MemoryContext, MemoryEvent, MemoryEventEmbedding, RecallReceipt, RecallReference, User, WorkingItem,
 )
 from app.services import (
-    chat as chat_service, desktop_sessions, game_experience, memory_manager, memory_reset, mind, observation,
+    chat as chat_service, desktop_sessions, game_experience, memory_manager, memory_reset, observation,
     observation_memory, recall, recall_embeddings, recall_references,
 )
 from tests.db_support import database  # noqa: F401  (fixture)
 from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture)
 from tests.test_desktop_sessions import _user, alice, bob, db  # noqa: F401  (fixtures)
+from tests.db_support import fact_line
 from tests.test_observation import PACK, _fail, _pack_session, _tick, _world
 
 
@@ -166,7 +166,7 @@ def test_nothing_found_is_no_match_and_failures_are_partial_or_failed(db, alice,
     req = RecallRequest(user_id=alice.id, query="Did we build a castle?", purpose="reply",
                         now=datetime.now(timezone.utc))
     result = recall.search(db, req)
-    assert result.status == "no_match" and set(result.searched_kinds) == {"fact", "episode", "event", "item"}
+    assert result.status == "no_match" and set(result.searched_kinds) == {"line", "episode", "event", "item"}
     assert "found nothing that matches" in recall.render(result, now=req.now, zone=None)
 
     def broken(*_):
@@ -177,7 +177,7 @@ def test_nothing_found_is_no_match_and_failures_are_partial_or_failed(db, alice,
                                               purpose="reply", now=req.now))
     assert partial.status == "partial" and partial.errors == ["event_unavailable"]
     assert "incomplete" in recall.status_line(partial)
-    for name in ("_items", "_facts", "_episodes"):
+    for name in ("_items", "_lines", "_episodes"):
         monkeypatch.setattr(recall, name, broken)
     failed = recall.search(db, req)
     assert failed.status == "failed" and "FAILED" in recall.status_line(failed)
@@ -192,7 +192,7 @@ def test_nothing_found_is_no_match_and_failures_are_partial_or_failed(db, alice,
 def test_events_are_found_before_embeddings_and_stale_embeddings_are_discarded(db, alice, monkeypatch):
     _, world, events = _played(db, alice, end=False)
     monkeypatch.setattr(recall, "embed", lambda text: (_ for _ in ()).throw(RuntimeError("embeddings down")))
-    db.add(SemanticMemory(user_id=alice.id, kind="fact", normalized_key="fact:pets", content="has a cat",
+    db.add(fact_line(user_id=alice.id, kind="fact", normalized_key="fact:pets", content="has a cat",
                           embedding=[1.0, 0.0], importance=0.5, confidence=1.0, status="active"))
     db.commit()
     result = recall.search(db, RecallRequest(user_id=alice.id, query="what happened in minecraft",
@@ -296,18 +296,16 @@ def test_a_memory_changed_or_removed_after_an_answer_is_read_fresh_and_never_res
     receipt = db.scalar(select(RecallReceipt).where(RecallReceipt.id == receipt_id))
     assert receipt.counts["supplied"] == len(turn.supplied)  # the count outlives the deleted memory
 
-    db.add_all([SemanticMemory(user_id=alice.id, kind="preference", normalized_key="preference:drink",
-                               content="likes coffee", importance=0.5, confidence=1.0, status="superseded"),
-                SemanticMemory(user_id=alice.id, kind="preference", normalized_key="preference:drink2",
-                               content="likes tea now", importance=0.5, confidence=1.0, status="active")])
+    db.add(fact_line(user_id=alice.id, kind="preference", normalized_key="preference:drink", content="likes tea now",
+                     history=[{"content": "likes coffee", "revision": 1, "reason": "said"}]))
     db.commit()
     now = datetime.now(timezone.utc)
     current = recall.search(db, RecallRequest(user_id=alice.id, query="likes coffee tea", purpose="reply", now=now))
-    assert [r.content for r in current.records if r.ref.kind == "fact"] == ["likes tea now"]
+    assert [r.content for r in current.records if r.ref.kind == "line"] == ["likes tea now"]
     past = recall.search(db, RecallRequest(user_id=alice.id, query="likes coffee tea", purpose="explicit_search",
                                            now=now, intent="historical"))
-    old = next(r for r in past.records if r.content == "likes coffee")
-    assert old.applicability == "no_longer_current" and "no longer current" in recall.render(past, now=now, zone=None)
+    assert [r.content for r in past.records if r.ref.kind == "line"] == ["likes tea now"]
+    assert 'it said before: "likes coffee"' in recall.render(past, now=now, zone=None)
 
 
 # --- 11: time ------------------------------------------------------------------------------------------
@@ -493,7 +491,7 @@ def test_the_old_block_comes_from_the_same_ranking(db, alice, on, monkeypatch):
     from app.services import long_term_memory
 
     monkeypatch.setattr(long_term_memory, "SessionLocal", lambda: db.__class__(bind=db.get_bind()))
-    db.add(SemanticMemory(user_id=alice.id, kind="preference", normalized_key="preference:tone",
+    db.add(fact_line(user_id=alice.id, kind="preference", normalized_key="preference:tone",
                           content="prefers short answers", importance=0.9, confidence=1.0, status="active"))
     db.commit()
     assert long_term_memory.retrieve_for_prompt(alice.id, "how was your day?") == "- [preference] prefers short answers"

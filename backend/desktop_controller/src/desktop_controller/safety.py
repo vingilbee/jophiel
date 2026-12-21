@@ -67,10 +67,6 @@ def blocked_combination(keys: Iterable[str]) -> frozenset[str] | None:
     return None
 
 
-def is_mouse_button(key: str) -> bool:
-    return key in MOUSE_BUTTONS
-
-
 # Hard ceilings that every profile's limits must stay under.
 GLOBAL_MAX_VALID_FOR_MS = 5_000
 GLOBAL_MAX_UNTIL_MS = 15_000

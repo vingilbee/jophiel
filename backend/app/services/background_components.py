@@ -3,7 +3,7 @@ notification/recovery source.
 
 Memory maintenance retains its existing rule engine. Observation preparation has no production
 transformer: its input contract and scheduler are implemented, and work settles as blocked.
-The contracts are here (pure dataclasses): ``AdapterPolicy``, ``PreparationInput``, ``PreparationResult``.
+The contracts are here (pure dataclasses): ``PreparationInput``, ``PreparationResult``.
 """
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import uuid
 import time
 from dataclasses import asdict, dataclass
 from datetime import timedelta
-from typing import Protocol
 
 from sqlalchemy import select, func, exists
 from sqlalchemy.dialects.postgresql import insert
@@ -20,34 +19,6 @@ from app.core.config import get_settings
 from app.db.models import (CoordinatorWork, MemoryManagerState, Observation, ObservationProcessing,
                            ChatMessage)
 from app.db.session import SessionLocal
-
-
-
-@dataclass(frozen=True)
-class AdapterPolicy:
-    component: str
-    event_types: tuple[str, ...]
-    input_versions: tuple[str, ...]
-    scope: str
-    concurrency_key: str
-    timeout_seconds: int
-    max_attempts: int
-    result_type: str
-    cadence_seconds: float | None = None
-
-
-POLICIES = {
-    "mind": AdapterPolicy("mind", ("thinking_requested",), ("evidence", "conversation"),
-                          "conversation/activity", "mind:user", 180, 3, "private_thought"),
-    "recall": AdapterPolicy("recall", ("recall_requested",), ("evidence",),
-                            "conversation", "recall:user", 180, 3, "memory_result"),
-    "wake": AdapterPolicy("wake", ("reconsideration_due",), (), "conversation", "wake:user", 180, 3, "wake"),
-    "memory": AdapterPolicy("memory", ("source_report", "maintenance_due"), ("due", "receipt"),
-                            "user", "memory:user", 180, 3, "maintenance_receipt", 1),
-    "observation": AdapterPolicy("observation", ("exchange_settled", "experience", "delivery_changed"),
-                                 ("source", "delivery"), "conversation/activity", "observation:user",
-                                 180, 3, "learning_preparation"),
-}
 
 
 @dataclass(frozen=True)
@@ -71,10 +42,6 @@ class PreparationResult:
     coverage: tuple[str, ...] = ()
     unavailable: str | None = None
     schema_version: int = 1
-
-
-class PreparationAdapter(Protocol):
-    def __call__(self, evidence: PreparationInput) -> PreparationResult: ...
 
 
 PREPARATION_CONSUMER = "preparation"
@@ -228,23 +195,6 @@ def source_current(db, work):
         message = db.get(ChatMessage, source.message_id)
         return message is not None and work.input_versions["delivery"] == f"{message.status}:{message.heard_chars}"
     return True
-
-
-def memory_changed(db, user_id, correction_id, event_id, refs):
-    """Publish a correction's version change in its owner's transaction, without interpreting it."""
-    from app.services import coordinator, memory_manager, background_wake, recall
-    db.flush()
-    versions = {}
-    for ref in refs[:32]:
-        result = recall.read(db, user_id, ref)
-        if result.records:
-            versions[ref] = coordinator.evidence_version(result.records[0])
-    current = memory_manager.state(db, user_id, lock=True)
-    current.revision += 1
-    current.last_event_id = event_id
-    current.last_decision = {"decision": "invalidated", "source": f"correction:{correction_id}",
-                             "changed_refs": list(versions)}
-    background_wake.mark(db)
 
 
 def prune_receipts():

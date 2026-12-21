@@ -21,7 +21,7 @@ from app.ai.recall.contracts import MemoryRef, RecallRequest
 from app.ai.recall.history import ReaderAnswer
 from app.ai.tools.memory import recall as recall_tools
 from app.db.models import (
-    ChatMessage, MemoryEvent, MemoryEvidence, RecallReconstruction, RecallReconstructionSource, SemanticMemory,
+    ChatMessage, MemoryEvent, MemoryEvidence, RecallReconstruction, RecallReconstructionSource, PageLine,
     WorkingItem,
 )
 from app.services import (
@@ -29,6 +29,7 @@ from app.services import (
 )
 from app.services.memory_manager import Source
 from tests.db_support import database  # noqa: F401  (fixture)
+from tests.db_support import fact_line
 from tests.test_desktop_sessions import _user, alice, bob, db  # noqa: F401  (fixtures)
 
 NOW = datetime.now(timezone.utc)
@@ -78,7 +79,7 @@ def _pottery(db, user):
                            source=Source("message", m3.id))
     c = memory_manager.set_goal(db, user.id, "Remember the pottery class meets Tuesdays at 7 pm in the annex",
                                 source=Source("message", m3.id))
-    fact = SemanticMemory(user_id=user.id, kind="routine", normalized_key="routine:pottery_class",
+    fact = fact_line(user_id=user.id, kind="fact", normalized_key="routine:pottery_class",
                           content="The user's pottery class meets Tuesdays at 7 pm in the annex.",
                           source_message_id=m3.id, source_conversation_id=conversation.id)
     db.add(fact)
@@ -138,8 +139,8 @@ def _snapshot(db, user):
     db.expire_all()
     items = {i.id: (i.status, i.revision, i.text, i.closed_at) for i in
              db.scalars(select(WorkingItem).where(WorkingItem.user_id == user.id))}
-    facts = {f.id: (f.status, f.revision, f.content, f.access_count) for f in
-             db.scalars(select(SemanticMemory).where(SemanticMemory.user_id == user.id))}
+    facts = {f.id: (f.status, f.revision, f.content, f.updated_at) for f in
+             db.scalars(select(PageLine).where(PageLine.user_id == user.id))}
     counts = [db.scalar(select(func.count()).select_from(model).where(model.user_id == user.id))
               for model in (MemoryEvent, MemoryEvidence)]
     return items, facts, counts
@@ -158,7 +159,7 @@ def test_from_the_current_plan_the_links_reach_every_earlier_one_across_contexts
         assert f"item:{lab[key].id}" in found
     assert found[f"item:{lab['a'].id}"].context_label == lab["general"].label
     assert found[f"item:{lab['c'].id}"].context_label == "Pottery class"
-    assert f"fact:{lab['fact'].id}" in found  # the fact written from the last update
+    assert f"line:{lab['fact'].id}" in found  # the fact written from the last update
     assert expansion.stop == "exhausted" and not expansion.truncated
     # Who said it: the user's words are theirs, word for word; memories are records.
     assert found[f"message:{lab['m1'].id}"].speaker == "user" and found[f"message:{lab['m1'].id}"].text == FIRST
@@ -173,29 +174,28 @@ def test_from_the_current_plan_the_links_reach_every_earlier_one_across_contexts
 
 def test_starting_from_a_fact_reaches_the_same_history(db, alice):
     lab = _pottery(db, alice)
-    found = _nodes(_expand(db, alice, MemoryRef("fact", str(lab["fact"].id))))
+    found = _nodes(_expand(db, alice, MemoryRef("line", str(lab["fact"].id))))
     assert {f"message:{lab[k].id}" for k in ("m1", "m2", "m3")} <= set(found)
 
 
 def test_a_fact_is_reached_through_the_messages_in_its_kept_history(db, alice):
     lab = _pottery(db, alice)
-    fact = db.get(SemanticMemory, lab["fact"].id)
-    fact.source_message_id = None  # only its history knows where it came from
-    fact.metadata_ = {"history": [{"content": "The user's pottery class meets Tuesdays at 4 pm.", "revision": 1,
-                                   "source_message_id": str(lab["m2"].id), "reason": "restated",
-                                   "replaced_by_message_id": str(lab["m3"].id)}]}
+    fact = db.get(PageLine, lab["fact"].id)
+    fact.sources = []  # only its history knows where it came from
+    fact.history = [{"content": "The user's pottery class meets Tuesdays at 4 pm.", "revision": 1,
+                     "sources": [{"app": str(lab["m2"].id)}], "reason": "restated"}]
     db.commit()
     found = _nodes(_expand(db, alice, MemoryRef("item", str(lab["b"].id)), budget=recall_expand.Budget(max_depth=2)))
-    assert f"fact:{fact.id}" in found  # item b -> its message m2 -> the fact whose history cites m2
+    assert f"line:{fact.id}" in found  # item b -> its message m2 -> the fact whose history cites m2
     assert 'earlier wording, replaced (restated): "The user\'s pottery class meets Tuesdays at 4 pm."' in \
-        found[f"fact:{fact.id}"].text
+        found[f"line:{fact.id}"].text
 
 
 def test_another_users_rows_never_become_passages_even_through_a_forged_link(db, alice, bob):
     lab = _pottery(db, alice)
     theirs = chat_service.get_or_create_conversation(db, user_id=bob.id, conversation_id=None)
     secret = _say(db, theirs, "Bob's secret: my pottery class is at 9 pm.")
-    db.add(SemanticMemory(user_id=bob.id, kind="routine", normalized_key="routine:pottery", content="Bob: 9 pm",
+    db.add(fact_line(user_id=bob.id, kind="fact", normalized_key="routine:pottery", content="Bob: 9 pm",
                           source_message_id=lab["m3"].id))  # Bob's fact claiming Alice's message
     # A link that memory_manager.link would refuse, written straight to the table.
     db.execute(insert(MemoryEvidence).values(user_id=alice.id, item_id=lab["c"].id, role="origin", message_id=secret.id))
@@ -227,7 +227,7 @@ def test_budgets_cut_visibly_and_never_read_as_no_history(db, alice):
 def test_links_that_loop_are_visited_once(db, alice):
     lab = _pottery(db, alice)
     expansion = _expand(db, alice, MemoryRef("item", str(lab["c"].id)), MemoryRef("item", str(lab["a"].id)),
-                        MemoryRef("fact", str(lab["fact"].id)))
+                        MemoryRef("line", str(lab["fact"].id)))
     nodes = [str(p.node) for p in expansion.passages]
     assert len(nodes) == len(set(nodes)) == expansion.visited
 
@@ -265,38 +265,13 @@ def test_an_explicit_scope_marks_what_lies_outside_it(db, alice):
     assert found[f"item:{lab['c'].id}"].in_scope is True
     assert found[f"item:{lab['a'].id}"].in_scope is False  # history from General, outside the asked scope
     assert found[f"message:{lab['m1'].id}"].in_scope is None
-    assert all(s.ref.kind in ("fact", "episode") or s.context_id == lab["pottery"].id
+    assert all(s.ref.kind in ("line", "episode") or s.context_id == lab["pottery"].id
                for s in recall.search(db, RecallRequest(
                    user_id=alice.id, query="pottery class time", purpose="explicit_search", now=NOW,
                    context_ids=(lab["pottery"].id,), intent="historical")).records)
 
 
 # --- one lifecycle on every read path -----------------------------------------------------------------
-
-
-def test_correction_labels_agree_on_search_read_timeline_rereads_and_history(db, alice):
-    lab = _pottery(db, alice)
-    c = db.get(WorkingItem, lab["c"].id)
-    added = db.scalar(select(MemoryEvent).where(MemoryEvent.item_id == c.id, MemoryEvent.kind == "item_added"))
-    fix = _say(db, lab["conversation"], "Correction: it's the east annex, not the annex.")
-    memory_manager.revise_item(db, alice.id, c, field="text", replaced="in the annex", replacement="in the east annex",
-                               source=Source("message", fix.id), dedupe_key=f"fix:{fix.id}")
-    db.commit()
-    ref = MemoryRef("event", str(added.id))
-    read = recall.read(db, alice.id, ref).records[0]
-    timeline = next(r for r in recall.timeline(db, alice.id, lab["pottery"].id).records if r.ref == ref)
-    reread = next(r for r in recall.search(db, RecallRequest(user_id=alice.id, query="anything", purpose="reply",
-                                                             now=NOW, prior_refs=(ref,))).records if r.ref == ref)
-    searched = next(r for r in recall.search(db, RecallRequest(
-        user_id=alice.id, query="pottery class 7 pm annex", purpose="explicit_search", now=NOW,
-        kinds=("event",), intent="historical")).records if r.ref == ref)
-    passage = _nodes(_expand(db, alice, MemoryRef("item", str(c.id))))[str(ref)]
-    for record in (read, timeline, reread, searched, passage.record):
-        assert record.applicability == "no_longer_current" and "corrected it later" in record.lifecycle
-    assert "no longer current" in passage.status
-    item = recall.read(db, alice.id, MemoryRef("item", str(c.id))).records[0]  # without include_evidence
-    assert item.corrected and "corrected by the user since it was first noted" in recall.render(
-        recall.read(db, alice.id, MemoryRef("item", str(c.id))), now=NOW, zone="UTC")
 
 
 # --- the reader's account, checked --------------------------------------------------------------------

@@ -15,7 +15,7 @@ from datetime import timedelta
 import pytest
 
 from app.ai.context import GameEvent
-from app.ai.desktop.driver import DriverModelError, ModelReply
+from app.ai.desktop.driver import DriverModelError
 from app.ai.desktop.pack_client import PackError
 from app.ai.desktop.practice import (CRITIC_SCHEMA, WRITER_SCHEMA, PracticeDeps, PracticeRun, counted_facts,
                                      writer_prompt)

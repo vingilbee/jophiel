@@ -15,7 +15,7 @@ import { startScreenSense, type ScreenSense } from '../senses/screen'
  * seconds and a stale screen is worse than a missing one.
  */
 
-export type EyeStatus = 'closed' | 'opening' | 'open'
+type EyeStatus = 'closed' | 'opening' | 'open'
 
 export interface ScreenSenseState {
   status: EyeStatus

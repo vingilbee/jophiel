@@ -38,7 +38,7 @@ type ServerEvent =
   | { type: 'stopped' | 'done'; turn_id?: string; status?: ChatTurnStatus }
 
 // 'silent': her decision was to say nothing this turn (no assistant message was stored).
-export type ChatTurnStatus = 'completed' | 'partial' | 'cancelled' | 'failed' | 'silent'
+type ChatTurnStatus = 'completed' | 'partial' | 'cancelled' | 'failed' | 'silent'
 
 /**
  * The server's decision on a held interruption: carry on with the paused
@@ -47,7 +47,7 @@ export type ChatTurnStatus = 'completed' | 'partial' | 'cancelled' | 'failed' | 
 export type BargeAction = 'resume' | 'stop' | 'turn'
 
 /** Browser-side timing stages of a voice turn (see backend voice_latency). */
-export type VoiceLatencyStage =
+type VoiceLatencyStage =
   | 'speech_last_active'
   | 'vad_endpoint'
   | 'voice_end_sent'

@@ -5,8 +5,9 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from app.db.models import DecisionAttempt, DecisionExecution, MindThought, SemanticMemory
+from app.db.models import DecisionAttempt, DecisionExecution, MindThought
 from app.services import system_parts
+from tests.db_support import fact_line
 from tests.db_support import create_user, database, db_env  # noqa: F401  (fixtures)
 
 def test_every_feed_reads_an_empty_history(db_env):
@@ -27,8 +28,9 @@ def test_watch_log_holds_her_thoughts_memory_and_hands_runs_newest_first(db_env)
         db.add(MindThought(user_id=user.id, level="hard", text="The cave is too dark to mine safely.",
                            thinking="I keep dying near the lava.", conclusion_kind="decision",
                            created_at=now - timedelta(seconds=30)))
-        db.add(SemanticMemory(user_id=user.id, kind="preference", normalized_key="likes:tea",
-                              content="Likes green tea.", created_at=now - timedelta(seconds=20)))
+        db.add(fact_line(user_id=user.id, kind="preference", normalized_key="likes:tea",
+                              content="Likes green tea.", created_at=now - timedelta(seconds=20),
+                         updated_at=now - timedelta(seconds=20)))
         db.add(DecisionAttempt(id=attempt, user_id=user.id, learner="hands", trigger="step", status="ok",
                                input={"plan": {"step": {"do": "mine coal"}}},
                                output={"output": {"status": "working", "note": "coal is right there"},

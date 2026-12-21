@@ -1,6 +1,6 @@
 """Memory per person, phase 2 (PLAN_PEOPLE_P2.md): a speaker on every message, memories keyed by person with who told
-her, the stretch writer keeping her memories since the switch (app/ai/memory_writer.py, services/memory_writer.py), the phone trail waiting for
-it, erasing a person, and the migration. Real PostgreSQL and Redis (``TEST_DATABASE_URL``, ``TEST_REDIS_URL``);
+her, the stretch writer keeping her memories since the switch (app/ai/memory_writer.py, services/memory_writer.py), a chat on the
+phone, erasing a person, and the migration. Real PostgreSQL and Redis (``TEST_DATABASE_URL``, ``TEST_REDIS_URL``);
 scripted models."""
 from __future__ import annotations
 
@@ -14,18 +14,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, select, text, update
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
 
 from app.ai import memory_writer as W
 from app.db.models import (
-    ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryCorrection, MemoryEntity, MemoryLetGoRequest,
-    MemoryWrite, SemanticMemory, User, WorkingItem,
+    ChatJob, ChatMessage, Conversation, EpisodicMemory, MemoryEntity, MemoryLetGoRequest,
+    MemoryWrite, PageLine, User, WorkingItem,
 )
 from app.schemas.long_term_memory import TimeReading
-from app.services import conversation_review, memory_writer, people, phone_review
-from tests.db_support import database, db_env  # noqa: F401
+from app.services import memory_writer, pages, people, phone_review
+from tests.db_support import fact_line, database, db_env  # noqa: F401
+from tests.look_back_support import write_once
 
 NOW = datetime(2026, 12, 5, 18, tzinfo=timezone.utc)
 
@@ -69,9 +69,8 @@ def _say(db, conversation: Conversation, role: str, content: str, at: datetime, 
     return message
 
 
-def _fact(db, user: User, content: str, *, key: str | None = None, **kw) -> SemanticMemory:
-    fact = SemanticMemory(user_id=user.id, kind="fact", content=content, normalized_key=key or uuid.uuid4().hex,
-                          importance=0.5, confidence=1.0, status="active", **kw)
+def _fact(db, user: User, content: str, *, key: str | None = None, **kw) -> PageLine:
+    fact = fact_line(user_id=user.id, kind="fact", content=content, normalized_key=key or uuid.uuid4().hex, **kw)
     db.add(fact)
     db.flush()
     return fact
@@ -182,11 +181,14 @@ def test_her_own_promises_are_her_minds_and_conflicts_need_two_messages():
     writing = W.Writing(
         memories=[_memory(kind="plan", whose="yours", key="plan:send_link", content="I'll send Vincent the link.",
                           about="user")],
-        conflicts=[W.Disagreement(about="h1", refs=["m1", "m2"], stated="Lisbon, then Porto"),
-                   W.Disagreement(about="h1", refs=["m2"], stated="Porto")])
+        conflicts=[W.Disagreement(about="h1", key="place:home", sides=[
+                       W.Side(who="user", says="she lives in Lisbon", refs=["m1"]),
+                       W.Side(who="user", says="she lives in Porto", refs=["m2"])]),
+                   W.Disagreement(about="h1", key="place:work", sides=[
+                       W.Side(who="user", says="she works in Porto", refs=["m2"])])])
     checked = W.check(writing, stretch)
     assert checked.kept == [] and "promise of hers" in checked.dropped[0]
-    assert [c["refs"] for c in checked.conflicts] == [["m1", "m2"]]
+    assert [[s["said_in"] for s in c["sides"]] for c in checked.conflicts] == [["m1", "m2"]]
 
 
 def test_a_let_go_request_must_be_in_the_askers_own_words():
@@ -227,7 +229,7 @@ def test_a_user_message_names_the_owner_as_its_speaker_and_hers_no_one(database)
 
 
 def test_memories_say_who_told_her_and_keys_are_per_person(database) -> None:
-    from app.services import long_term_memory
+    from app.services import pages
 
     with database() as db:
         user = _user(db)
@@ -240,18 +242,14 @@ def test_memories_say_who_told_her_and_keys_are_per_person(database) -> None:
         a = _fact(db, user, "Theo's mom lives in Lyon.", key="relationship:mom_location", entity_id=theo.id)
         b = _fact(db, user, "Maya's mom lives in Toronto.", key="relationship:mom_location", entity_id=maya.id)
         assert a.basis == b.basis == "told"
-        assert long_term_memory.by_key(db, user.id, "relationship:mom_location", maya.id).id == b.id
-        assert long_term_memory.by_key(db, user.id, "relationship:mom_location", None).id == own.id
+        assert pages.find(db, user.id, maya.id, "relationship:mom_location").id == b.id
+        assert pages.find(db, user.id, user.id, "relationship:mom_location").id == own.id
         game = EpisodicMemory(user_id=user.id, summary="We built a house.", context={"source": "game"})
         told = EpisodicMemory(user_id=user.id, summary="Theo's trip.", entity_id=theo.id, source_message_ids=[str(said.id)])
         db.add_all([game, told])
         db.flush()
         assert (game.entity_id, game.basis, game.told_by_entity_id) == (user.id, "saw", None)
         assert (told.basis, told.told_by_entity_id, told.sources) == ("told", user.id, [{"app": str(said.id)}])
-        db.add(SemanticMemory(user_id=user.id, kind="fact", content="again", normalized_key="relationship:mom_location",
-                              entity_id=maya.id, importance=0.5, confidence=1.0, status="active"))
-        with pytest.raises(IntegrityError):
-            db.flush()
 
 
 def test_how_she_knows_someone_is_read_from_what_points_at_them(database) -> None:
@@ -297,14 +295,10 @@ def _scripted(writing: W.Writing | Exception, seen: dict | None = None):
     return model
 
 
-def _due_all(db, now):
-    return memory_writer.due_app(db, now)
-
-
 def test_the_writer_keeps_a_quiet_stretch_about_its_people(database, _trace) -> None:
     with database() as db:
         user, conversation, maya, theo = _theo_and_maya(db)
-        facts_before = db.scalar(select(text("count(*)")).select_from(SemanticMemory))
+        facts_before = db.scalar(select(text("count(*)")).select_from(PageLine))
     seen: dict = {}
     writing = W.Writing(memories=[
         _memory(about="h1", refs=["m1", "m3"], content="Maya's mom lives in Toronto.", value="Toronto",
@@ -312,9 +306,9 @@ def test_the_writer_keeps_a_quiet_stretch_about_its_people(database, _trace) -> 
         _memory(about="h1", refs=["m3"], kind="plan", key="plan:pottery", content="Maya has pottery on Thursdays.",
                 time=TimeReading(words="thursdays at 7pm", precision="repeating", repeats="weekly", weekdays=["thu"],
                                  local_time="19:00"), words="pottery class thursdays at 7pm")])
-    assert memory_writer.run_once(now=NOW + timedelta(minutes=2), model=_scripted(writing, seen)) is False  # not quiet
+    assert write_once(now=NOW + timedelta(minutes=2), model=_scripted(writing, seen)) is False  # not quiet
     later = NOW + timedelta(hours=1)
-    assert memory_writer.run_once(now=later, model=_scripted(writing, seen)) is True
+    assert write_once(now=later, model=_scripted(writing, seen)) is True
     text_ = seen["texts"][0]
     assert "h1 = their friend Maya (you've only heard of them)" in text_ and seen["phone"] is False
     assert "Theo" not in text_  # per person: only the people of this stretch
@@ -331,75 +325,19 @@ def test_the_writer_keeps_a_quiet_stretch_about_its_people(database, _trace) -> 
     assert plan["words"] == "pottery class thursdays at 7pm" and plan["time"]["time_precision"] == "repeating"
     with database() as db:
         row = db.scalar(select(MemoryWrite).where(MemoryWrite.conversation_id == conversation.id))
-        assert (row.status, row.from_sequence, row.through_sequence, row.result["memories"]) == ("written", 1, 3, 2)
-        assert row.result["kept"]["facts"] == 1 and row.result["kept"]["plans"] == 1
+        assert (row.status, row.from_sequence, row.through_sequence) == ("written", 1, 3)
+        result = row.steps["happened"]["result"]
+        assert (result["memories"], result["kept"]["lines"], result["kept"]["plans"]) == (2, 1, 1)
         # Kept: about Maya, told by the user, citing both messages; the plan as a working item with her in it.
-        assert db.scalar(select(text("count(*)")).select_from(SemanticMemory)) == facts_before + 1
-        fact = db.scalar(select(SemanticMemory).where(SemanticMemory.content == "Maya's mom lives in Toronto."))
+        assert db.scalar(select(text("count(*)")).select_from(PageLine)) == facts_before + 1
+        fact = db.scalar(select(PageLine).where(PageLine.content == "Maya's mom lives in Toronto."))
         assert (fact.entity_id, fact.told_by_entity_id, fact.basis) == (maya.id, user.id, "told")
         assert len(fact.sources) == 2 and all("app" in s_ for s_ in fact.sources)
-        theirs = db.scalar(select(SemanticMemory).where(SemanticMemory.entity_id == theo.id))
+        theirs = db.scalar(select(PageLine).where(PageLine.entity_id == theo.id))
         assert theirs.content == "Theo's mom lives in Lyon."  # the same key, another person: untouched
         [plan] = db.scalars(select(WorkingItem).where(WorkingItem.kind == "plan")).all()
         assert plan.user_words == "pottery class thursdays at 7pm"
-    assert memory_writer.run_once(now=later, model=_scripted(writing)) is False  # nothing new
-
-
-def test_a_stretch_only_she_spoke_in_is_claimed_as_nothing(database, _trace) -> None:
-    with database() as db:
-        user = _user(db)
-        conversation = _conversation(db, user)
-        _say(db, conversation, "assistant", "Thinking of you.", NOW)
-        db.commit()
-    model = _scripted(RuntimeError("never called"))
-    assert memory_writer.run_once(now=NOW + timedelta(hours=1), model=model)
-    with database() as db:
-        assert db.scalar(select(MemoryWrite.status)) == "nothing"
-
-
-def test_a_failed_write_is_retried_then_failed_and_shown(database, _trace, monkeypatch) -> None:
-    from app.services import system_parts
-
-    with database() as db:
-        user, conversation, *_ = _theo_and_maya(db)
-    later = NOW + timedelta(hours=1)
-    assert memory_writer.run_once(now=later, model=_scripted(RuntimeError("model down")))
-    with database() as db:
-        row = db.scalar(select(MemoryWrite))
-        assert (row.status, row.attempts, "model down" in row.last_error) == ("pending", 1, True)
-        retry_at = row.next_attempt_at
-    assert memory_writer.run_once(now=later, model=_scripted(W.Writing())) is False  # waits for its backoff
-    assert memory_writer.run_once(now=retry_at, model=_scripted(W.Writing())) is True
-    with database() as db:
-        assert db.scalar(select(MemoryWrite.status)) == "written"
-    # A stretch that keeps failing ends failed, with its error, on the System page.
-    with database() as db:
-        _say(db, conversation, "user", "one more thing", later + timedelta(minutes=1))
-        db.commit()
-    at = later + timedelta(hours=2)
-    for _ in range(memory_writer.MAX_ATTEMPTS):
-        assert memory_writer.run_once(now=at, model=_scripted(RuntimeError("still down")))
-        at += timedelta(hours=2)
-    with database() as db:
-        failed = db.scalar(select(MemoryWrite).where(MemoryWrite.status == "failed"))
-        assert failed.attempts == memory_writer.MAX_ATTEMPTS and "still down" in failed.last_error
-        errors = system_parts.errors(db, user.id)
-        assert any(e["id"] == f"memory-write:{failed.id}" and "still down" in e["text"] for e in errors)
-
-
-def test_when_to_write_is_one_replaceable_function(database, _trace) -> None:
-    """A stub trigger drives the writer: any stretch, any size, for any reason."""
-    with database() as db:
-        user, conversation, *_ = _theo_and_maya(db)
-
-    def stub(db, now):
-        return [memory_writer.Due(user_id=user.id, conversation_id=conversation.id, from_sequence=3,
-                                  through_sequence=3)]
-
-    seen: dict = {}
-    assert memory_writer.run_once(now=NOW + timedelta(minutes=2), due=stub, model=_scripted(W.Writing(), seen))
-    assert "This stretch (1 messages)" in seen["texts"][0] and "pottery class" in seen["texts"][0]
-    assert "Before this stretch" in seen["texts"][0]
+    assert write_once(now=later, model=_scripted(writing)) is False  # nothing new
 
 
 def test_a_correction_applied_while_it_ran_is_honoured(database, _trace) -> None:
@@ -410,14 +348,14 @@ def test_a_correction_applied_while_it_ran_is_honoured(database, _trace) -> None
 
     def model(text_, *, phone):
         with database() as db:  # the per-turn pass applies a correction meanwhile
-            db.add(MemoryCorrection(user_id=user.id, source_message_id=said.id, subject="Maya's mom",
-                                    previous_value="Toronto", new_value="Vancouver", kind="mistaken",
-                                    user_words="since last month", said_at=NOW + timedelta(minutes=1),
-                                    fingerprint=uuid.uuid4().hex[:32]))
+            line = _fact(db, db.get(User, user.id), "Maya's mom lives in Toronto.", entity_id=maya.id)
+            pages.settle(db, line, "Maya's mom lives in Vancouver.", told_by=user.id,
+                         sources=[pages.cited({"app": str(said.id)}, user.id)], said_at=NOW + timedelta(minutes=1),
+                         reason="correction", was="Toronto", now="Vancouver", words="since last month")
             db.commit()
         return W.Writing(memories=[_memory(refs=["m1"], content="Maya's mom lives in Toronto.", value="Toronto")])
 
-    assert memory_writer.run_once(now=NOW + timedelta(hours=1), model=model)
+    assert write_once(now=NOW + timedelta(hours=1), model=model)
     [record] = _records(_trace)
     assert record["memories"] == [] and "correction" in record["dropped"][0]
 
@@ -431,7 +369,7 @@ def test_a_let_go_request_made_before_the_writer_ran_is_given_to_it(database, _t
         db.commit()
     seen: dict = {}
     writing = W.Writing(memories=[_memory(refs=["m1"], covered_by="r1")])
-    assert memory_writer.run_once(now=NOW + timedelta(hours=1), model=_scripted(writing, seen))
+    assert write_once(now=NOW + timedelta(hours=1), model=_scripted(writing, seen))
     assert 'r1 from user: about Maya\'s mom: "forget what I said about Maya\'s mom"' in seen["texts"][0]
     [record] = _records(_trace)
     assert record["memories"][0]["covered_by"] == str(request.id)
@@ -443,7 +381,7 @@ def test_the_backlog_is_never_written(database, _trace) -> None:
         db.add(MemoryWrite(user_id=user.id, conversation_id=conversation.id, from_sequence=1, through_sequence=3,
                            status="backlog"))
         db.commit()
-    assert memory_writer.run_once(now=NOW + timedelta(hours=1), model=_scripted(RuntimeError("no"))) is False
+    assert write_once(now=NOW + timedelta(hours=1), model=_scripted(RuntimeError("no"))) is False
 
 
 # --------------------------------------------------------------------------- #
@@ -491,57 +429,32 @@ def _m(event, sender, sender_id, text_):
     return {"event_id": event, "sender": sender, "sender_id": sender_id, "text": text_, "at": NOW.isoformat()}
 
 
-def test_a_phone_stretch_is_written_and_the_trail_waits_for_both(trail, _trace) -> None:
-    from app.ai import conversation_review as C
-
+def test_a_phone_stretch_is_written_about_its_people_and_then_let_go(trail, _trace) -> None:
     _post(trail, "c_theo", _m("e1", "Theo", "s_theo", "my mom moved to Lyon"),
           _m("e2", "You", "owner", "nice!"), now=time.time() - 7200)
     key = phone_review._trail_key(trail.user, "c_theo")
     later = datetime.now(timezone.utc) + timedelta(hours=2)
-    # The writer fails first: the review takes its stretch, the entries stay for the writer.
-    assert memory_writer.run_once(now=later, model=_scripted(RuntimeError("model down")))
-    assert conversation_review.run_once(now=time.time() + 7200, judge=lambda t: C.Review(summary="s"),
-                                 policy=lambda n: C.Verdicts(verdicts=[]))
-    assert len(phone_review.entries(trail.bus, trail.user, "c_theo")) == 2
     seen: dict = {}
     writing = W.Writing(memories=[
         _memory(about="p1", refs=["m1"], basis="said", content="Theo's mom moved to Lyon.", value="Lyon"),
         _memory(about="user", refs=["m2"], content="The user said nice.", key="x:user")])
-    with trail.db() as db:
-        retry_at = db.scalar(select(MemoryWrite.next_attempt_at))
-    assert memory_writer.run_once(now=retry_at, model=_scripted(writing, seen))
+    assert write_once(now=later, model=_scripted(writing, seen))
     assert seen["phone"] is True and "] The user: nice!" in seen["texts"][0]
     assert "- user = The user (whose phone it is)" in seen["texts"][0]
-    [failed, record] = _records(_trace)
+    [record] = _records(_trace)
     assert record["outcome"] == "written" and record["where"] == {"phone": "c_theo"}
     # Both kept: what's about the user in a chat on their phone is hers too (PLAN_PEOPLE_P3.md, no policy check).
     theo, user_said = record["memories"]
     assert theo["sources"] == [{"phone": "c_theo", "event": "e1"}] and theo["basis"] == "said"
     assert not record["dropped"]
-    # Both done: the entries are let go (tombstones, so the same message notified again isn't taken twice).
+    # Looked back on: the entries are let go (tombstones, so the same message notified again isn't taken twice).
     assert phone_review.entries(trail.bus, trail.user, "c_theo") == []
     assert trail.bus.hlen(key) == 2
     _post(trail, "c_theo", _m("e1", "Theo", "s_theo", "my mom moved to Lyon"))
     assert phone_review.entries(trail.bus, trail.user, "c_theo") == []
 
 
-def test_a_review_that_runs_first_leaves_the_stretch_to_the_writer(trail, _trace) -> None:
-    from app.ai import conversation_review as C
-
-    _post(trail, "c_theo", _m("e1", "Theo", "s_theo", "my mom moved to Lyon"), now=time.time() - 7200)
-    assert conversation_review.run_once(now=time.time() + 7200, judge=lambda t: C.Review(summary="s"),
-                                 policy=lambda n: C.Verdicts(verdicts=[]))
-    assert conversation_review.run_once(now=time.time() + 7200) is False  # nothing left to review: the user stays listed
-    assert trail.bus.sismember(phone_review.USERS_KEY, str(trail.user))
-    writing = W.Writing(memories=[_memory(about="p1", refs=["m1"], content="Theo's mom moved to Lyon.")])
-    assert memory_writer.run_once(now=datetime.now(timezone.utc) + timedelta(hours=2), model=_scripted(writing),
-                                  policy=lambda m: W.Verdicts(verdicts=[W.Verdict(id=x["id"], keep=True) for x in m]))
-    [record] = _records(_trace)
-    assert record["outcome"] == "written" and len(record["memories"]) == 1
-    assert phone_review.entries(trail.bus, trail.user, "c_theo") == []  # both done: let go
-
-
-def test_on_a_phone_stretch_she_reads_only_what_came_from_that_person_or_chat(trail, _trace) -> None:
+def test_on_a_phone_stretch_she_reads_that_persons_whole_page(trail, _trace) -> None:
     from app.services import phone_people
 
     _post(trail, "c_theo", _m("e1", "Theo", "s_theo", "hey"), now=time.time() - 7200)
@@ -552,22 +465,10 @@ def test_on_a_phone_stretch_she_reads_only_what_came_from_that_person_or_chat(tr
         _fact(db, db.get(User, trail.user), "Theo owes the user money.", entity_id=theo.entity_id)  # the owner's
         db.commit()
     seen: dict = {}
-    assert memory_writer.run_once(now=datetime.now(timezone.utc) + timedelta(hours=2),
-                                  model=_scripted(W.Writing(), seen), policy=lambda m: W.Verdicts(verdicts=[]))
-    assert "Theo plays bass." in seen["texts"][0] and "owes the user" not in seen["texts"][0]
-
-
-def test_wiping_the_notification_sense_loses_a_pending_write_as_failed(trail, _trace) -> None:
-    _post(trail, "c_theo", _m("e1", "Theo", "s_theo", "hey"), now=time.time() - 7200)
-    later = datetime.now(timezone.utc) + timedelta(hours=2)
-    assert memory_writer.run_once(now=later, model=_scripted(RuntimeError("down")))
-    phone_review.wipe(trail.user)
-    with trail.db() as db:
-        retry_at = db.scalar(select(MemoryWrite.next_attempt_at))
-    assert memory_writer.run_once(now=retry_at, model=_scripted(W.Writing()))
-    with trail.db() as db:
-        row = db.scalar(select(MemoryWrite))
-        assert row.status == "failed" and "trail is gone" in row.last_error
+    assert write_once(now=datetime.now(timezone.utc) + timedelta(hours=2),
+                                  model=_scripted(W.Writing(), seen))
+    # One page per person: whoever told her, so the same thing is never written twice (information is open, P3).
+    assert "Theo plays bass." in seen["texts"][0] and "owes the user" in seen["texts"][0]
 
 
 # --------------------------------------------------------------------------- #
@@ -594,9 +495,9 @@ def test_erasing_a_person_takes_everything_from_them_and_their_trace_lines(datab
     with database() as db:
         assert people.forget(db, ids[0], ids[1])
         db.commit()
-        assert [f.content for f in db.scalars(select(SemanticMemory))] == ["Nora lives in Porto."]
+        assert [f.content for f in db.scalars(select(PageLine))] == ["Nora lives in Porto."]
         assert db.scalars(select(EpisodicMemory)).all() == [] and db.scalars(select(MemoryLetGoRequest)).all() == []
-        assert db.get(MemoryEntity, ids[2]) is not None and db.get(SemanticMemory, nora_fact.id) is not None
+        assert db.get(MemoryEntity, ids[2]) is not None and db.get(PageLine, nora_fact.id) is not None
         with pytest.raises(people.PeopleError):
             people.forget(db, ids[0], ids[0])
     assert [r["memories"] for r in _records(_trace)] == [["y"]]
@@ -691,7 +592,7 @@ def test_migration_on_real_shaped_data() -> None:
                 "SELECT column_name FROM information_schema.columns WHERE table_name = 'semantic_memories'"))}
             assert not {"basis", "told_by_entity_id", "sources", "let_go_at"} & columns
             assert c.execute(text("SELECT count(*) FROM semantic_memories")).scalar() == 3
-        alembic("upgrade", "head")
+        alembic("upgrade", "c2e7a4f9d1b6")
         with engine.begin() as c:
             check(c)
     finally:

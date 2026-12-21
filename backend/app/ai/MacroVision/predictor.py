@@ -34,7 +34,7 @@ import logging
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import IO, Any, Literal, TypedDict, Union
+from typing import IO, Literal, Union
 
 import numpy as np
 import torch
@@ -42,14 +42,13 @@ from matplotlib import cm
 from PIL import Image, ImageOps
 from torchvision import transforms
 from transformers import (
-    BitsAndBytesConfig,
     ZoeDepthForDepthEstimation,
     ZoeDepthImageProcessor,
 )
 
 from app.ai.MacroVision.architecture import NutritionRegressor, build_key_map
 from app.ai.MacroVision.types import NutritionHints
-from app.ai.MacroVision.vlm import VLM_PROMPT, VLMBackend, parse_vlm_json
+from app.ai.MacroVision.vlm import VLMBackend
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -233,44 +232,11 @@ class MacroVisionPredictor:
         ).to(self.device)
         self.zoe_model.eval()
 
-    def _load_vlm(self, vlm_model: str) -> None:
-        # Retained only for compatibility with old direct callers. The normal
-        # predictor never dispatches to local Qwen; API VLM is the supported path.
-        from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
-        # 4-bit quantization is CUDA-only (bitsandbytes). Elsewhere, load in
-        # bf16 and let device_map place it.
-        kwargs: dict = {"device_map": "auto"}
-        if self.device.type == "cuda":
-            kwargs["quantization_config"] = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_compute_dtype=torch.bfloat16,
-                bnb_4bit_use_double_quant=True,
-                bnb_4bit_quant_type="nf4",
-            )
-        else:
-            logger.warning(
-                "device=%s is not CUDA — loading VLM without 4-bit quantization "
-                "(this needs a lot of memory)",
-                self.device,
-            )
-            kwargs["dtype"] = torch.bfloat16
-
-        self.qwen_model = Qwen3VLForConditionalGeneration.from_pretrained(
-            vlm_model, **kwargs
-        )
-        self.qwen_processor = AutoProcessor.from_pretrained(
-            vlm_model, min_pixels=256 * 28 * 28, max_pixels=512 * 28 * 28
-        )
-
     def _load_openai_vlm(self, openai_model: str, api_key: str | None) -> None:
         # Imported here so the openai dependency is only touched for this backend.
         from app.ai.MacroVision.openai_vlm import OpenAIVLMGenerator
 
         self.vlm_backend = OpenAIVLMGenerator(api_key=api_key, model=openai_model)
-
-    @property
-    def vlm_available(self) -> bool:
-        return self.vlm_backend is not None
 
     # ── shared preprocessing ──────────────────────────────────────────────────
 
@@ -347,35 +313,6 @@ class MacroVisionPredictor:
         # Local Qwen is intentionally unsupported: the API-backed VLM is the
         # only configured path, and regression is the safe fallback.
         return None
-
-    def _qwen_estimate(self, img: Image.Image) -> dict | None:
-        """Local Qwen3-VL per-100g estimate."""
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": img},
-                    {"type": "text", "text": VLM_PROMPT},
-                ],
-            }
-        ]
-
-        text = self.qwen_processor.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
-        image_inputs, _ = process_vision_info(messages)
-        inputs = self.qwen_processor(
-            text=[text], images=image_inputs, return_tensors="pt"
-        ).to(self.device)
-
-        with torch.no_grad():
-            output = self.qwen_model.generate(
-                **inputs, max_new_tokens=256, do_sample=False
-            )
-        response = self.qwen_processor.decode(
-            output[0][len(inputs.input_ids[0]) :], skip_special_tokens=True
-        )
-        return parse_vlm_json(response)
 
     # ── public prediction API ─────────────────────────────────────────────────
     def predict_regression(self, image: ImageInput) -> NutritionPrediction:

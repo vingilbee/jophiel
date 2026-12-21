@@ -17,12 +17,14 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from app.db.models import (
-    MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PhonePerson, PracticeNote, SemanticMemory,
+    MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PhonePerson, PageLine,
     User,
 )
 from app.services import conversation_review, memory_entities, people, phone_people
 from app.services.people import PeopleError
-from tests.db_support import database, db_env  # noqa: F401
+from tests.db_support import fact_line, note_line, database, db_env  # noqa: F401
+from tests.look_back_support import review_once
+from app.services import pages
 
 NOW = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
 
@@ -49,8 +51,8 @@ def _phone(db, user: User, name: str, conversation: str | None = None) -> PhoneP
     return person
 
 
-def _fact(db, user: User, content: str, **kw) -> SemanticMemory:
-    fact = SemanticMemory(user_id=user.id, kind="preference", content=content, normalized_key=uuid.uuid4().hex,
+def _fact(db, user: User, content: str, **kw) -> PageLine:
+    fact = fact_line(user_id=user.id, kind="preference", content=content, normalized_key=uuid.uuid4().hex,
                           importance=0.5, confidence=1.0, status="active", **kw)
     db.add(fact)
     db.flush()
@@ -88,14 +90,9 @@ def test_a_fact_saved_with_no_one_named_is_the_owners(database) -> None:
         user = _user(db)
         fact = _fact(db, user, "likes tea")
         assert fact.entity_id == user.id
-        assert db.scalar(select(func.count()).select_from(SemanticMemory).where(
-            SemanticMemory.entity_id.is_(None))) == 0
-        # Readers see it as before: about the user, no entity named.
-        assert people.subject(fact) is None
-        assert memory_entities.about(db, user.id, facts=[fact.id]) == {}
-        from app.services import long_term_memory
-        fact.attribute = "drink"
-        assert long_term_memory._claim_tag(fact, {}).startswith(" [the user")
+        assert db.scalar(select(func.count()).select_from(PageLine).where(
+            PageLine.entity_id.is_(None))) == 0
+        assert memory_entities.about(db, user.id, lines=[fact.id]) == {}
 
 
 def test_the_extractor_and_recall_never_see_the_owner_or_phone_people(database) -> None:
@@ -109,17 +106,6 @@ def test_the_extractor_and_recall_never_see_the_owner_or_phone_people(database) 
         assert memory_entities.known(db, user.id, "Vincent and Nora") == [nora]
         assert memory_entities.ambiguous(db, user.id, {"vincent"}, set()) == []
         assert memory_entities.prune(db, user.id, {user.id}) == 0
-
-
-def test_upkeep_fingerprints_and_groups_owner_facts_as_before(database) -> None:
-    from app.services import memory_upkeep
-
-    with database() as db:
-        user = _user(db)
-        fact = _fact(db, user, "likes tea")
-        before = memory_upkeep.fingerprint(fact)
-        fact.entity_id = None
-        assert memory_upkeep.fingerprint(fact) == before
 
 
 # --------------------------------------------------------------------------- #
@@ -151,11 +137,9 @@ def test_link_unlink_round_trip_moves_nothing(database) -> None:
         db.flush()
         rina = _phone(db, user, "Rina")
         fact = _fact(db, user, "Nora lives in Toronto", entity_id=nora.id)
-        note = PracticeNote(user_id=user.id, surface="conversation", place=str(rina.entity_id), kind="person",
-                            text="Rina writes late at night")
+        note = note_line(user.id, rina.entity_id, "Rina writes late at night")
         db.add(note)
         db.flush()
-        assert note.person_id == rina.entity_id
 
         row, made = people.link(db, user.id, nora.id, rina.entity_id, basis="seen", reason="she signs as Nora")
         assert made and row.basis == "seen"
@@ -164,12 +148,12 @@ def test_link_unlink_round_trip_moves_nothing(database) -> None:
         assert again.id == row.id and not made_again
         # Reading Rina's notes reads Nora's side too; nothing moved.
         assert {n.id for n in _phone_notes(db, user.id, rina)} == {note.id}
-        assert fact.entity_id == nora.id and note.person_id == rina.entity_id
+        assert fact.entity_id == nora.id and note.entity_id == rina.entity_id
 
         people.unlink(db, user.id, nora.id, rina.entity_id, reason="different people")
         assert people.linked(db, user.id, nora.id) == {nora.id}
         assert people.linked(db, user.id, rina.entity_id) == {rina.entity_id}
-        assert fact.entity_id == nora.id and note.person_id == rina.entity_id
+        assert fact.entity_id == nora.id and note.entity_id == rina.entity_id
         assert db.get(PersonLink, row.id).undone_reason == "different people"
 
 
@@ -279,12 +263,12 @@ def test_the_tool_asks_back_when_a_name_fits_two(database, monkeypatch) -> None:
 
 
 def _owner_notes(db, user_id):
-    return people.note_rows(db, user_id, people.linked(db, user_id, user_id), ("talk", "person"))
+    return pages.notes(db, user_id, people.linked(db, user_id, user_id), ("talk", "person"))
 
 
 def _phone_notes(db, user_id, phone):
-    return people.note_rows(db, user_id, people.linked(db, user_id, phone.entity_id, owner_side=False),
-                            ("talk", "person"))
+    return pages.notes(db, user_id, people.linked(db, user_id, phone.entity_id, owner_side=False),
+                       ("talk", "person"))
 
 
 # --------------------------------------------------------------------------- #
@@ -295,15 +279,12 @@ def _phone_notes(db, user_id, phone):
 def test_notes_by_person_and_linked_reading(database) -> None:
     with database() as db:
         user = _user(db)
-        talk = PracticeNote(user_id=user.id, surface="conversation", place="conversation", kind="talk",
-                            text="When they say goodnight, I let it end")
+        people.owner_entity(db, user.id)
+        talk = note_line(user.id, user.id, "When they say goodnight, I let it end", kind="talk")
         rina = _phone(db, user, "Rina")
-        phone_note = PracticeNote(user_id=user.id, surface="conversation", place=str(rina.entity_id), kind="person",
-                                  text="Rina is training for a marathon")
-        tool_note = PracticeNote(user_id=user.id, surface="phone", place="WhatsApp", kind="tool", text="x")
-        db.add_all([talk, phone_note, tool_note])
+        phone_note = note_line(user.id, rina.entity_id, "Rina is training for a marathon")
+        db.add_all([talk, phone_note])
         db.flush()
-        assert talk.person_id == user.id and phone_note.person_id == rina.entity_id and tool_note.person_id is None
         assert [n.id for n in _owner_notes(db, user.id)] == [talk.id]
         link, _ = people.link(db, user.id, user.id, rina.entity_id, basis="seen", reason="the user's second phone")
         assert {n.id for n in _owner_notes(db, user.id)} == {talk.id, phone_note.id}
@@ -326,7 +307,7 @@ def test_forgetting_a_phone_person_keeps_who_they_were_linked_to(database) -> No
         db.flush()
         nora_fact = _fact(db, user, "Nora lives in Toronto", entity_id=nora.id)
         rina = _phone(db, user, "Rina")
-        db.add(PracticeNote(user_id=user.id, surface="phone_person", place=str(rina.id), kind="person", text="x"))
+        db.add(note_line(user.id, rina.entity_id, "x"))
         people.link(db, user.id, nora.id, rina.entity_id, basis="seen", reason="same person")
         db.flush()
         entity_id = rina.entity_id
@@ -334,8 +315,8 @@ def test_forgetting_a_phone_person_keeps_who_they_were_linked_to(database) -> No
         db.commit()
         assert db.get(MemoryEntity, entity_id) is None and db.get(PhonePerson, rina.id) is None
         assert db.scalar(select(func.count()).select_from(PersonLink)) == 0
-        assert db.scalar(select(func.count()).select_from(PracticeNote).where(PracticeNote.person_id == entity_id)) == 0
-        assert db.get(MemoryEntity, nora.id) is not None and db.get(SemanticMemory, nora_fact.id) is not None
+        assert db.scalar(select(func.count()).select_from(PageLine).where(PageLine.entity_id == entity_id)) == 0
+        assert db.get(MemoryEntity, nora.id) is not None and db.get(PageLine, nora_fact.id) is not None
 
 
 def test_forgetting_a_person_takes_their_facts_and_never_the_owner(database) -> None:
@@ -348,7 +329,7 @@ def test_forgetting_a_person_takes_their_facts_and_never_the_owner(database) -> 
         mine = _fact(db, user, "likes tea")
         assert people.forget(db, user.id, nora.id)
         db.commit()
-        assert db.get(SemanticMemory, fact.id) is None and db.get(SemanticMemory, mine.id) is not None
+        assert db.get(PageLine, fact.id) is None and db.get(PageLine, mine.id) is not None
         with pytest.raises(PeopleError):
             people.forget(db, user.id, user.id)
 
@@ -449,7 +430,7 @@ def test_migration_on_real_shaped_data() -> None:
                 "SELECT content AS text, user_id, entity_id FROM semantic_memories"))}
             assert after == before
             assert c.execute(text("SELECT count(*) FROM memory_entities")).scalar() == 1
-        alembic("upgrade", "head")
+        alembic("upgrade", "a1d5f8c3e7b9")
         with engine.begin() as c:
             check(c)
     finally:
@@ -501,13 +482,11 @@ def test_the_app_reviewer_never_rewrites_a_linked_phone_note(db_env) -> None:
     were."""
     from app.ai import conversation_review as C
     from app.db.models import ChatMessage, Conversation
-    from app.services import conversation_review as service
 
     with db_env.db() as db:
         user = _user(db)
         rina = _phone(db, user, "Rina", conversation="chat-1")
-        phone_note = PracticeNote(user_id=user.id, surface="conversation", place=str(rina.entity_id), kind="person",
-                                  text="Rina is training for a marathon")
+        phone_note = note_line(user.id, rina.entity_id, "Rina is training for a marathon")
         db.add(phone_note)
         conv = Conversation(user_id=user.id)
         db.add(conv)
@@ -531,12 +510,12 @@ def test_the_app_reviewer_never_rewrites_a_linked_phone_note(db_env) -> None:
     def policy(notes):
         return C.Verdicts(verdicts=[C.Verdict(id=n["id"], keep=True, why="ok") for n in notes])
 
-    assert service.run_once(now=datetime.now(timezone.utc) + timedelta(hours=1), judge=judge, policy=policy)
+    assert review_once(now=datetime.now(timezone.utc) + timedelta(hours=1), judge=judge, policy=policy)
     assert "Rina is training for a marathon" in seen["text"]  # read
     with db_env.db() as db:
-        assert db.get(PracticeNote, note_id).text == "Rina is training for a marathon"  # never rewritten
-        created = db.scalar(select(PracticeNote).where(PracticeNote.text == "They run a lot."))
-        assert created.person_id == user_id
+        assert db.get(PageLine, note_id).content == "Rina is training for a marathon"  # never rewritten
+        created = db.scalar(select(PageLine).where(PageLine.content == "They run a lot."))
+        assert created.entity_id == user_id
         people.undo_link(db, user_id, link_id, reason="")
         db.commit()
         lines = conversation_review.note_lines(db, user_id, rina.entity_id)
@@ -689,11 +668,12 @@ def test_the_same_outcomes_with_or_without_a_private_app_link(database, monkeypa
     assert same(run(private=True)) == same(run(private=False))
 
 
-def test_two_linked_speakers_in_a_group_each_keep_their_own_cap(database) -> None:
+def test_two_linked_speakers_in_a_group_each_keep_their_own_cap(database, monkeypatch) -> None:
     """P2: each speaker's own notes count under their own label, so one at capacity can't take a new note because
     they're linked to someone who isn't."""
     from app.ai import conversation_review as C
-    from app.db.models import PhonePersonKey
+    from app.db.models import MemoryWrite, PhonePersonKey
+    from app.services import chat_look_back, memory_writer
 
     with database() as db:
         user = _user(db)
@@ -701,14 +681,15 @@ def test_two_linked_speakers_in_a_group_each_keep_their_own_cap(database) -> Non
         people.link(db, user.id, rina.entity_id, ri.entity_id, basis="seen", reason="old and new number")
         cap = C.PERSON_NOTES_PER_KIND["person"]
         for i in range(cap):
-            db.add(PracticeNote(user_id=user.id, surface="conversation", place=str(ri.entity_id), kind="person",
-                                text=f"Ri note {i}"))
+            db.add(note_line(user.id, ri.entity_id, f"Ri note {i}"))
         db.flush()
         key = {k.person_id: k.sender_id for k in db.scalars(select(PhonePersonKey))}
         at = NOW.isoformat()
         entries = [{"event": "e1", "sender_id": key[rina.id], "text": "hi all", "at": at, "seq": 1},
                    {"event": "e2", "sender_id": key[ri.id], "text": "hey", "at": at, "seq": 2}]
-        stretch, _ = conversation_review.phone_stretch(db, user.id, "group", entries)
+        row = MemoryWrite(user_id=user.id, phone_conversation_id="group", events=["e1", "e2"])
+        monkeypatch.setattr(chat_look_back, "reading", lambda db, row: memory_writer.phone_stretch(db, row, entries))
+        stretch = chat_look_back.understanding(db, row)
         label = {pid: lab for lab, pid in stretch.people.items()}
         rina_label, ri_label = label[str(rina.entity_id)], label[str(ri.entity_id)]
         assert {n.about for n in stretch.notes} == {ri_label} and not any(n.linked for n in stretch.notes)
@@ -791,7 +772,7 @@ def test_a_database_that_ran_the_earlier_revision_gets_the_per_place_index() -> 
                 c.execute(text("INSERT INTO memory_entities (id, user_id, kind, name) VALUES (:e, :u, 'person', 'P')"),
                           {"e": e, "u": user})
             add_link(c, None)
-        alembic("upgrade", "head")
+        alembic("upgrade", "b8e3f6a2d9c4")
         with engine.begin() as c:
             assert "coalesce" in index(c)
             add_link(c, "chat-1")  # the same pair, another place: allowed now
@@ -803,7 +784,7 @@ def test_a_database_that_ran_the_earlier_revision_gets_the_per_place_index() -> 
             assert "coalesce" not in index(c)
             live = c.execute(text("SELECT phone_conversation_id FROM person_links WHERE undone_at IS NULL")).all()
             assert live == [(None,)]  # the earliest stays live
-        alembic("upgrade", "head")
+        alembic("upgrade", "b8e3f6a2d9c4")
         with engine.begin() as c:
             assert "coalesce" in index(c)
     finally:

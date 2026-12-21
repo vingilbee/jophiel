@@ -502,11 +502,6 @@ class Settings(BaseSettings):
     memory_intention_hours: float = Field(default=2.0, gt=0, le=720)
     memory_context_idle_hours: float = Field(default=2.0, gt=0, le=720)
     memory_manager_log_path: str = "var/memory_manager.jsonl"
-    # Corrections (docs/COLUMBINA_MEMORY_CORRECTIONS.md; services/memory_corrections.py): semantic
-    # consolidation also reads explicit corrections, and the memory manager applies each one to the facts and
-    # current working items it affects (one model call to judge them, code for every write).
-    # Who judges which memories a correction affects. None: memory_model.
-    memory_correction_model: str | None = None
     # Her thoughts reaching memory (docs/COLUMBINA_THOUGHT_MEMORY_SPEC.md; services/thought_memory.py): a hard
     # thought's conclusion is handed over as an observation; one small call judges keep/skip and whether it
     # repeats or replaces an open memory. None: subagent_model. A suspicion nothing settles is unresolved after
@@ -569,24 +564,22 @@ class Settings(BaseSettings):
     # alone and answer nothing.
     practice_review_max_tokens: int = Field(default=16000, ge=1024)
     practice_settle_seconds: float = Field(default=90.0, ge=5)
-    # Her conversation reviewer (services/conversation_review.py): a stretch of a conversation is looked back on
-    # once it has been quiet CONVERSATION_REVIEW_QUIET_SECONDS, or once it has CONVERSATION_REVIEW_MAX_MESSAGES
-    # unreviewed messages. Its notes pass a check model (None: memory_thought_model, else subagent_model).
+    # Looking back on a chat (services/chat_look_back.py ``ready``): once she marked that the talk ended; else once it
+    # has CONVERSATION_REVIEW_MAX_MESSAGES waiting, has been quiet CONVERSATION_REVIEW_QUIET_SECONDS, or only
+    # CONVERSATION_REVIEW_ELSEWHERE_SECONDS when she has been with someone else or in another chat since. The second step's
+    # model (services/conversation_review.py: what she understands now); its notes pass a check model (None: memory_thought_model, else subagent_model).
     conversation_review_model: str = "gpt-6-luna"
     conversation_review_reasoning_effort: str | None = "medium"
     conversation_review_max_tokens: int = Field(default=16000, ge=1024)
     conversation_review_quiet_seconds: float = Field(default=20 * 60, ge=60)
+    conversation_review_elsewhere_seconds: float = Field(default=5 * 60, ge=60)
     conversation_review_max_messages: int = Field(default=40, ge=4)
     conversation_review_check_model: str | None = None
-    # Her memory writer (services/memory_writer.py, PLAN_PEOPLE_P2.md): what she keeps of a stretch of a conversation,
-    # about each person in it. When it writes reads the reviewer's quiet / max-messages settings for now (a placeholder,
-    # memory_writer.due). Phone stretches pass a check model (None: conversation_review_check_model, then
-    # memory_thought_model, else subagent_model).
+    # The first step's model (services/memory_writer.py): what happened, about each person in the stretch.
     memory_writer_model: str = "gpt-6-luna"
     memory_writer_reasoning_effort: str | None = "medium"
     memory_writer_max_tokens: int = Field(default=16000, ge=1024)
-    memory_writer_check_model: str | None = None
-    # Chats on the phone (services/phone_review.py): the messages wait on a trail in Redis for their review, at most
+    # Chats on the phone (services/phone_review.py): the messages wait on a trail in Redis to be looked back on, at most
     # this long; never in the database.
     phone_review_trail_seconds: int = Field(default=6 * 3600, ge=600)
     # Her picture of a place (services/place_memory.py): a small vision model updates it from her screenshots, in

@@ -14,7 +14,6 @@ from langchain_core.tools import BaseTool, tool
 
 from app.db.session import SessionLocal
 
-MAX_MINUTES = 60 * 24 * 60
 
 
 async def _run(fn: Callable[..., str]) -> str:
@@ -45,6 +44,22 @@ def build_mind_tools(ev) -> list[BaseTool]:
     tools: list[BaseTool] = [stay_silent]
     if ev.conversation_id is None:
         return tools
+
+    @tool
+    async def talk_ended(how: Literal["over", "new_subject"]) -> str:
+        """Mark, for yourself, that a talk has just ended, so you look back on it soon, while it's whole: what you'll
+        remember of it is written down then. Otherwise that waits until it has been quiet for a while. They don't
+        see it, it closes nothing you keep open, and it isn't an answer: what you say now is still yours to decide.
+
+        how: "over" when you and they are parting (they're leaving, going to sleep, off to do something, a
+        goodbye); "new_subject" when you go on talking, but their message starts on something that has nothing to do
+        with the talk you two were having: that talk is the one that ended, and the one you look back on. Stepping
+        away for a moment, a side remark, or a subject growing out of the one before isn't an end, and neither is
+        getting to the point after a greeting."""
+        ev.ended = how
+        return "Marked: you'll look back on it shortly."
+
+    tools.append(talk_ended)
 
     @tool
     async def think_it_over(about: str, look_up_memory_first: bool = False) -> str:

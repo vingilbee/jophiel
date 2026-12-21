@@ -18,7 +18,6 @@ from datetime import datetime, timedelta
 
 Interval = tuple[datetime, datetime]
 PRECEDENCE = ("expired", "off", "covered", "gap", "reset", "unavailable")
-NOT_SEEN = ("expired", "off", "gap", "reset", "unavailable", "unverified")
 
 
 @dataclass(frozen=True)
@@ -56,8 +55,6 @@ class ChannelView:
     def not_seen(self) -> list[Piece]:
         return [p for p in self.pieces if p.status != "covered"]
 
-    def seen_seconds(self) -> float:
-        return sum((b - a).total_seconds() for a, b in self.seen())
 
     def covers(self, moment: datetime) -> bool:
         return any(a <= moment <= b for a, b in self.seen())

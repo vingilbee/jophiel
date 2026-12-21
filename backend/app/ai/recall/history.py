@@ -36,7 +36,6 @@ Speaker = Literal["user", "columbina", "source", "memory"]
 StepKind = Literal["first_recorded", "change", "correction", "considered", "unclear"]
 STEP_KINDS: tuple[str, ...] = ("first_recorded", "change", "correction", "considered", "unclear")
 Stop = Literal["exhausted", "depth_budget", "node_budget", "char_budget", "time_budget", "failed", "no_seeds"]
-SOURCE_KINDS = ("message", "observation", "experience", "session_event", "thought")
 
 
 # --------------------------------------------------------------------------- #
@@ -46,20 +45,13 @@ SOURCE_KINDS = ("message", "observation", "experience", "session_event", "though
 
 @dataclass(frozen=True)
 class NodeRef:
-    """A memory (fact, episode, event, item) or a source row (message, observation, ...)."""
+    """A memory (line, episode, event, item) or a source row (message, observation, ...)."""
 
     kind: str
     id: str
 
     def __str__(self) -> str:
         return f"{self.kind}:{self.id}"
-
-    @property
-    def is_memory(self) -> bool:
-        return self.kind in ("fact", "episode", "event", "item")
-
-    def memory_ref(self) -> MemoryRef:
-        return MemoryRef(self.kind, self.id)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)

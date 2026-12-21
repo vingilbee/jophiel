@@ -120,7 +120,6 @@ class PhoneActionDraft(BaseModel):
 # Phase 9 (frontend-phone/PLAN_PHASE_9.md, "The contract"): the screen after a control action settled. Never stored
 # in the database: it reaches the waiting worker encrypted (services/phone_actions.py), her turn as a picture and
 # text, and her short-term screen memory as text only (services/phone_control.py).
-SCREEN_ROLES = ("button", "text_field", "checkbox", "switch", "radio", "tab", "image", "list", "link", "text", "item")
 SCREEN_MAX_ITEMS = 250
 SCREEN_IMAGE_CHARS = 1_400_000  # ~1 MB of JPEG as base64 (720 px wide, quality 70 is usually 100-200 KB)
 

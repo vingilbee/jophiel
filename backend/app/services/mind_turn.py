@@ -83,6 +83,7 @@ class Evaluation:
     keeping: dict[uuid.UUID, str] = field(default_factory=dict)  # her reason, per promise she means to keep
     promises: list[uuid.UUID] = field(default_factory=list)  # promises of hers she noted in this evaluation
     asking: list[uuid.UUID] = field(default_factory=list)  # questions of hers she asks in what she says now
+    ended: str | None = None  # she marked that a talk ended (talk_ended): "over" or "new_subject"
     not_kept: dict[uuid.UUID, str] = field(default_factory=dict)  # candidates her delivered words didn't carry out
 
     # --- what the prompt reads -------------------------------------------------------------- #
@@ -195,7 +196,8 @@ class Evaluation:
 
 
 _SEARCH_WORDS = {
-    "matched": "Memory was searched for this moment: what it found is under \"What you recall\".",
+    "matched": "Memory was searched for this moment: what it found is under \"What you recall\", or already in "
+               "what you know and understand of them.",
     "partial": "Memory was searched for this moment, but part of it couldn't be read: what's there is incomplete.",
     "no_match": ("Memory was searched for this moment and found nothing that matches. That isn't proof it "
                  "didn't happen: say you can't find a memory of it."),
@@ -532,7 +534,8 @@ def _memory(ev: Evaluation, query: str) -> None:
     """Memory's own search for this moment. When it fails, the answer before's references are re-read instead and
     the evaluation says the search failed (never "nothing found")."""
     turn = recall_references.for_reply(ev.user_id, ev.conversation_id, ev.trigger_message_id if not ev.is_wake
-                                       else None, query, ev.zone)
+                                       else None, query, ev.zone,
+                                       page_shown=ev.phone_scope is None)  # that wake's prompt leaves the page out
     status = turn.result.status
     searched = status != "failed"
     if not searched:
@@ -694,7 +697,8 @@ def finish(ev: Evaluation | None, *, outcome: str, reply: str, assistant_message
             "did": {"silent": ev.silent is not None, "spoke": spoke,
                     "thinking_started": [p.work_id for p in ev.pending], "scheduled": list(ev.scheduled),
                     "moved": [d["from"] for d in ev.deferred],
-                    "dropped": [d["wake"] for d in ev.dropped], "fulfilled": [str(i) for i in ev.fulfilled]},
+                    "dropped": [d["wake"] for d in ev.dropped], "fulfilled": [str(i) for i in ev.fulfilled],
+                    "ended": ev.ended},
             "superseded_work": ev.superseded,
             "delivery": {"outcome": outcome, "assistant_message_id": str(assistant_message_id)
                          if assistant_message_id else None, "reply_chars": len(reply or ""),
@@ -711,6 +715,29 @@ _DELIVERY = {"completed": "delivered", "partial": "partial", "cancelled": "cance
              "silent": "not_sent"}
 
 
+def _ended_through(db, ev: Evaluation, outcome: str, assistant_message_id: uuid.UUID | None) -> float | None:
+    """The last message of the talk she marked as ended (``MindEvaluation.ended_through``). None when she marked none,
+    nothing came before the new subject, or they cut off her goodbye: that talk goes on."""
+    if ev.ended is None or outcome == "failed" or (ev.ended == "over" and outcome not in ("completed", "silent")):
+        return None
+    if ev.phone_scope is not None:
+        if ev.ended == "over":
+            return ev.started_at.timestamp()  # what she had read: the trail's ``seq`` is when it was reported
+        from app.services import phone_review
+        return phone_review.before(ev.user_id, ev.phone_scope, [t.get("event_id") for t in ev.reply_targets])
+    if ev.ended == "over":
+        ends = [i for i in (assistant_message_id, None if ev.is_wake else ev.trigger_message_id) if i is not None]
+        found = db.scalar(select(func.max(ChatMessage.conversation_sequence)).where(ChatMessage.id.in_(ends)))
+        return found or ev.conversation_sequence
+    if ev.is_wake:
+        return ev.conversation_sequence  # she turned to something else herself
+    # Before everything they've written since her last words: a subject can open in several messages.
+    asked = select(ChatMessage.conversation_sequence).where(ChatMessage.id == ev.trigger_message_id).scalar_subquery()
+    return db.scalar(select(func.max(ChatMessage.conversation_sequence)).where(
+        ChatMessage.conversation_id == ev.conversation_id, ChatMessage.role == "assistant",
+        ChatMessage.content != "", ChatMessage.conversation_sequence < asked))
+
+
 def _keep(ev: Evaluation, *, outcome: str, spoke: bool, assistant_message_id: uuid.UUID | None) -> None:
     """The evaluation's durable record (``mind_evaluations``), and promises she marked fulfilled in it opened
     again when her words weren't delivered: intending to keep a promise isn't keeping it."""
@@ -719,12 +746,15 @@ def _keep(ev: Evaluation, *, outcome: str, spoke: bool, assistant_message_id: uu
            outcome if outcome in ("cancelled", "failed") else "no_words")
     delivery = _DELIVERY.get(outcome, "failed")
     with SessionLocal() as db:
+        ended = _ended_through(db, ev, outcome, assistant_message_id)
         first = db.execute(insert(MindEvaluation).values(
             id=uuid.uuid4(), user_id=ev.user_id, conversation_id=ev.conversation_id, turn_id=ev.request_id,
             reason=ev.reason[:24], trigger_message_id=ev.trigger_message_id if not ev.is_wake else None,
             work_id=uuid.UUID(ev.wake["work_id"]) if ev.wake and ev.wake.get("work_id") else None,
             outcome=did, delivery=delivery, assistant_message_id=assistant_message_id,
             silence_reason=ev.silent, tools=[a.get("tool") for a in ev.actions][:60],
+            phone_conversation_id=ev.phone_scope, ended=ev.ended if ended is not None else None,
+            ended_through=ended,
             started_at=ev.started_at, finished_at=datetime.now(timezone.utc),
         ).on_conflict_do_nothing(constraint="uq_mind_evaluations_turn").returning(MindEvaluation.id)).scalar()
         if first is not None and delivery == "delivered" and ev.not_kept:

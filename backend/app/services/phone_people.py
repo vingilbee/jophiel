@@ -532,19 +532,23 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
                 return "\n".join(lines)
             person = people[0]
             k = found[person.id]
-            from app.services import conversation_review, people, person_promises
+            from app.services import conversation_review, pages, people, person_promises
             notes = conversation_review.note_lines(db, user_id, person.entity_id)
             watch = conversation_review.watch_lines(db, user_id, person.entity_id)
             questions = [e.text for e in person_promises.open_with(
                 db, user_id, people.linked(db, user_id, person.entity_id, owner_side=False), kinds=("question",))]
             links = people.link_lines(db, user_id, person.entity_id)
+            everyone = people.linked(db, user_id, person.entity_id)
+            page = [line for line in pages.basics(db, user_id, everyone) if not line.always_shown]
+            basics, more = [pages.text(db, line) for line in page], pages.count(db, user_id, everyone)
             sent = db.scalars(select(PhoneOutbound).where(
                 PhoneOutbound.user_id == user_id, PhoneOutbound.person_id == person.id,
                 PhoneOutbound.status.in_(("sent", "unknown"))).order_by(PhoneOutbound.created_at.desc())
                 .limit(SENT_SHOWN)).all()
             # What they asked of her (requests for space): memories always shown with them.
             from app.services import phone_relationships
-            space = phone_relationships.shown_always(db, user_id, people.linked(db, user_id, person.entity_id))
+            space = phone_relationships.shown_always(db, user_id, everyone)
+            more -= len(page) + len(space)
     except SQLAlchemyError:
         log.warning("phone_people: a person could not be read", exc_info=True)
         return "Couldn't read what you know about them just now. Don't say nothing is recorded."
@@ -556,6 +560,11 @@ def read_person(user_id: uuid.UUID, name: str, *, now: float | None = None) -> s
     if links:
         lines.append("Who else they are (your links, and whose word each rests on):")
         lines.extend(f"- {line}" for line in links)
+    if basics:
+        lines.append("What you know about them:")
+        lines.extend(f"- {_clean(line, 400)}" for line in basics)
+        if more > 0:
+            lines.append(f"- ({more} more: search_memories finds them.)")
     if notes:
         lines.append("What you've come to know of them, from looking back over chats they were in (your own "
                      "reading; never shown to them):")

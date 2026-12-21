@@ -21,7 +21,7 @@ from app.db.session import SessionLocal
 log = logging.getLogger(__name__)
 
 KindName = Literal["facts", "episodes", "events", "goals_and_promises", "said"]
-_KIND = {"facts": "fact", "episodes": "episode", "events": "event", "goals_and_promises": "item"}
+_KIND = {"facts": "line", "episodes": "episode", "events": "event", "goals_and_promises": "item"}
 
 
 def _moment(text: str, zone: ZoneInfo, *, end: bool) -> datetime:
@@ -92,7 +92,7 @@ def build_recall_tools(turn) -> list[BaseTool]:
         answer a question about the past, or is ambiguous.
 
         query: what you're looking for, in plain words. context: a context's name ("Minecraft") or its id.
-        kinds: limit to facts, episodes, events or goals_and_promises. time_from / time_to: ISO dates or
+        kinds: limit to facts (what you know and understand of people), episodes, events or goals_and_promises. time_from / time_to: ISO dates or
         times (a bare date is that whole day in the user's time zone; ranges include the start, not the
         end), worked out from the current time you know. time_basis: "occurred" (when it happened),
         "scheduled" (when it's due) or "recorded" (when it was written down). historical: true to include
@@ -126,7 +126,7 @@ def build_recall_tools(turn) -> list[BaseTool]:
                 user_id=turn.user_id, query=query, purpose="explicit_search", now=turn.now, zone=turn.zone,
                 conversation_id=turn.conversation_id, context_ids=context_ids, context_query=context_query,
                 kinds=tuple(_KIND[k] for k in kinds if k != "said") if kinds else recall_references.KINDS,
-                time_range=_range(time_from, time_to, time_basis, zone),
+                time_range=_range(time_from, time_to, time_basis, zone), skip_lines=turn.skip_lines,
                 intent="historical" if historical else "relevance", limit=TOOL_LIMIT,
                 page_token=None if "said" in wanted else page)
             memories = recall.search(db, req)

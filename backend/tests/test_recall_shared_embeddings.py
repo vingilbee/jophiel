@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from app.services import long_term_memory, recall
 
+CLIENT = long_term_memory._client
+
 
 def test_shared_embeddings_embed_a_text_once_within_the_block(monkeypatch):
     calls = []
@@ -20,7 +22,8 @@ def test_shared_embeddings_embed_a_text_once_within_the_block(monkeypatch):
     assert calls == ["hello", "other", "hello"]
 
 
-def test_the_openai_client_is_made_once():
+def test_the_openai_client_is_made_once(monkeypatch):
+    monkeypatch.setattr(long_term_memory, "_client", CLIENT)  # only made here, never called
     long_term_memory._client.cache_clear()
     long_term_memory._embedding_client.cache_clear()
     assert long_term_memory._client() is long_term_memory._client()

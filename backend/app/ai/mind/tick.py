@@ -17,7 +17,6 @@ from dataclasses import dataclass, field
 from app.ai.mind.situation import Situation
 
 TICK_SCHEMA = "mind-tick-v2"  # v2: her recent thoughts and what she is still thinking about
-PRESSURES = ("urgent", "busy", "calm")
 COMBAT_RADIUS = 8.0  # a hostile this close to her
 LOW_AIR = 10  # of 20
 MOVED = 2.0  # metres before "you moved" is listed

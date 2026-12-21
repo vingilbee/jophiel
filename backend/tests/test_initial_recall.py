@@ -15,12 +15,14 @@ import uuid
 import pytest
 
 import app.core.config as config
-from app.db.models import MemoryConflict, SemanticMemory
+from app.db.models import MemoryEntity
 from app.services import chat as chat_service
 from app.services import coordinator, mind_turn, recall, recall_references
 from tests.db_support import database  # noqa: F401  (fixture)
 from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture)
+from tests.db_support import fact_line
 from tests.test_desktop_sessions import _user, alice, db  # noqa: F401  (fixtures)
+from app.services import pages
 
 SAM = [  # kind, importance, content: as the memory worker stored them
     ("constraint", 0.9, "The user is allergic to peanuts."),
@@ -45,7 +47,7 @@ def on(monkeypatch, tmp_path, database):
 def _facts(db, user, rows):
     facts = []
     for i, (kind, importance, content) in enumerate(rows):
-        fact = SemanticMemory(user_id=user.id, kind=kind, normalized_key=f"{kind}:{i}:{uuid.uuid4().hex[:6]}",
+        fact = fact_line(user_id=user.id, kind=kind, normalized_key=f"{kind}:{i}:{uuid.uuid4().hex[:6]}",
                               content=content, importance=importance, confidence=1.0, status="active")
         db.add(fact)
         facts.append(fact)
@@ -127,18 +129,15 @@ def test_a_name_finds_its_memories_without_other_shared_words(db, alice):
     assert "reference" in turn.result.records[0].matched
 
 
-def test_an_unresolved_disagreement_is_its_own_section(db, alice):
-    [nora] = _facts(db, alice, [("fact", 0.7, "The user's sister Nora moved to Porto last month and lives there.")])
-    conversation = _fresh(db, alice)
-    said = chat_service.add_message(db, conversation=conversation, role="user",
-                                    content="talked to my sister in Lisbon yesterday", turn_id=uuid.uuid4())
-    db.add(MemoryConflict(user_id=alice.id, fact_id=nora.id, fact_revision=nora.revision, known_content=nora.content,
-                          stated="sister is in Lisbon", user_words="my sister in Lisbon", source_message_id=said.id,
-                          conversation_id=conversation.id, status="open"))
+def test_a_disagreement_is_found_as_one_line_with_both_sides(db, alice):
+    nora = MemoryEntity(user_id=alice.id, kind="person", name="Nora", relation="sister")
+    db.add(nora)
+    db.flush()
+    sides = [pages.side(alice.id, f"Nora lives in {town}.", by=alice.id, at=None, source=None) for town in ("Porto", "Lisbon")]
+    assert pages.new_dispute(db, alice.id, entity_id=nora.id, kind="fact", key="place:home", importance=0.7, sides=sides)
     db.commit()
-    turn = _check(db, alice, "is my sister still around?")
-    assert _contents(turn, "unresolved") == [nora.content]
-    assert "Unresolved" in turn.rendered and "my sister in Lisbon" in turn.rendered
+    [content] = _contents(_check(db, alice, "is my sister Nora still around?"))
+    assert "Porto" in content and "Lisbon" in content
 
 
 def test_the_receipt_says_what_each_consumer_saw(db, alice):
@@ -188,9 +187,10 @@ def test_her_evaluation_starts_from_the_memory_check_with_no_stage_between(db, a
     ev = _turn(db, alice, "I'm cooking dinner for me and Leo tonight. anything I should keep out of the food?")
     assert ev.searched and ev.memory_status in ("matched", "partial")
     prompt_memory = ev.recall_rendered
-    assert "allergic to peanuts" in prompt_memory and "mushrooms" in prompt_memory
+    # What the owner's basics in her prompt already say isn't said twice; the search says it's there.
+    assert "allergic to peanuts" not in prompt_memory and "already have in front of you" in prompt_memory
     assert {r["ref"] for r in ev.memory_refs} <= set(ev.capture.sources)  # what she read is her attempt's sources
-    assert ev.recall_turn.consumers["mind"]["refs"] and ev.timings["memory_ms"] >= 0
+    assert "found nothing" not in ev.boundary() and ev.timings["memory_ms"] >= 0
 
 
 def test_a_failed_search_says_so_and_never_reads_as_nothing_remembered(db, alice, pipeline, monkeypatch):

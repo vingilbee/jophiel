@@ -540,8 +540,6 @@ def resolve(db: Session, user_id: uuid.UUID, key: uuid.UUID | str, *, status: st
         raise MemoryError("stale_revision", "it changed since you read it; read it again")
     if background and not (entry.kind == "intention" and entry.owner == "columbina"):
         raise MemoryError("not_yours", "without the user here you can only change your own intentions")
-    if background and entry.id in _held(db, user_id):
-        raise MemoryError("on_hold", "a fact it may depend on just changed; leave it until it's rechecked")
     opened, closed = WORKING_ITEM_STATUSES[entry.kind]
     if status not in opened + closed:
         raise MemoryError("invalid", f"a {entry.kind} can be: {', '.join(opened + closed)}")
@@ -560,14 +558,6 @@ def resolve(db: Session, user_id: uuid.UUID, key: uuid.UUID | str, *, status: st
     if not (reason or "").strip():
         raise MemoryError("invalid", "give a short reason")
     if status == entry.status:
-        if not background and source is not None:
-            # The user's turn kept it as it is: if a fact it relies on changed, it now stands checked
-            # (services/memory_dependencies.py; the way out of "may be out of date").
-            from app.services import memory_dependencies
-
-            if memory_dependencies.confirm(db, user_id, entry.id):
-                link(db, user_id, role="support", source=source, item_id=entry.id)
-                _log({"op": "confirm", "user": str(user_id), "item": str(entry.id)})
         return entry, []
     now = _now()
     _set_status(db, entry, status, " ".join(reason.split()), now)
@@ -834,13 +824,13 @@ def link(db: Session, user_id: uuid.UUID, *, role: str, source: Source, item_id:
 
 
 def link_target(db: Session, user_id: uuid.UUID, *, role: str, source: Source, item_id: uuid.UUID | None = None,
-                event_id: int | None = None, fact_id: uuid.UUID | None = None,
-                entity_id: uuid.UUID | None = None) -> bool:
-    """``link`` for any one target: an item, an event, a fact or an entity."""
+                event_id: int | None = None, entity_id: uuid.UUID | None = None,
+                line_id: uuid.UUID | None = None) -> bool:
+    """``link`` for any one target: an item, an event, an entity or a page line."""
     if not _owns_source(db, user_id, source):
         return False
-    values = {"user_id": user_id, "item_id": item_id, "event_id": event_id, "fact_id": fact_id,
-              "entity_id": entity_id, "role": role, _SOURCE_COLUMN[source.kind]: source.id}
+    values = {"user_id": user_id, "item_id": item_id, "event_id": event_id,
+              "entity_id": entity_id, "line_id": line_id, "role": role, _SOURCE_COLUMN[source.kind]: source.id}
     db.execute(insert(MemoryEvidence).values(**values).on_conflict_do_nothing())
     return True
 
@@ -884,44 +874,6 @@ def record_event(db: Session, user_id: uuid.UUID, *, kind: str, text: str, epist
     if source is not None:
         link(db, user_id, role="origin", source=source, event_id=event_id)
     return db.get(MemoryEvent, event_id)
-
-
-def revise_item(db: Session, user_id: uuid.UUID, entry: WorkingItem, *, field: str, replaced: str,
-                replacement: str, source: Source, dedupe_key: str) -> MemoryEvent | None:
-    """A correction changes what an item says, and only that: the one span in ``text`` or ``done_when`` is
-    replaced, while its id, kind, owner, status, parent, context and times stay. The caller holds the item's
-    row lock and has checked its revision. The old wording stays in an ``item_revised`` event, and the
-    correcting message is linked (role ``correction``) to the item and the event."""
-    if field not in ("text", "done_when") or entry.user_id != user_id:
-        raise MemoryError("invalid", "only an item's own wording can be corrected")
-    before = getattr(entry, field) or ""
-    if before.count(replaced) != 1:
-        raise MemoryError("invalid", "the corrected words must appear exactly once")
-    setattr(entry, field, " ".join(before.replace(replaced, replacement).split()))
-    entry.revision += 1
-    entry.updated_at = _now()
-    where = "" if field == "text" else f" (done when: {entry.done_when})"
-    event = record_event(db, user_id, kind="item_revised",
-                         text=f'{_kind_word(entry)} corrected ("{replaced}" -> "{replacement}"): {entry.text}{where}',
-                         epistemic="reported", context_id=entry.context_id, item_id=entry.id, dedupe_key=dedupe_key)
-    link(db, user_id, role="correction", source=source, item_id=entry.id)
-    if event is not None:
-        link(db, user_id, role="correction", source=source, event_id=event.id)
-    _log({"op": "revise", "user": str(user_id), "item": str(entry.id), "field": field})
-    return event
-
-
-def record_correction(db: Session, user_id: uuid.UUID, *, text_: str, context_id: uuid.UUID,
-                      occurred_at: datetime, source: Source, dedupe_key: str) -> MemoryEvent:
-    """The user corrected something: one ``corrected`` event (when they said it), linked to their message.
-    What was recorded before stays as it was: this is added history, never a rewrite of it."""
-    event = record_event(db, user_id, kind="corrected", text=text_, epistemic="reported", context_id=context_id,
-                         occurred_at=occurred_at, dedupe_key=dedupe_key)
-    if event is None:  # already recorded by an earlier attempt
-        event = db.scalar(select(MemoryEvent).where(MemoryEvent.user_id == user_id,
-                                                    MemoryEvent.dedupe_key == dedupe_key))
-    link(db, user_id, role="correction", source=source, event_id=event.id)
-    return event
 
 
 def _kind_word(entry: WorkingItem) -> str:
@@ -1183,7 +1135,7 @@ def _promise_order(entry: WorkingItem) -> tuple:
 
 
 def _item_line(entry: WorkingItem, now: datetime, user_name: str, sourced: set[uuid.UUID], plans: dict,
-               held: dict[uuid.UUID, str] | None = None, *, other: bool = False) -> str:
+               *, other: bool = False) -> str:
     """``user_name``: who the item is with; ``other``: someone besides the owner (a promise of hers names them)."""
     tag = f"[{ref(entry)}]"
     lost = "" if entry.id in sourced or entry.epistemic == "inferred" else " (where it came from is no longer available)"
@@ -1240,19 +1192,7 @@ def _item_line(entry: WorkingItem, now: datetime, user_name: str, sourced: set[u
         status = ""
     else:
         line = f"{user_name} asked {tag}, still open: {entry.text}"
-    from app.services.memory_dependencies import HOLD_TEXT
-
-    hold = (held or {}).get(entry.id)
-    on_hold = f" ({HOLD_TEXT[hold]})" if hold else ""
-    return line + status + lost + on_hold
-
-
-def _held(db: Session, user_id: uuid.UUID) -> dict[uuid.UUID, str]:
-    """Items on hold, with why: a fact they rely on is being rechecked (``pending``) or couldn't be (``review``)
-    (services/memory_dependencies.py)."""
-    from app.services import memory_dependencies
-
-    return memory_dependencies.holds(db, user_id)
+    return line + status + lost
 
 
 def _top_goals(entries: list[WorkingItem]) -> list[WorkingItem]:
@@ -1262,12 +1202,9 @@ def _top_goals(entries: list[WorkingItem]) -> list[WorkingItem]:
     return [g for g in entries if g.kind == "goal" and (g.parent_id is None or g.parent_id not in open_ids)]
 
 
-def view(db: Session, user_id: uuid.UUID, *, user_name: str | None = None, now: datetime | None = None,
-         autonomous: bool = False) -> str | None:
+def view(db: Session, user_id: uuid.UUID, *, user_name: str | None = None, now: datetime | None = None) -> str | None:
     """The memory view: the focused context in full, the other open ones in a line each, and closed ones
-    only while something there is unresolved. None when there's nothing to say. Items on hold (a fact they
-    may depend on is being reconciled) are marked; ``autonomous`` (a turn or thought the user didn't start)
-    leaves them out, so nothing she does on her own acts on them."""
+    only while something there is unresolved. None when there's nothing to say."""
     now = now or _now()
     name = user_name or "the user"
     current = state(db, user_id)
@@ -1275,9 +1212,6 @@ def view(db: Session, user_id: uuid.UUID, *, user_name: str | None = None, now: 
     open_items = list(db.scalars(select(WorkingItem).where(
         WorkingItem.user_id == user_id, WorkingItem.let_go_at.is_(None),  # let go: not in front of her
         (WorkingItem.closed_at.is_(None))).order_by(WorkingItem.created_at)))
-    held = _held(db, user_id)
-    if autonomous:
-        open_items = [entry for entry in open_items if entry.id not in held]
     sourced = _origin_known(db, [entry.id for entry in open_items])
     plans = {row.goal_item_id: (row.plan or {}).get("goal") for row in db.scalars(select(DesktopSession).where(
         DesktopSession.owner_user_id == user_id, DesktopSession.goal_item_id.is_not(None),
@@ -1288,7 +1222,7 @@ def view(db: Session, user_id: uuid.UUID, *, user_name: str | None = None, now: 
     names = {pid: person_promises.name(db, user_id, pid) for pid in {e.person_id for e in open_items}}
 
     def line(entry: WorkingItem) -> str:
-        return _item_line(entry, now, names.get(entry.person_id) or name, sourced, plans, held,
+        return _item_line(entry, now, names.get(entry.person_id) or name, sourced, plans,
                           other=names.get(entry.person_id) is not None)
 
     by_context: dict[uuid.UUID, list[WorkingItem]] = {}
@@ -1523,14 +1457,14 @@ def _log(record: dict) -> None:
         log.warning("memory: could not write %s", path)
 
 
-def view_for(user_id: uuid.UUID, *, user_name: str | None = None, autonomous: bool = False) -> str | None:
+def view_for(user_id: uuid.UUID, *, user_name: str | None = None) -> str | None:
     """``view`` with its own DB session, for a turn being assembled (run in a thread). Never fails a turn:
     any error just means no memory view this turn. None when working memory is empty."""
     from app.db.session import SessionLocal
 
     try:
         with SessionLocal() as db:
-            rendered = view(db, user_id, user_name=user_name, autonomous=autonomous)
+            rendered = view(db, user_id, user_name=user_name)
             db.commit()
             return rendered
     except Exception:  # noqa: BLE001 - logged, then the turn goes on without it

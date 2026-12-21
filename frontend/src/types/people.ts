@@ -1,7 +1,7 @@
 /** Two records she found to be one person (backend services/people.py): a record, never a merge. */
 export type PersonLinkBasis = 'owner' | 'seen' | 'claimed'
 
-export interface PersonLinkSide {
+interface PersonLinkSide {
   id: string
   /** How she reads them: "the user", "Rina" on their phone [person:…], their sister Nora [entity:…]. */
   text: string
@@ -26,7 +26,7 @@ export interface PersonLink {
 
 /** One look back that covered someone (backend services/conversation_review.py): in the app chat or a chat on
  *  your phone. */
-export interface PersonReview {
+interface PersonReview {
   id: string
   source: 'app' | 'phone'
   outcome: string

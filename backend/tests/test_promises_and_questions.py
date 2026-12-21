@@ -579,8 +579,7 @@ def test_a_whatsapp_reminder_counts_kept_only_when_whatsapp_confirms_it_arrived(
         assert len(_live_wakes(env)) == 1  # its wake comes back
 
 
-def test_the_question_reader_never_reads_forgotten_or_unheard_words(qenv):
-    from app.db.models import MemoryForgottenSource
+def test_the_question_reader_never_reads_unheard_words(qenv):
     env = qenv
     with env.db() as db:
         q = memory_manager.add_item(db, env.user.id, kind="question", text_="Did the Play attempt resume playback?",
@@ -597,24 +596,10 @@ def test_the_question_reader_never_reads_forgotten_or_unheard_words(qenv):
 
     def reading(task):
         assert "Did the Play attempt" not in task["message"]  # only what was heard
-        assert "yeah the Play attempt" not in task["message"]  # nothing forgotten
         if "Play attempt" not in task["message"]:
             return Reading(matches=[])
         return reader(task)
 
-    _consume(reading)
-    assert _questions(env)[0].status == "open"
-    answer = _add(env, "user", "yeah the Play attempt resumed")
-    with env.db() as db:  # the user had it forgotten
-        from app.db.models import MemoryForget
-        forget = MemoryForget(id=uuid.uuid4(), user_id=env.user.id, source_message_id=answer,
-                              conversation_id=env.conversation.id, status="done", request=None,
-                              finished_at=coordinator._now())
-        db.add(forget)
-        db.flush()
-        db.add(MemoryForgottenSource(user_id=env.user.id, forget_id=forget.id, message_id=answer, spans=None))
-        db.commit()
-    _record_message(env, answer)
     _consume(reading)
     assert _questions(env)[0].status == "open" and q.id == _questions(env)[0].id
 

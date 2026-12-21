@@ -58,7 +58,7 @@ from .protocol import (
 )
 from .reflexes import OWN_MOTION_GRACE_MS, ReflexHit, ReflexWatch
 from .until import RegionSample, UntilHit, UntilTracker
-from .validate import ValidatedDecision, parse_decision, validate_decision
+from .validate import ValidatedDecision, validate_decision
 
 # Pointer moves inside a drag or timed move are emitted at this spacing.
 POINTER_STEP_MS = 16

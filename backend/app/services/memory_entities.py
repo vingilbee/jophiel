@@ -22,7 +22,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.db.models import MemoryEntity, MemoryEntityLink, MemoryEvidence, PhonePerson, SemanticMemory
+from app.db.models import MemoryEntity, MemoryEntityLink, MemoryEvidence, PageLine, PhonePerson
 from app.schemas.long_term_memory import EntityMention
 
 log = logging.getLogger(__name__)
@@ -190,25 +190,24 @@ def link(db: Session, user_id: uuid.UUID, entity: MemoryEntity, *, role: str, it
                                                episode_id=episode_id, role=role).on_conflict_do_nothing())
 
 
-def evidence(db: Session, user_id: uuid.UUID, *, role: str, message_id: uuid.UUID, fact_id: uuid.UUID | None = None,
-             entity_id: uuid.UUID | None = None) -> None:
-    """A fact's or an entity's evidence link to the user's own message (never another user's: checked)."""
+def evidence(db: Session, user_id: uuid.UUID, *, role: str, message_id: uuid.UUID, entity_id: uuid.UUID | None = None) -> None:
+    """An entity's evidence link to the user's own message (never another user's: checked)."""
     from app.services import memory_manager
 
     memory_manager.link_target(db, user_id, role=role, source=memory_manager.Source("message", message_id),
-                               fact_id=fact_id, entity_id=entity_id)
+                               entity_id=entity_id)
 
 
-def about(db: Session, user_id: uuid.UUID, *, facts: list[uuid.UUID] = (), items: list[uuid.UUID] = (),
+def about(db: Session, user_id: uuid.UUID, *, lines: list[uuid.UUID] = (), items: list[uuid.UUID] = (),
           episodes: list[uuid.UUID] = ()) -> dict[uuid.UUID, list[MemoryEntity]]:
     """The entities each record is about or involves, by record id."""
     out: dict[uuid.UUID, list[MemoryEntity]] = {}
-    if facts:
-        for fact_id, entity in db.execute(select(SemanticMemory.id, MemoryEntity).join(
-                MemoryEntity, MemoryEntity.id == SemanticMemory.entity_id).where(
-                SemanticMemory.id.in_(list(facts)), SemanticMemory.user_id == user_id,
+    if lines:
+        for line_id, entity in db.execute(select(PageLine.id, MemoryEntity).join(
+                MemoryEntity, MemoryEntity.id == PageLine.entity_id).where(
+                PageLine.id.in_(list(lines)), PageLine.user_id == user_id,
                 MemoryEntity.status == "active", ~MemoryEntity.is_owner)).all():
-            out.setdefault(fact_id, []).append(entity)
+            out.setdefault(line_id, []).append(entity)
     targets = ([MemoryEntityLink.item_id.in_(list(items))] if items else []) + (
         [MemoryEntityLink.episode_id.in_(list(episodes))] if episodes else [])
     if targets:
@@ -244,12 +243,11 @@ def ambiguous(db: Session, user_id: uuid.UUID, query_bases: set[str], pointers: 
 
 
 def prune(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID]) -> int:
-    """Remove entities nothing is about any more (after forgetting): no fact, no plan or episode link. Their
+    """Remove entities nothing is about any more (after forgetting): no line, no plan or episode link. Their
     names go with them, so a forgotten person isn't kept as a name."""
     removed = 0
     for entity_id in entity_ids:
-        facts = db.scalar(select(func.count()).select_from(SemanticMemory).where(
-            SemanticMemory.entity_id == entity_id, SemanticMemory.status != "deleted"))
+        facts = db.scalar(select(func.count()).select_from(PageLine).where(PageLine.entity_id == entity_id))
         links = db.scalar(select(func.count()).select_from(MemoryEntityLink).where(
             MemoryEntityLink.entity_id == entity_id))
         if facts or links:

@@ -4,9 +4,9 @@ never be stale and never bring back what was forgotten (forgotten records are go
 here).
 
 Areas come from who or what records are about (``memory_entities``: their sister Nora goes under Family, their dog
-under Pets), then, for records about no one in particular, from what they are: a fact's kind (preferences,
+under Pets), then, for records about no one in particular, from what they are: a line's kind (preferences,
 standing constraints), an experience, an open plan, question or promise, or the activity or project it belongs
-to. All three stores count: facts, episodes and open working items, entity links or not.
+to. All three stores count: lines on people's pages, episodes and open working items, entity links or not.
 
 Without a topic: the areas, each with its counts and its first few records, and what wasn't shown (more records,
 more areas, what isn't current), so a partial rundown is never read as complete. With a topic: that area's
@@ -21,12 +21,12 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.ai.recall.contracts import MemoryRecord, RecallInvalid
 from app.db.models import (
-    WORKING_ITEM_CLOSED, EpisodicMemory, MemoryContext, MemoryEntity, SemanticMemory, WorkingItem,
+    WORKING_ITEM_CLOSED, EpisodicMemory, MemoryContext, MemoryEntity, PageLine, WorkingItem,
 )
 
 log = logging.getLogger(__name__)
@@ -43,13 +43,15 @@ _ENTITY_AREA = {"pet": ("pets", "Pets"), "place": ("places", "Places"),
                 "thing": ("things", "Things they have or use"), "other": ("other", "Other people and things")}
 _FACT_AREA = {"constraint": ("standing", "Standing constraints (always apply)"),
               "preference": ("preferences", "Preferences"), "goal": ("goals", "Their goals"),
-              "fact": ("about", "Other things about them"), "plan": ("plans", "Plans")}
+              "fact": ("about", "Other things about them"), "plan": ("plans", "Plans"),
+              "talk": ("understanding", "What you understand of them"),
+              "person": ("understanding", "What you understand of them")}
 _ITEM_AREA = {"plan": ("plans", "Plans"), "question": ("questions", "Open questions"),
               "commitment": ("promises", "Promises"), "goal": ("goals", "Their goals"),
               "hypothesis": ("thoughts", "Your own open thoughts"), "decision": ("thoughts", "Your own open thoughts"),
               "intention": ("thoughts", "Your own open thoughts"),
               "constraint": ("standing", "Standing constraints (always apply)")}
-STORE_WORD = {"fact": ("fact", "facts"), "episode": ("experience", "experiences"), "item": ("open item", "open items")}
+STORE_WORD = {"line": ("fact", "facts"), "episode": ("experience", "experiences"), "item": ("open item", "open items")}
 
 
 @dataclass
@@ -117,18 +119,15 @@ def build(db: Session, user_id: uuid.UUID, *, topic: str | None = None, page_tok
 
 def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: str | None,
            now: datetime | None) -> Directory:
-    from app.services import memory_entities, recall
+    from app.services import memory_entities, pages, recall
 
     now = now or datetime.now(timezone.utc)
     topic = (topic or "").strip() or None
     offset = _offset(page_token, user_id, topic)
     _consistent(db)
     try:
-        naive_now = now.astimezone(timezone.utc).replace(tzinfo=None)
-        facts = list(db.scalars(select(SemanticMemory).where(
-            SemanticMemory.user_id == user_id, SemanticMemory.status == "active",
-            SemanticMemory.let_go_at.is_(None),
-            or_(SemanticMemory.expires_at.is_(None), SemanticMemory.expires_at > naive_now))))
+        lines = list(db.scalars(select(PageLine).where(PageLine.user_id == user_id, pages.live(now))
+                                .order_by(PageLine.created_at, PageLine.id)))
         episodes = list(db.scalars(select(EpisodicMemory).where(EpisodicMemory.user_id == user_id,
                                                                 EpisodicMemory.status == "active",
                                                                 EpisodicMemory.let_go_at.is_(None))))
@@ -138,8 +137,6 @@ def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: st
                                                                  WorkingItem.let_go_at.is_(None)))
                  if not (contexts.get(i.context_id) is not None and contexts[i.context_id].status == "closed")]
         not_current = {
-            "replaced or forgotten facts": db.query(SemanticMemory).filter(
-                SemanticMemory.user_id == user_id, SemanticMemory.status != "active").count(),
             "finished or closed items": db.query(WorkingItem).filter(
                 WorkingItem.user_id == user_id, WorkingItem.status.in_(WORKING_ITEM_CLOSED)).count(),
             "older versions of experiences": db.query(EpisodicMemory).filter(
@@ -147,26 +144,26 @@ def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: st
             # Let go at someone's asking (services/memory_let_go.py): kept, never listed here.
             "memories let go when asked": sum(db.query(model).filter(
                 model.user_id == user_id, model.let_go_at.is_not(None)).count()
-                for model in (SemanticMemory, EpisodicMemory, WorkingItem)),
+                for model in (PageLine, EpisodicMemory, WorkingItem)),
         }
         s = recall._Search(db, recall.RecallRequest(user_id=user_id, query="", purpose="explicit_search", now=now))
         s.contexts.update(contexts)
         # What she keeps about herself is hers, not part of the rundown of what she knows (PLAN_HER_LIFE.md).
         from app.db.models import self_id
         mine = self_id(user_id)
-        facts = [f for f in facts if f.entity_id != mine]
+        lines = [line for line in lines if line.entity_id != mine]
         episodes = [e for e in episodes if e.entity_id != mine]
-        records = ([recall._fact_record(f) for f in facts] + [recall._episode_record(e) for e in episodes]
+        records = ([recall._line_record(line) for line in lines] + [recall._episode_record(e) for e in episodes]
                    + [recall._item_record(i, s) for i in items])
         records = recall.annotate(db, records)
-        importance = {f"fact:{f.id}": f.importance for f in facts} | {f"episode:{e.id}": e.importance for e in episodes}
+        importance = {f"line:{line.id}": line.importance for line in lines} | {f"episode:{e.id}": e.importance for e in episodes}
         about = {}
-        for kind, rows in (("fact", facts), ("item", items), ("episode", episodes)):
+        for kind, rows in (("line", lines), ("item", items), ("episode", episodes)):
             ids = [r.id for r in rows]
             if ids:
                 about.update(memory_entities.about(db, user_id, **{f"{kind}s": ids}))
         item_rows = {str(i.id): i for i in items}
-        fact_rows = {str(f.id): f for f in facts}
+        line_rows = {str(line.id): line for line in lines}
     except Exception:  # noqa: BLE001
         log.exception("memory directory: reading failed")
         db.rollback()
@@ -180,7 +177,7 @@ def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: st
     for record in records:
         entities = about.get(uuid.UUID(record.ref.id), [])
         entity: MemoryEntity | None = entities[0] if entities else None
-        if record.ref.kind == "fact" and fact_rows[record.ref.id].kind == "constraint":
+        if record.ref.kind == "line" and line_rows[record.ref.id].kind == "constraint":
             target = area(*_FACT_AREA["constraint"])  # always first, whoever it's about
         elif entity is not None:
             if entity.kind == "person":
@@ -189,8 +186,8 @@ def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: st
                     else area("people", "People")
             else:
                 target = area(*_ENTITY_AREA.get(entity.kind, _ENTITY_AREA["other"]))
-        elif record.ref.kind == "fact":
-            target = area(*_FACT_AREA.get(fact_rows[record.ref.id].kind, _FACT_AREA["fact"]))
+        elif record.ref.kind == "line":
+            target = area(*_FACT_AREA.get(line_rows[record.ref.id].kind, _FACT_AREA["fact"]))
         elif record.ref.kind == "episode":
             target = area("experiences", "Experiences")
         else:
@@ -211,7 +208,7 @@ def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: st
     for a in areas.values():
         a.records.sort(key=lambda r: _rank(r, importance))
     ordered = sorted(areas.values(), key=lambda a: (a.key != "standing", -len(a.records), a.label))
-    totals = {"fact": len(facts), "episode": len(episodes), "item": len(items)}
+    totals = {"line": len(lines), "episode": len(episodes), "item": len(items)}
 
     if topic is None:
         shown, hidden = ordered[:MAX_AREAS], ordered[MAX_AREAS:]
@@ -241,7 +238,7 @@ def _build(db: Session, user_id: uuid.UUID, *, topic: str | None, page_token: st
 
 def _count_words(counts: dict[str, int]) -> str:
     parts = []
-    for kind in ("fact", "episode", "item"):
+    for kind in ("line", "episode", "item"):
         n = counts.get(kind, 0)
         if n:
             one, many = STORE_WORD[kind]

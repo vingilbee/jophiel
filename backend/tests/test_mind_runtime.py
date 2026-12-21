@@ -1,7 +1,6 @@
 """The general mind's attention and lifecycle (services/mind_hard.py; conversations' memory events in
 services/mind_conversation.py;
 docs/MIND_ARCHITECTURE.md): what replaying ticks can't show. No network, no database."""
-import json
 import uuid
 from types import SimpleNamespace
 
@@ -252,35 +251,15 @@ def test_a_body_that_cannot_take_a_tip_says_so(monkeypatch):
 # Conversations: memory's events, handed to her mind
 # --------------------------------------------------------------------------- #
 
-def test_a_disagreement_with_memory_wakes_her_mind_once_in_its_conversation(monkeypatch):
-    """No background thinking is scheduled for a conversation by code: memory's open disagreement is handed to her
-    mind as a wake (autonomous_speech, wake "conflict") once, in the conversation it was said in."""
-    from datetime import datetime, timezone
-
-    from app.services import autonomous_speech, memory_conflicts
-
-    cid, conflict_id = uuid.uuid4(), uuid.uuid4()
-    row = SimpleNamespace(id=conflict_id, user_id=UID, conversation_id=cid, stated="where Nora lives",
-                          known_content="Nora lives in Porto.", user_words="my sister in Lisbon",
-                          created_at=datetime.now(timezone.utc))
-    pending = [row]
-    monkeypatch.setattr(memory_conflicts, "due_for_mind", lambda db, before, since: list(pending))
-    marked = []
-    monkeypatch.setattr(memory_conflicts, "mark_offered", lambda db, cid_: marked.append(cid_) or pending.clear())
-    woke = []
-    monkeypatch.setattr(autonomous_speech, "submit", lambda db, **kw: woke.append(kw) or "Proposed: queued.")
+def test_a_conversation_wakes_her_mind_only_with_a_question_handed_over(monkeypatch):
+    """No background thinking is scheduled for a conversation by code. A disagreement is one line with both its sides
+    (services/pages.py), in front of her whenever it comes up: nothing wakes her about it."""
     from app.services import open_questions
+
     monkeypatch.setattr(open_questions, "hand_over", lambda db, now: [])  # covered in test_promises_and_questions
     source = mind_conversation.ConversationEvents()
-    db = SimpleNamespace(commit=lambda: None)
-    assert source.sweep(db, 1000.0) == [f"conflict {conflict_id.hex[:6]}: Proposed: queued."]
-    (kw,) = woke
-    assert (kw["source"], kw["activity_id"], kw["wake"], kw["premise"]) == ("conversation", cid, "conflict",
-                                                                            {"conflict": conflict_id})
-    assert "Nora lives in Porto" in kw["text"] and "my sister in Lisbon" in kw["text"]
-    assert source.sweep(db, 1010.0) == []  # not before SWEEP_SECONDS
-    assert source.sweep(db, 1031.0) == [] and marked == [conflict_id]  # handed over once
-    assert not source.thinks_when_quiet()  # no canned quiet-time thinking about a conversation
+    assert source.sweep(SimpleNamespace(commit=lambda: None), 1000.0) == []
+    assert not source.thinks_when_quiet()
 
 
 # --------------------------------------------------------------------------- #

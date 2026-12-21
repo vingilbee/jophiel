@@ -16,12 +16,12 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     TrajectoryChunk, TrajectoryStream,
     AgentEventJob, CaptureBlob, CaptureGap, Conversation, DecisionAttempt, DecisionExecution, DesktopSession, EpisodicMemory, GameChallenge, GameExperience, GameLearnedSkill,
-    GameLesson, GameProposal, GameReflectionJob, GameSkillAttempt, LearningMemory, MemoryConflict, MemoryContext,
-    MemoryCorrection, MemoryEntity, MemoryEntityLink, MemoryLetGoRequest, PersonLink, MemoryEvent, MemoryForget, MemoryForgottenSource, MemoryUpkeepPair,
+    GameLesson, GameProposal, GameReflectionJob, GameSkillAttempt, LearningMemory, MemoryContext,
+    MemoryEntity, MemoryEntityLink, MemoryLetGoRequest, PersonLink, MemoryEvent,
     MemoryEvidence, MemoryJob, MemoryManagerState, Observation, ObservationBinding, ObservationProcessing,
     ObservationSource, MemoryEventEmbedding, RecallReceipt, RecallReconstruction, RecallReconstructionSource,
-    RecallReference, SemanticMemory, WorkingItem, PhonePerson,
-    ConversationReview, MemoryWrite, PersonWatch, PhoneConversation, PhoneOutbound, PracticeNote,
+    PageLine, RecallReference, WorkingItem, PhonePerson,
+    ConversationReview, MemoryWrite, PersonWatch, PhoneConversation, PhoneOutbound,
 )
 
 
@@ -33,8 +33,8 @@ def _kept(model, scope: str | None = None):
         if scope == "people":
             return mine
         return mine & ~select(PhonePerson.id).where(PhonePerson.entity_id == MemoryEntity.id).exists()
-    if scope == "people" and model is PracticeNote:
-        return PracticeNote.surface == "conversation"  # her app and game notes stay: know-how she paid to learn
+    if model is PageLine:  # what she understands of people goes with them; the basics are the memories themselves
+        return PageLine.part == ("understanding" if scope == "people" else "basics")
     if scope == "people" and model is MemoryWrite:
         return MemoryWrite.phone_conversation_id.is_not(None)  # an app conversation's go with it
     return None
@@ -43,22 +43,20 @@ def _kept(model, scope: str | None = None):
 SCOPES: dict[str, tuple[type, ...]] = {
     "consolidation": (GameReflectionJob, GameLesson, GameProposal),
     "conversations": (Conversation,),
-    # Corrections go with the consolidation that read them (their memory events, if any, are working memory).
-    # Forget requests and their tombstones too: a test reset starts over (a user's forget never does this).
-    # Entities (who memories are about) go after the facts and episodes that point at them.
+    # Entities (who memories are about) go after the lines and episodes that point at them.
     # The owner's own row and phone people's rows stay (the account and the phone records need them); their links
     # go (services/people.py).
     # Requests to let something go go with the memories (PLAN_PEOPLE_P2.md). The memory writer's claims stay: they
     # say which stretches were already written (they go with their conversations).
-    "memory": (MemoryCorrection, MemoryConflict, MemoryForgottenSource, MemoryForget, MemoryUpkeepPair, SemanticMemory, EpisodicMemory,
+    "memory": (PageLine, EpisodicMemory,
                MemoryEntityLink, PersonLink, MemoryLetGoRequest, MemoryEntity, LearningMemory, MemoryJob),
     # The people she knows (PLAN_HER_LIFE.md, the clean start): her looks back over conversations and what she
-    # watches for in each person, her talk / person notes (never her app and game notes: kind tool / strategy /
-    # thing, and their reviews), the phone's people, conversations and her replies there, the writer's phone claims,
+    # watches for in each person, what she understands of them (never her app and game notes and their
+    # reviews), the phone's people, conversations and her replies there, the writer's phone claims,
     # and everyone's row in the people table but the owner's and hers.
     # Each person goes through ``people.forget`` (``_forget_people``): what was about them or told by them goes
     # with them, never left pointing at no one (which reads as the owner). Only when asked for by name (DEFAULT).
-    "people": (PersonWatch, ConversationReview, PracticeNote, MemoryWrite, PhoneOutbound, PhoneConversation,
+    "people": (PersonWatch, ConversationReview, PageLine, MemoryWrite, PhoneOutbound, PhoneConversation,
                PhonePerson, MemoryEntity),
     # Learned moves before attempts: they point at the attempt they came from.
     "game": (AgentEventJob, GameReflectionJob, GameExperience, GameLesson, GameProposal, GameChallenge,

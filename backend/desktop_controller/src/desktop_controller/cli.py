@@ -39,7 +39,6 @@ if __name__ == "__main__":
 def controller(argv: list[str] | None = None) -> int:
     """Pair this machine with Jophiel's relay once, then stay connected (and start at login)."""
     import argparse
-    import asyncio
 
     from .connection import LinkFailure, default_config_path, load_config, status_path_for
 

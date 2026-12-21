@@ -17,9 +17,10 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.db.models import (
-    CaptureGap, Conversation, ChatMessage, DecisionAttempt, DecisionAttemptSource, DecisionExecution, SemanticMemory,
+    CaptureGap, Conversation, ChatMessage, DecisionAttempt, DecisionAttemptSource, DecisionExecution,
 )
 from app.services import capture_chains, chat as chat_service, learning_capture, mind_turn, recall_references
+from tests.db_support import fact_line
 from db_support import create_conversation, create_user, db_env, database  # noqa: F401
 
 NOWHERE = "postgresql+psycopg://nobody@127.0.0.1:1/no_database"
@@ -51,7 +52,7 @@ def pipeline(capture, monkeypatch, tmp_path):
             result = RecallResult.failed("search_failed")
         elif state["fact"] is not None:
             with SessionLocal() as db:
-                result = recall.read(db, user_id, f"fact:{state['fact']}")
+                result = recall.read(db, user_id, f"line:{state['fact']}")
         else:
             result = RecallResult("no_match")
         now = datetime.now(timezone.utc)
@@ -104,7 +105,7 @@ def test_a_conversation_turn_is_captured_end_to_end_without_later_information(db
         conversation = create_conversation(db, user)
         _say(db, conversation, "user", "I spent the day in Lisbon")
         _say(db, conversation, "assistant", "That sounds lovely.")
-        fact = SemanticMemory(user_id=user.id, kind="preference", normalized_key="drink", content="They like tea.")
+        fact = fact_line(user_id=user.id, kind="preference", normalized_key="drink", content="They like tea.")
         db.add(fact)
         db.commit()
         pipeline["fact"] = fact.id
@@ -122,7 +123,7 @@ def test_a_conversation_turn_is_captured_end_to_end_without_later_information(db
     assert mind["prior_attempt_id"] is None and mind["trigger"] == "user_message"
     assert mind["input"]["system"] == "SYSTEM TEXT" and mind["input"]["message"] == "hello again"
     assert mind["input"]["memory"]["status"] == "matched" and "LATER" not in json.dumps(mind["input"])
-    assert {r["ref"] for r in mind["input_refs"]} == {f"fact:{fact.id}"}
+    assert {r["ref"] for r in mind["input_refs"]} == {f"line:{fact.id}"}
     assert mind["output"]["reply"] == "hi there" and mind["output"]["silent"] is None
     assert [t["tool"] for t in mind["output"]["tools"]] == ["search_memories"]
     assert set(mind["absent"]) >= {"prediction", "alternatives", "selection_probabilities"}
@@ -134,7 +135,7 @@ def test_a_conversation_turn_is_captured_end_to_end_without_later_information(db
     with db_env.db() as db:
         sources = set(db.scalars(select(DecisionAttemptSource.ref).where(
             DecisionAttemptSource.attempt_id == uuid.UUID(mind["id"]))))
-    assert f"message:{message.id}" in sources and f"fact:{fact.id}" in sources
+    assert f"message:{message.id}" in sources and f"line:{fact.id}" in sources
 
 
 def test_failures_are_known_silence_is_chosen_and_unknown_results_stay_unknown(db_env, capture, pipeline):
@@ -332,7 +333,7 @@ def test_restart_reuses_identity_and_a_reclaimed_job_is_a_linked_new_attempt(db_
 
 def _mind_attempt(db_env, user, conversation, message, *, fact_id=None) -> uuid.UUID:
     attempt_id = uuid.uuid4()
-    refs = (f"message:{message.id}",) + ((f"fact:{fact_id}",) if fact_id else ())
+    refs = (f"message:{message.id}",) + ((f"line:{fact_id}",) if fact_id else ())
     learning_capture.attempt(
         learning_capture.Ctx(user_id=user.id, attempt_id=attempt_id, trigger="user_message",
                              conversation_id=conversation.id, source_message_id=message.id, sources=refs),
@@ -348,7 +349,7 @@ def test_retention_and_forgetting_remove_raw_copies(db_env, capture):
         user = create_user(db)
         conversation = create_conversation(db, user)
         early = _say(db, conversation, "user", "something to forget")
-        fact = SemanticMemory(user_id=user.id, kind="fact", normalized_key="pet", content="They have a cat.")
+        fact = fact_line(user_id=user.id, kind="fact", normalized_key="pet", content="They have a cat.")
         db.add(fact)
         db.commit()
     old = _mind_attempt(db_env, user, conversation, early)
@@ -360,7 +361,7 @@ def test_retention_and_forgetting_remove_raw_copies(db_env, capture):
         db.commit()
         assert learning_capture.prune(db)["attempts"] == 1
         # Forgetting a memory removes raw copies made from it (in the forget's transaction).
-        assert learning_capture.drop_raw_for(db, user.id, [f"fact:{fact.id}"]) == 1
+        assert learning_capture.drop_raw_for(db, user.id, [f"line:{fact.id}"]) == 1
         db.commit()
         assert db.scalar(select(func.count()).select_from(DecisionAttempt).where(
             DecisionAttempt.user_id == user.id)) == 0

@@ -1,8 +1,7 @@
 /** Her practice notes: what she learned using her tools, per app (backend services/practice.py). */
 export type PracticeNoteStatus = 'known' | 'to_try'
 /** tool: how to use her hands in a place (read with the screen); strategy: how to play there (read by her planner). */
-/** talk: how she is with you; person: what she knows of you (her conversation reviews, surface "conversation"). */
-export type PracticeNoteKind = 'tool' | 'strategy' | 'thing' | 'talk' | 'person'
+export type PracticeNoteKind = 'tool' | 'strategy' | 'thing'
 
 export interface PracticeNote {
   id: string
@@ -18,8 +17,6 @@ export interface PracticeNote {
   revision: number
   /** Pinned by you: her reviews read it but never rewrite or remove it. */
   pinned: boolean
-  /** Talk and person notes: whom it's about (the people table; yours is your user id). */
-  person_id?: string | null
   created_at: string
   updated_at: string
 }

@@ -26,7 +26,7 @@ from app.ai.tools.mind import build_mind_tools
 from app.core.config import get_settings
 from app.db.models import ChatMessage, CoordinatorOutput, CoordinatorWork, DecisionAttempt, WorkingItem
 from app.services import chat as chat_service
-from app.services import coordinator, memory_manager, mind_turn, recall_references
+from app.services import coordinator, memory_manager, recall_references
 from app.workers import chat as chat_worker
 from db_support import create_conversation, create_user, database, db_env  # noqa: F401
 

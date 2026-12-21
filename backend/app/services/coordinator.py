@@ -1040,14 +1040,6 @@ def follow_up_outcome(request_id: uuid.UUID, *, status: str, assistant_message_i
         logger.exception("coordinator: recording the follow-up outcome failed")
 
 
-def pending_for(request_id: uuid.UUID) -> tuple[PendingWork, ...]:
-    with SessionLocal() as db:
-        rows = list(db.scalars(select(CoordinatorWork).where(CoordinatorWork.request_id == request_id,
-            CoordinatorWork.kind.in_(("mind", "recall")))))
-    return tuple(PendingWork(str(r.id), r.kind, r.status,
-                             (r.input.get("think_about") or r.input.get("message") or "")[:200], "") for r in rows)
-
-
 # --------------------------------------------------------------------------- #
 
 

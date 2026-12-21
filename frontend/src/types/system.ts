@@ -57,7 +57,7 @@ export interface MindEvaluation {
 }
 
 /** Her mind's continuity, read from its owners' tables (GET /api/mind/state, and the mind's feed). */
-export interface MindContinuity {
+interface MindContinuity {
   thinking: { id: string; kind: string; status: string; about: string; conversation_id: string | null; created_at: string | null }[]
   scheduled: { id: string; about: string; due_at: string | null; item: string | null; conversation_id: string | null }[]
   open: { id: string; kind: string; owner: string; text: string; status: string; due_at: string | null }[]
@@ -85,7 +85,7 @@ export interface Thought {
   dropped: string | null
 }
 
-export interface PlannerCall {
+interface PlannerCall {
   id: string
   at: string | null
   status: string
@@ -142,7 +142,7 @@ export interface GameGoal {
   } | null
 }
 
-export interface HandsDecision {
+interface HandsDecision {
   id: string
   at: string | null
   status: string
@@ -168,7 +168,7 @@ export interface HandsDecision {
 }
 
 /** One action of her hands on her own desktop (backend services/desktop_control.remember), as code recorded it. */
-export interface DesktopAction {
+interface DesktopAction {
   id: string
   at: string | null
   tool: string | null

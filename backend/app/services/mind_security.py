@@ -83,10 +83,6 @@ def _utc(at: datetime | None) -> str:
     return at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if at else "?"
 
 
-def _hm(at: datetime | None) -> str:
-    return at.astimezone(timezone.utc).strftime("%H:%M") if at else "?"
-
-
 # --------------------------------------------------------------------------- #
 # Investigations: grouping what earns attention
 # --------------------------------------------------------------------------- #

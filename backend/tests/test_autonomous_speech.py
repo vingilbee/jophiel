@@ -9,7 +9,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from app.db.models import ChatMessage, CoordinatorOutput, CoordinatorWork, DesktopEnvironment, DesktopSession
+from app.db.models import CoordinatorWork, DesktopEnvironment, DesktopSession
 from app.services import autonomous_speech, coordinator
 from app.services import chat as chat_service
 from test_coordinator import drain, env, messages, outputs, run_job, says  # noqa: F401
@@ -142,32 +142,8 @@ def test_in_chat_no_game_pacing_or_recent_reply_rule_holds_a_thought_back(env, m
 # --- checked again before it's said ----------------------------------------------------------------------------
 
 
-def _conflict(env):
-    from app.db.models import MemoryConflict, SemanticMemory
-    with env.db() as db:
-        conversation = chat_service.get_conversation(db, user_id=env.user.id, conversation_id=env.conversation.id)
-        said = chat_service.add_message(db, conversation=conversation, role="user", content="my dog Biscuit was muddy")
-        fact = SemanticMemory(user_id=env.user.id, kind="fact", normalized_key="fact:dog",
-                              content="The user's dog is named Pretzel.", importance=0.7, confidence=0.9)
-        db.add(fact)
-        db.flush()
-        row = MemoryConflict(user_id=env.user.id, fact_id=fact.id, fact_revision=1, known_content=fact.content,
-                             stated="dog is Biscuit", user_words="my dog Biscuit", source_message_id=said.id,
-                             conversation_id=env.conversation.id)
-        db.add(row)
-        db.commit()
-        return row.id, fact.id
-
-
-def test_a_question_about_a_settled_disagreement_never_wakes_her(env):
-    from app.db.models import SemanticMemory
-    from app.services import memory_conflicts
-
-    conflict, fact = _conflict(env)
-    propose(env, "Is Biscuit your dog, or Pretzel?", question=True, premise={"conflict": conflict})
-    with env.db() as db:
-        memory_conflicts.settle(db, db.get(SemanticMemory, fact), "known_confirmed", message_id=None)
-        db.commit()
+def test_a_question_thought_of_under_the_old_disagreements_never_wakes_her(env):
+    propose(env, "Is Biscuit your dog, or Pretzel?", question=True, premise={"conflict": uuid.uuid4()})
     drain(env)
     assert not run_job(env) and _said(env) == [] and outputs(env)[0].decision == "rejected"
 
@@ -189,17 +165,19 @@ def test_the_same_question_in_other_words_is_said_once_per_quiet_stretch(env):
     assert ask_it("Is Biscuit your dog now, or did you mean Pretzel?") and len(_said(env)) == 3
 
 
-def test_something_forgotten_since_it_was_thought_keeps_it_private(env):
-    from app.db.models import MemoryForget
+def test_something_let_go_since_it_was_thought_keeps_it_private(env):
+    from app.db.models import MemoryLetGoRequest
+    from app.services import people
 
     work = propose(env, "How's your knee after the race?", question=True)
     with env.db() as db:
         conversation = chat_service.get_conversation(db, user_id=env.user.id, conversation_id=env.conversation.id)
         asked = chat_service.add_message(db, conversation=conversation, role="assistant", content="Sure.")
-        db.add(MemoryForget(user_id=env.user.id, source_message_id=asked.id, conversation_id=env.conversation.id,
-                            status="done", request=None, removed={"episode": 1}, finished_at=coordinator._now()))
+        people.owner_entity(db, env.user.id)
+        db.add(MemoryLetGoRequest(user_id=env.user.id, asked_by=env.user.id, words="forget my knee", about="their knee",
+                                  source={"app": str(asked.id)}))
         db.commit()
     drain(env)
     assert not run_job(env)
     with env.db() as db:
-        assert "forgotten" in autonomous_speech.why_not(db, db.get(CoordinatorWork, work.id))
+        assert "let something go" in autonomous_speech.why_not(db, db.get(CoordinatorWork, work.id))

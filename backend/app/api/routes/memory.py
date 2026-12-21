@@ -31,14 +31,14 @@ from app.api.deps import get_current_user, require_owner
 from app.db.models import PhonePerson, User
 from app.db.session import get_db
 from app.schemas.memory import (
-    ManagerStateOut, MemoryContextOut, MemoryCorrectionOut, MemoryEventOut, ObservationAdapterOut, ObservationOut, ObservationsOut,
+    ManagerStateOut, MemoryContextOut, MemoryEventOut, ObservationAdapterOut, ObservationOut, ObservationsOut,
     KnownPersonOut, ObservationSourceOut, PersonLinkOut, PersonLinkUndoIn, PersonLookingBackOut, PersonMemoryOut,
     PersonReviewOut, PhonePeopleOut, PhonePersonOut,
     PhonePersonReviewOut,
     RecallOut, RecallReceiptOut, WorkingItemOut, WorkingMemoryOut,
 )
 from app.services import (
-    memory_corrections, memory_dependencies, memory_manager, observation, phone_people, phone_relationships,
+    memory_manager, observation, phone_people, phone_relationships,
     recall_references,
 )
 from app.services import people as people_service
@@ -57,8 +57,6 @@ def working_memory(user: User = Depends(get_current_user), db: Session = Depends
         items=[WorkingItemOut.model_validate(i).model_copy(update={
             "has_source": i.id in found["sourced"], "needs_look": i.id in pending}) for i in found["items"]],
         events=[MemoryEventOut.model_validate(e) for e in found["events"]],
-        corrections=[MemoryCorrectionOut.model_validate(c) for c in memory_corrections.recent(db, user.id)],
-        dependencies=memory_dependencies.inspect(db, user.id),
     )
 
 

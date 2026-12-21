@@ -75,13 +75,6 @@ def schedule_for_message(db: Session, *, user_id: uuid.UUID, conversation_id: uu
         return 0
 
 
-def schedule_for_message_now(*, user_id: uuid.UUID, conversation_id: uuid.UUID, message_id: uuid.UUID) -> None:
-    """The same, in its own transaction (callers that already committed the message)."""
-    with SessionLocal() as db:
-        if schedule_for_message(db, user_id=user_id, conversation_id=conversation_id, message_id=message_id):
-            db.commit()
-
-
 def schedule_clear(db: Session, *, user_id: uuid.UUID, conversation_id: uuid.UUID | None = None) -> int:
     """The user is back at an app: each phone that got notifications since the last clear takes them down."""
     devices = list(db.scalars(select(PhoneDevice).where(PhoneDevice.user_id == user_id,

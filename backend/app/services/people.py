@@ -36,8 +36,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    EpisodicMemory, MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PhonePerson, PracticeNote,
-    SemanticMemory, ensure_owner_row, ensure_self_row, self_id,
+    EpisodicMemory, MemoryEntity, PersonLink, PhoneConversation, PhoneConversationMember, PageLine, PhonePerson,
+    ensure_owner_row, ensure_self_row, self_id,
 )
 
 BASES = ("owner", "seen", "claimed")
@@ -82,12 +82,6 @@ def is_self(user_id: uuid.UUID, entity_id: uuid.UUID | None) -> bool:
 
 def is_owner(user_id: uuid.UUID, entity_id: uuid.UUID | None) -> bool:
     return entity_id is not None and entity_id == user_id
-
-
-def subject(fact: SemanticMemory) -> uuid.UUID | None:
-    """Who a fact is about besides the owner: None for the owner's own (or a fact from before the owner had a row),
-    as every reader took a fact with no entity before phase 1."""
-    return None if fact.entity_id is None or fact.entity_id == fact.user_id else fact.entity_id
 
 
 def known_how(db: Session, user_id: uuid.UUID, entity_ids) -> dict[uuid.UUID, str]:
@@ -422,16 +416,20 @@ def everyone(db: Session, user_id: uuid.UUID, *, limit: int = 500) -> list[dict]
     """Everyone she knows besides the owner, newest first, in words, with how she knows them and how much she keeps
     about them or from them: the System page, where the owner can erase one (``forget``). Her own row first
     (PLAN_HER_LIFE.md: what she keeps about herself, read there and erased one memory at a time, never whole)."""
+    from app.services import pages
+
     rows = [self_entity(db, user_id), *[e for e in _people(db, user_id) if not e.is_owner][:limit]]
     ids = [e.id for e in rows]
     how = known_how(db, user_id, ids)
     counts: dict[uuid.UUID, int] = {i: 0 for i in ids}
-    for model in (SemanticMemory, EpisodicMemory):
-        for about, told in db.execute(select(model.entity_id, model.told_by_entity_id).where(
-                model.user_id == user_id, model.status == "active",
-                or_(model.entity_id.in_(ids), model.told_by_entity_id.in_(ids)))):
-            for who_ in {about, told} & set(ids):
-                counts[who_] += 1
+    for about, told in db.execute(select(EpisodicMemory.entity_id, EpisodicMemory.told_by_entity_id).where(
+            EpisodicMemory.user_id == user_id, EpisodicMemory.status == "active",
+            or_(EpisodicMemory.entity_id.in_(ids), EpisodicMemory.told_by_entity_id.in_(ids)))):
+        for who_ in {about, told} & set(ids):
+            counts[who_] += 1
+    for line in db.scalars(select(PageLine).where(PageLine.user_id == user_id, PageLine.part == pages.BASICS)):
+        for who_ in ({line.entity_id} | pages.tellers(line)) & set(ids):
+            counts[who_] += 1
     return [{"id": w.id, "text": SELF_LABEL if w.entity.is_self else w.text(),
              "how": "self" if w.entity.is_self else how.get(w.id, "heard"), "phone": w.phone is not None,
              "memories": counts[w.id], "is_self": w.entity.is_self} for w in _who(db, rows)]
@@ -448,17 +446,21 @@ def memories_of(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID, *, limit:
         return None
     rows: list[dict] = []
     tellers: set[uuid.UUID] = set()
-    for kind, model, text_of in (("fact", SemanticMemory, lambda r: r.content),
-                                 ("episode", EpisodicMemory, lambda r: r.summary)):
-        for r in db.scalars(select(model).where(
-                model.user_id == user_id, model.status == "active",
-                or_(model.entity_id == entity_id, model.told_by_entity_id == entity_id))
-                .order_by(model.created_at.desc()).limit(limit)):
-            tellers |= {r.entity_id, r.told_by_entity_id} - {None}
-            rows.append({"id": r.id, "kind": kind, "text": text_of(r), "about": r.entity_id,
-                         "told_by": r.told_by_entity_id, "basis": r.basis,
-                         "always_shown": bool(getattr(r, "always_shown", False)),
-                         "let_go": r.let_go_at is not None, "created_at": r.created_at})
+    from app.services import pages
+
+    lines = [r for r in db.scalars(select(PageLine).where(PageLine.user_id == user_id, PageLine.part == pages.BASICS)
+                                   .order_by(PageLine.created_at.desc()))
+             if r.entity_id == entity_id or entity_id in pages.tellers(r)][:limit]
+    episodes = db.scalars(select(EpisodicMemory).where(
+        EpisodicMemory.user_id == user_id, EpisodicMemory.status == "active",
+        or_(EpisodicMemory.entity_id == entity_id, EpisodicMemory.told_by_entity_id == entity_id))
+        .order_by(EpisodicMemory.created_at.desc()).limit(limit))
+    for kind, r, text in [*(("fact", r, r.content) for r in lines), *(("episode", r, r.summary) for r in episodes)]:
+        tellers |= {r.entity_id, r.told_by_entity_id} - {None}
+        rows.append({"id": r.id, "kind": kind, "text": text, "about": r.entity_id,
+                     "told_by": r.told_by_entity_id, "basis": r.basis,
+                     "always_shown": bool(getattr(r, "always_shown", False)),
+                     "let_go": r.let_go_at is not None, "created_at": r.created_at})
     names = {w.id: "Jophiel" if w.entity.is_self else w.text() for w in _who(db, list(db.scalars(select(MemoryEntity).where(
         MemoryEntity.id.in_(list(tellers))))))} if tellers else {}
     for row in rows:
@@ -472,7 +474,7 @@ def erase_own_memory(db: Session, user_id: uuid.UUID, memory_id: uuid.UUID) -> b
     """The owner erases one memory she keeps about herself (PLAN_HER_LIFE.md, agreed 8): gone for good, in the
     caller's transaction. Only hers: a memory about anyone else is erased with its person. Never rewritten."""
     mine = self_id(user_id)
-    for model in (SemanticMemory, EpisodicMemory):
+    for model in (PageLine, EpisodicMemory):
         row = db.scalar(select(model).where(model.id == memory_id, model.user_id == user_id, model.entity_id == mine))
         if row is not None:
             db.delete(row)
@@ -513,20 +515,11 @@ def own_changes(kept: list, rows: dict, own: set[uuid.UUID]) -> tuple[list, list
     changes; ``rows``: note id -> row; ``own``: the people (entity ids) this review is about."""
     out, dropped = [], []
     for c in kept:
-        if c.action in ("rewrite", "remove") and (rows.get(c.note) is None or rows[c.note].person_id not in own):
+        if c.action in ("rewrite", "remove") and (rows.get(c.note) is None or rows[c.note].entity_id not in own):
             dropped.append(f"{c.action} {c.note}: a linked person's note, read only here")
         else:
             out.append(c)
     return out, dropped
-
-
-def note_rows(db: Session, user_id: uuid.UUID, entity_ids: set[uuid.UUID], kinds: tuple[str, ...]) -> list[PracticeNote]:
-    """Talk / person notes about these people (the caller passes ``linked`` sets), in the reviewers' order."""
-    if not entity_ids:
-        return []
-    return list(db.scalars(select(PracticeNote).where(
-        PracticeNote.user_id == user_id, PracticeNote.person_id.in_(list(entity_ids)), PracticeNote.kind.in_(kinds))
-        .order_by(PracticeNote.source.desc(), PracticeNote.pinned.desc(), PracticeNote.created_at)))
 
 
 # --------------------------------------------------------------------------- #
@@ -540,7 +533,7 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
     records (keys, memberships; her sent text stays without them), what's still open with them (promises,
     questions: closed, their wakes dropped; the rows stay, without them: other records point at them), their links, their row, and their lines in the memory writer's trace. Anyone they were linked to stays as
     they were. Works on someone only heard of as on a phone person. Never the owner."""
-    from app.services import conversation_review, memory_writer
+    from app.services import conversation_review, memory_writer, pages
 
     if is_owner(user_id, entity_id):
         raise PeopleError("the user can't be forgotten as a person")
@@ -552,10 +545,9 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
     for phone in db.scalars(select(PhonePerson).where(PhonePerson.entity_id == entity_id)):
         db.delete(phone)
     conversation_review.forget(db, user_id, entity_id)  # out of her looks back; their watch lines go with the row
-    for model in (SemanticMemory, EpisodicMemory):
-        db.execute(delete(model).where(model.user_id == user_id, or_(model.entity_id == entity_id,
-                                                                     model.told_by_entity_id == entity_id)))
-    db.execute(delete(PracticeNote).where(PracticeNote.user_id == user_id, PracticeNote.person_id == entity_id))
+    pages.erase_person(db, user_id, entity_id)  # a line others told her too keeps their side
+    db.execute(delete(EpisodicMemory).where(EpisodicMemory.user_id == user_id, or_(
+        EpisodicMemory.entity_id == entity_id, EpisodicMemory.told_by_entity_id == entity_id)))
     _close_items(db, user_id, entity_id)
     db.execute(delete(PersonLink).where(PersonLink.user_id == user_id,
                                         or_(PersonLink.entity_a == entity_id, PersonLink.entity_b == entity_id)))

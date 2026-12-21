@@ -763,25 +763,6 @@ def prune(db: Session, now: datetime | None = None, *, batch: int = 500) -> dict
     return out
 
 
-def forget_user_raw(db: Session, user_id: uuid.UUID) -> dict[str, int]:
-    """Every raw capture of one user (the memory reset's ``capture`` scope). Training examples stay."""
-    out = {"executions": db.execute(delete(DecisionExecution).where(DecisionExecution.user_id == user_id)).rowcount,
-           "attempts": db.execute(delete(DecisionAttempt).where(DecisionAttempt.user_id == user_id)).rowcount,
-           "gaps": db.execute(delete(CaptureGap).where(CaptureGap.user_id == user_id)).rowcount,
-           "blobs": db.execute(delete(CaptureBlob).where(CaptureBlob.user_id == user_id)).rowcount,
-           "trajectory_chunks": db.execute(delete(TrajectoryChunk).where(TrajectoryChunk.user_id == user_id)).rowcount,
-           "trajectory_streams": db.execute(delete(TrajectoryStream).where(TrajectoryStream.user_id == user_id)).rowcount}
-    return out
-
-
-def message_refs(ids: Iterable[uuid.UUID | str | None]) -> list[str]:
-    return [f"message:{i}" for i in ids if i]
-
-
-def any_ref(*groups: Iterable[str]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(r for g in groups for r in g if r))
-
-
 __all__ = ["Ctx", "CaptureService", "attempt", "execution", "reply", "heard", "channel_delivery", "drop_raw_for",
            "prune", "service", "install", "disabled", "attempt_id_for", "prior_for", "execution_id_for", "freeze",
            "trajectory_chunk", "trajectory_stream", "trajectory_dropped", "chunk_id_for"]

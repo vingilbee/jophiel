@@ -238,7 +238,6 @@ def _step_line(i: int, step: dict, mark: dict | None) -> str:
 def plan_text(plan: LivePlan, notes: dict[str, str] | None = None) -> str:
     """The whole plan, for her: when it's made, and with the first screen of its place in a turn."""
     marked = plan.status()
-    nxt = plan.next_step()
     head = f"Your plan in {plan.place} for: {plan.goal}"
     if plan.took is not None:
         head += f" (planned in {plan.took:.0f} s" + (f"; you gave it {plan.budget:.0f} s)" if plan.budget else ")")

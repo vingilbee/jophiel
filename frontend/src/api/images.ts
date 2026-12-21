@@ -38,8 +38,3 @@ export async function uploadImage(
 
 /** URL serving the image itself — safe to use straight as an <img src>. */
 export const imageUrl = (imageId: string) => `/api/images/${imageId}/raw`
-
-export const imagesApi = {
-  upload: uploadImage,
-  url: imageUrl,
-}

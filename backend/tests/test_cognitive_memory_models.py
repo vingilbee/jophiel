@@ -1,11 +1,10 @@
-from sqlalchemy import CheckConstraint, UniqueConstraint
+from sqlalchemy import CheckConstraint
 
 from app.db.base import Base
 from app.db.models import (
     CoreMemory,
     EpisodicMemory,
     LearningMemory,
-    SemanticMemory,
 )
 
 
@@ -17,10 +16,12 @@ def test_cognitive_memory_tables_are_registered_without_legacy_long_term_table()
     assert {
         "core_memory",
         "episodic_memories",
-        "semantic_memories",
+        "page_lines",
         "learning_memories",
     } <= set(Base.metadata.tables)
     assert "long_term_memories" not in Base.metadata.tables
+    # Facts became page lines (PLAN_MEMORY_SIMPLE.md, step 2).
+    assert "semantic_memories" not in Base.metadata.tables
     # The cognitive per-conversation snapshot is retired: her open state lives in working memory (working_items).
     assert "working_memories" not in Base.metadata.tables
 
@@ -32,13 +33,7 @@ def test_core_memory_is_text_only_and_versioned():
             "action_style", "values", "learning_policy", "locked_fields"}.isdisjoint(columns)
 
 
-def test_semantic_and_episodic_memory_keep_evidence_and_provenance():
-    assert {
-        "supporting_episode_ids",
-        "contradicting_episode_ids",
-        "evidence_count",
-        "revision",
-    } <= set(SemanticMemory.__table__.columns.keys())
+def test_episodic_memory_keeps_evidence_and_provenance():
     assert {
         "conversation_id",
         "event_at",

@@ -107,7 +107,6 @@ are stored with ``source_channel = "phone"`` (from the session, not a frame).
 REST endpoints (auth'd via `get_current_user`) let the frontend load prior
 conversations and their messages, and delete conversations.
 """
-from pydantic_settings import SettingsConfigDict
 import asyncio
 import base64
 import contextlib

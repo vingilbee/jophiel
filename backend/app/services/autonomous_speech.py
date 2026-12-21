@@ -29,7 +29,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.db.models import (
     DESKTOP_TERMINAL_STATES, AutonomousDelivery, ChatJob, ChatMessage, Conversation, CoordinatorOutput, CoordinatorWork,
     DesktopSession,
-    MemoryConflict, SecurityInvestigation, WorkingItem,
+    SecurityInvestigation, WorkingItem,
 )
 
 # Sources whose events belong to a conversation rather than a game (premise and repeat fences).
@@ -205,10 +205,8 @@ def valid(db, work) -> bool:
 
 def _premise_holds(db, work) -> str | None:
     premise = work.input.get("premise") or {}
-    if premise.get("conflict"):
-        row = db.get(MemoryConflict, uuid.UUID(premise["conflict"]))
-        if row is None or row.user_id != work.user_id or row.status != "open":
-            return "the disagreement it was about is settled"
+    if premise.get("conflict"):  # queued before disagreements became lines on a page
+        return "disagreements don't wake her any more"
     if premise.get("item"):
         entry = db.get(WorkingItem, uuid.UUID(premise["item"]))
         if entry is None or entry.user_id != work.user_id or entry.closed_at is not None:
@@ -226,10 +224,10 @@ def _premise_holds(db, work) -> str | None:
 
 
 def _words(work) -> list[str]:
-    from app.services import memory_forget
+    from app.services import memory_entities
 
     r = work.result or {}
-    return sorted(memory_forget._bases(r.get("question") or r.get("conclusion") or ""))
+    return sorted(memory_entities.bases(r.get("question") or r.get("conclusion") or ""))
 
 
 def _key(work) -> str | None:
@@ -266,12 +264,12 @@ def _said_already(db, work) -> bool:
 
 def why_not(db, work) -> str | None:
     """Why a conversation proposal can't be said now, or None when it can."""
-    from app.services import memory_forget
+    from app.services import memory_let_go
 
     if (why := _premise_holds(db, work)) is not None:
         return why
-    if memory_forget.forgotten_since(db, work.user_id, work.created_at):
-        return "something was forgotten since it was thought, and it may rest on it"
+    if memory_let_go.let_go_since(db, work.user_id, work.created_at):
+        return "they asked her to let something go since it was thought, and it may rest on it"
     if work.input.get("wake") != "follow_through" and _said_already(db, work):
         return "already said in this quiet stretch"
     return None

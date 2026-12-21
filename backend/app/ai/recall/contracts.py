@@ -12,10 +12,10 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Literal
 
-Kind = Literal["fact", "episode", "event", "item", "message"]
+Kind = Literal["line", "episode", "event", "item", "message"]
 # The stores a memory search reads. ``message`` (a transcript passage: what was said, not a memory) is its own
 # search (services/transcript_search.py) and only ever a reference here.
-KINDS: tuple[Kind, ...] = ("fact", "episode", "event", "item")
+KINDS: tuple[Kind, ...] = ("line", "episode", "event", "item")
 REF_KINDS: tuple[Kind, ...] = (*KINDS, "message")
 Purpose = Literal["reply", "hard_thought", "explicit_search"]
 Intent = Literal["relevance", "current", "historical"]
@@ -42,7 +42,7 @@ class RecallInvalid(ValueError):
 
 @dataclass(frozen=True)
 class MemoryRef:
-    """A memory's full key: its store and primary key. Rendered ``event:123``, ``fact:<uuid>``."""
+    """A memory's full key: its store and primary key. Rendered ``event:123``, ``line:<uuid>``."""
 
     kind: Kind
     id: str
@@ -108,6 +108,8 @@ class RecallRequest:
     limit: int | None = None  # None: AUTO_LIMIT for replies and thoughts, TOOL_LIMIT for a search
     budget_chars: int = AUTO_BUDGET_CHARS
     page_token: str | None = None
+    # Lines already in front of her (the page in her prompt): not repeated, and the result says some matched.
+    skip_lines: frozenset[uuid.UUID] = frozenset()
     # Open items of this context are already in her working view: not repeated.
     skip_open_items_of: uuid.UUID | None = None
 
@@ -150,7 +152,7 @@ class TimeSpan:
 @dataclass(frozen=True)
 class MemoryRecord:
     ref: MemoryRef
-    subkind: str  # a fact's kind ("preference"), an event's kind ("died"), an item's kind ("goal")
+    subkind: str  # a line's kind ("preference"), an event's kind ("died"), an item's kind ("goal")
     content: str
     context_id: uuid.UUID | None
     context_label: str | None  # None: unknown, or an older record kept before contexts existed
@@ -176,10 +178,8 @@ class MemoryRecord:
     about: tuple[str, ...] = ()
     entity_ids: tuple[str, ...] = ()
     user_words: str | None = None  # a plan's own words, as the user said them
-    # A transcript passage (kind ``message``): its conversation, and whether something in it was asked to be
-    # forgotten (it's still history the user can ask about; it's never remembered again from it).
+    # A transcript passage (kind ``message``): its conversation.
     conversation_id: uuid.UUID | None = None
-    forgotten: bool = False
     # A fact learned while she read a file: which file and pages, in words (services/attachment_memory.py); a file
     # deleted since is said to be. Filled with the evidence.
     read_from: tuple[str, ...] = ()
@@ -222,16 +222,20 @@ def origin_label(record: MemoryRecord) -> str | None:
         return ("Your own words (you, Jophiel, said this to them: quote it as \"I said\")"
                 if record.subkind == "columbina" else
                 "The user's own words (they wrote this to you: quote it as \"you said\")")
+    if record.ref.kind == "line" and record.subkind in ("talk", "person"):
+        return "Your own understanding, from looking back over conversations"
     # About her (PLAN_HER_LIFE.md): her own words, or a record of something she did.
-    if record.ref.kind in ("fact", "episode") and record.told_by == SELF_WORD:
+    if record.ref.kind in ("line", "episode") and record.told_by == SELF_WORD:
         return "You said it yourself (your own view)"
     if record.ref.kind == "episode" and record.basis == "saw" and not record.told_by and SELF_WORD in record.about:
         return "You did this yourself (from a record of it)"
-    if record.ref.kind in ("fact", "episode") and record.basis == "saw" and record.told_by:
+    if record.ref.kind in ("line", "episode") and record.basis == "saw" and record.told_by:
         return f"You were there, with {record.told_by}"
-    if record.ref.kind in ("fact", "episode") and record.told_by:
+    if record.ref.kind in ("line", "episode") and record.told_by:
         return f"{record.told_by} told you"
-    if record.ref.kind == "fact":
+    if record.ref.kind == "line":
+        if any(part.startswith("unresolved:") for part in (record.lifecycle or "").split("; ")):
+            return "More than one person told you, and they disagree"
         return "The user told you"
     if record.ref.kind == "event":
         if record.epistemic == "observed":

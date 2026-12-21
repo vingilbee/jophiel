@@ -26,6 +26,7 @@ from db_support import db_env, database  # noqa: F401
 from test_phone_actions import channel, headers  # noqa: F401
 from test_phone_people import _settings, chat, message, owner, report  # noqa: F401
 from test_phone_phase8 import _forget_this_phone  # noqa: F401
+from tests.db_support import fact_line
 from test_phone_relationships import (  # noqa: F401
     BAND_KEY, DM_KEY, band, env, msg, ref, rina_dm,
 )
@@ -190,7 +191,6 @@ def band_wake(env) -> mind_turn.Evaluation:
 
 
 def test_a_band_wake_names_who_shes_with_and_reads_what_she_knows_of_them(env):
-    from app.db.models import SemanticMemory
 
     report(env, rina_dm(message("e_r1", "Rina", "p_rina", "the judges were awful"),
                         message("e_r2", "Rina", "p_rina", "please don't bring up the audition anywhere")))
@@ -205,9 +205,9 @@ def test_a_band_wake_names_who_shes_with_and_reads_what_she_knows_of_them(env):
         budi = MemoryEntity(user_id=env.user, kind="person", name="Budi")
         db.add(budi)
         db.flush()
-        db.add_all([SemanticMemory(user_id=env.user, kind="fact", normalized_key="rina:plays", content="Rina plays keys",
+        db.add_all([fact_line(user_id=env.user, kind="fact", normalized_key="rina:plays", content="Rina plays keys",
                                    entity_id=rina.entity_id, told_by_entity_id=rina.entity_id, basis="said"),
-                    SemanticMemory(user_id=env.user, kind="fact", normalized_key="budi:van",
+                    fact_line(user_id=env.user, kind="fact", normalized_key="budi:van",
                                    content="Budi has a van", entity_id=budi.id)])
         db.commit()
     ev = band_wake(env)

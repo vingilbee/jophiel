@@ -23,7 +23,7 @@ const SAMPLE_INTERVAL_MS = 2000
  */
 const HEARTBEAT_MS = 60_000
 
-export interface ScreenFrame {
+interface ScreenFrame {
   blob: Blob
   width: number
   height: number

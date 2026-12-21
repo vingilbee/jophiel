@@ -5,18 +5,35 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from app.db.models import EpisodicMemory, MemoryEntity, SemanticMemory
-from app.services import memory_directory, memory_entities, memory_manager
+import pytest
+
+import app.core.config as config
+import app.db.session as db_session
+from app.db.models import EpisodicMemory, MemoryEntity, PageLine
+from app.services import long_term_memory, memory_directory, memory_entities, memory_manager, recall
 from tests.db_support import database  # noqa: F401  (fixture)
 from tests.desktop_support import isolated_redis  # noqa: F401  (autouse fixture)
 from tests.test_desktop_sessions import _user, alice, db  # noqa: F401  (fixtures)
-from tests.test_memory_forget import on  # noqa: F401  (autouse settings fixture)
+from tests.db_support import fact_line
 
 NOW = datetime.now(timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def on(monkeypatch, tmp_path, database):
+    settings = config.get_settings().model_copy(update={
+        "memory_manager_log_path": str(tmp_path / "memory.jsonl"), "recall_log_path": str(tmp_path / "recall.jsonl"),
+        "redis_url": None})
+    for module in (memory_manager, long_term_memory, recall, config):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(db_session, "SessionLocal", database)
+    monkeypatch.setattr(long_term_memory, "_embedding", lambda text: None)
+    monkeypatch.setattr(recall, "embed", lambda text: None)
+    return settings
+
+
 def _fact(db, user, key, content, kind="fact", **values):
-    fact = SemanticMemory(user_id=user.id, kind=kind, normalized_key=key, content=content,
+    fact = fact_line(user_id=user.id, kind=kind, normalized_key=key, content=content,
                           importance=values.pop("importance", 0.5), confidence=0.9, **values)
     db.add(fact)
     db.commit()
@@ -30,16 +47,11 @@ def _life(db, user):
     pottery = MemoryEntity(user_id=user.id, kind="activity", name="pottery class", relation=None)
     db.add_all([nora, pretzel, biscuit, pottery])
     db.commit()
-    _fact(db, user, "fact:nora_city", "Their sister Nora lives in Porto.", entity_id=nora.id, attribute="lives_in",
-          value="Porto")
-    _fact(db, user, "fact:pretzel_name", "Their dog is called Pretzel.", entity_id=pretzel.id, attribute="name",
-          value="Pretzel")
-    _fact(db, user, "fact:pretzel_rain", "Pretzel hates the rain.", entity_id=pretzel.id, attribute="dislikes",
-          value="rain")
-    _fact(db, user, "fact:biscuit", "They had a cat called Biscuit as a child.", entity_id=biscuit.id,
-          attribute="name", value="Biscuit", historical=True)
-    _fact(db, user, "fact:pottery_time", "Pottery class is on Thursdays at 7pm.", entity_id=pottery.id,
-          attribute="meets", value="Thursday 19:00")
+    _fact(db, user, "fact:nora_city", "Their sister Nora lives in Porto.", entity_id=nora.id)
+    _fact(db, user, "fact:pretzel_name", "Their dog is called Pretzel.", entity_id=pretzel.id)
+    _fact(db, user, "fact:pretzel_rain", "Pretzel hates the rain.", entity_id=pretzel.id)
+    _fact(db, user, "fact:biscuit", "They had a cat called Biscuit as a child.", entity_id=biscuit.id, historical=True)
+    _fact(db, user, "fact:pottery_time", "Pottery class is on Thursdays at 7pm.", entity_id=pottery.id)
     _fact(db, user, "constraint:peanut_allergy", "The user is allergic to peanuts.", kind="constraint", importance=0.9)
     _fact(db, user, "preference:no_cilantro", "The user dislikes cilantro.", kind="preference")
     _fact(db, user, "fact:knee", "The user's left knee is weak.", kind="fact")  # health: no special hiding
@@ -60,12 +72,12 @@ def test_the_rundown_covers_every_area_and_store_with_counts_that_agree(db, alic
     assert labels[0].startswith("Standing constraints")
     assert {"Family", "Pets", "Activities", "Preferences", "Experiences", "Open questions",
             "Other things about them"} <= set(labels)
-    assert d.totals == {"fact": 8, "episode": 1, "item": 2}
+    assert d.totals == {"line": 8, "episode": 1, "item": 2}
     assert sum(len(a.records) for a in d.areas) + sum(len(a.records) for a in d.hidden) == 11
     pets = next(a for a in d.areas if a.label == "Pets")
     assert len(pets.records) == 3 and set(pets.names) == {"their dog Pretzel", "their childhood cat Biscuit"}
     activities = next(a for a in d.areas if a.label == "Activities")
-    assert {r.ref.kind for r in activities.records} == {"fact", "item"}  # facts and open items, one area
+    assert {r.ref.kind for r in activities.records} == {"line", "item"}  # facts and open items, one area
     text = memory_directory.render(d, now=NOW, zone="UTC")
     assert "## Pets (their dog Pretzel, their childhood cat Biscuit) · 3 facts" in text
     assert "The user's left knee is weak." in text  # no area is hidden as sensitive
@@ -84,12 +96,12 @@ def test_what_isnt_shown_is_always_said(db, alice, monkeypatch):
     assert "That is everything" not in text
     hidden = next(a for a in d.hidden)
     assert hidden.label in text
-    # Replaced facts aren't current: counted, not shown.
-    fact = db.query(SemanticMemory).filter_by(normalized_key="preference:no_cilantro").one()
-    fact.status = "superseded"
+    # What was let go isn't listed: counted, not shown.
+    fact = db.query(PageLine).filter_by(normalized_key="preference:no_cilantro").one()
+    fact.let_go_at = NOW
     db.commit()
     text = memory_directory.render(memory_directory.build(db, alice.id, now=NOW), now=NOW, zone="UTC")
-    assert "1 replaced or forgotten facts" in text
+    assert "1 memories let go when asked" in text
 
 
 def test_a_topic_gives_that_area_in_full_and_pages(db, alice, monkeypatch):

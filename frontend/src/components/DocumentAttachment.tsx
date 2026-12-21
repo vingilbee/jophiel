@@ -53,7 +53,7 @@ export function DocumentAttachment({ assetId }: { assetId: string }) {
 // never as HTML: anything else stays literal text.
 const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(__[^_\n]+?__)|(?<![\w*])(\*[^*\s][^*\n]*?\*)(?![\w*])|(?<![\w_])(_[^_\s][^_\n]*?_)(?![\w_])/g
 
-export function InlineMarkdown({ text }: { text: string }) {
+function InlineMarkdown({ text }: { text: string }) {
   const out = []
   let offset = 0
   for (const match of text.matchAll(INLINE)) {

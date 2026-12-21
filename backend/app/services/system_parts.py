@@ -25,7 +25,7 @@ from app.db.models import (
     CaptureGap, ChatMessage, Conversation, CoordinatorWork, DecisionAttempt, DecisionExecution, DesktopSession,
     GameExperience, MemoryEvent, MemoryJob, MindThought, Observation,
     ObservationSource, PhoneActivity, PhoneConversation,
-    PhoneOutbound, PhonePerson, PushDelivery, SemanticMemory, WorkingItem,
+    PhoneOutbound, PhonePerson, PushDelivery, MemoryLetGoRequest, PageLine, WorkingItem,
 )
 from app.services.heard import heard_text
 
@@ -295,8 +295,8 @@ def _memory(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
                        .order_by(WorkingItem.updated_at.desc()).limit(LIMIT)).all()
     events = db.scalars(select(MemoryEvent).where(MemoryEvent.user_id == user_id)
                         .order_by(MemoryEvent.recorded_at.desc()).limit(LIMIT)).all()
-    facts = db.scalars(select(SemanticMemory).where(SemanticMemory.user_id == user_id)
-                       .order_by(SemanticMemory.created_at.desc()).limit(LIMIT)).all()
+    lines = db.scalars(select(PageLine).where(PageLine.user_id == user_id)
+                       .order_by(PageLine.updated_at.desc()).limit(LIMIT)).all()
     pending = db.scalar(select(func.count()).select_from(MemoryJob).where(
         MemoryJob.user_id == user_id, MemoryJob.status.in_(("pending", "processing", "retry"))))
     return {
@@ -306,8 +306,8 @@ def _memory(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
         "events": [{"id": e.id, "kind": e.kind, "epistemic": e.epistemic, "text": _clip(e.text, 300),
                     "at": _iso(e.recorded_at)} for e in events],
         "facts": [{"id": str(f.id), "kind": f.kind, "status": f.status, "text": _clip(f.content, 300),
-                   "confidence": round(f.confidence, 2), "revision": f.revision, "at": _iso(f.created_at)}
-                  for f in facts],
+                   "confidence": round(f.confidence, 2), "revision": f.revision, "at": _iso(f.updated_at)}
+                  for f in lines],
     }
 
 
@@ -395,9 +395,9 @@ def _phone(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
     people = db.scalars(select(PhonePerson).where(PhonePerson.user_id == user_id)
                         .order_by(PhonePerson.last_seen_at.desc()).limit(LIMIT)).all()
     # Requests for space are memories now (PLAN_PEOPLE_P3.md): about the person, always shown with them.
-    space = db.scalars(select(SemanticMemory).where(
-        SemanticMemory.user_id == user_id, SemanticMemory.always_shown.is_(True), SemanticMemory.status == "active",
-        SemanticMemory.let_go_at.is_(None)).order_by(SemanticMemory.created_at.desc()).limit(LIMIT)).all()
+    space = db.scalars(select(PageLine).where(
+        PageLine.user_id == user_id, PageLine.always_shown.is_(True), PageLine.let_go_at.is_(None))
+        .order_by(PageLine.created_at.desc()).limit(LIMIT)).all()
     by_entity = {p.entity_id: p for p in db.scalars(select(PhonePerson).where(
         PhonePerson.entity_id.in_([m.entity_id for m in space if m.entity_id] or [uuid.uuid4()])))}
     person_ids = {o.person_id for o in sent}
@@ -497,10 +497,10 @@ def highlights(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
                         .order_by(MemoryEvent.recorded_at.desc()).limit(20)):
         add("memory", "event", _iso(e.recorded_at), f"noted · {e.kind.replace('_', ' ')} · {e.epistemic}",
             _clip(e.text, 300), anchor="events", ref=str(e.id))
-    for f in db.scalars(select(SemanticMemory).where(SemanticMemory.user_id == user_id)
-                        .order_by(SemanticMemory.created_at.desc()).limit(15)):
-        add("memory", "fact", _iso(f.created_at), f"fact · {f.kind}", _clip(f.content, 300), anchor="facts",
-            ref=str(f.id), tone="muted" if f.status != "active" else None)
+    for f in db.scalars(select(PageLine).where(PageLine.user_id == user_id)
+                        .order_by(PageLine.updated_at.desc()).limit(15)):
+        add("memory", "fact", _iso(f.updated_at), f"{f.part} · {f.kind}", _clip(f.content, 300), anchor="facts",
+            ref=str(f.id), tone="muted" if f.let_go_at is not None else None)
     for x in db.scalars(select(DecisionExecution).where(
             DecisionExecution.user_id == user_id,
             DecisionExecution.kind.in_(("skill_run", "step_check", "plan_apply")))
@@ -586,11 +586,16 @@ def errors(db: Session, user_id: uuid.UUID, status: dict[str, Any] | None = None
                         .order_by(MemoryJob.created_at.desc()).limit(10)):
         out.append({"id": f"memory-job:{j.id}", "part": "memory", "at": _iso(j.processed_at or j.created_at),
                     "what": f"memory job · {j.status} · try {j.attempts}", "text": _clip(j.last_error, 400)})
-    from app.services import memory_writer
-    for w in memory_writer.failures(db, user_id):
+    for q in db.scalars(select(MemoryLetGoRequest).where(
+            MemoryLetGoRequest.user_id == user_id, MemoryLetGoRequest.status == "pending")
+            .order_by(MemoryLetGoRequest.created_at.desc()).limit(10)):
+        out.append({"id": f"let-go:{q.id}", "part": "memory", "at": _iso(q.created_at),
+                    "what": "asked to let something go · nothing found yet", "text": _clip(q.about, 300)})
+    from app.services import look_back
+    for w in look_back.failures(db, user_id):
         where = "a chat on the phone" if w.phone_conversation_id else "a conversation"
         out.append({"id": f"memory-write:{w.id}", "part": "memory", "at": _iso(w.finished_at or w.created_at),
-                    "what": f"memory writer · {where} · {w.status} · try {w.attempts}",
+                    "what": f"looking back · {where} · {w.status} · try {w.attempts}",
                     "text": _clip(w.last_error, 400)})
     for g in db.scalars(select(CaptureGap).where(CaptureGap.user_id == user_id)
                         .order_by(CaptureGap.detected_at.desc()).limit(10)):
