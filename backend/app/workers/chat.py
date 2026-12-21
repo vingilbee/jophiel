@@ -32,7 +32,7 @@ from app.services import heard
 from app.services import long_term_memory as memory_service
 from app.services import recall_references
 from app.services import coordinator, mind_turn, personality, promise_check
-from app.services import agent_say, phone_look, phone_notifications, push
+from app.services import agent_say, phone_look, phone_notifications, photos, push
 from app.ai import prompts
 from app.services import stickers
 from app.services import tts as tts_service
@@ -213,6 +213,7 @@ async def _generate(job: ChatJob) -> None:
         asyncio.to_thread(_places, job.user_id),
         asyncio.to_thread(_talk_learning, job.user_id),
         asyncio.to_thread(her_life.lately, job.user_id, zone=payload.get("zone")),
+        asyncio.to_thread(_sent_photos, job.user_id),
     ))
     try:
         mind, wake_text, info = await _prepare_mind(job, payload, user, claim_token)
@@ -228,7 +229,7 @@ async def _generate(job: ChatJob) -> None:
     recall_turn = mind.recall_turn
     # After her memory check (a new message closes thinking for earlier ones), so these read what it left.
     (game, (desktop, desktop_usable, desktop_commands), security, files, picture, personality_page, phone,
-     phone_recent, places, (talk_notes, talk_watch), lately), \
+     phone_recent, places, (talk_notes, talk_watch), lately, sent_photos), \
         (working_memory, now, mind_state) = await asyncio.gather(
             early_reads,
             asyncio.gather(
@@ -252,6 +253,7 @@ async def _generate(job: ChatJob) -> None:
         desktop_commands = False
         picture, phone, phone_recent, places = None, None, None, None
         talk_notes = talk_watch = None
+        sent_photos = False
         payload = {**payload, "awareness": "", "image_ids": [], "asset_ids": [], "vision_enabled": False}
         gmail_token = drive_token = None
 
@@ -264,6 +266,7 @@ async def _generate(job: ChatJob) -> None:
         drive_access_token=drive_token,
         macrovision_enabled=settings.macrovision_tools_enabled and mind.phone_scope is None,
         image_ids=tuple(payload.get("image_ids", [])),
+        photos=sent_photos,
         asset_ids=tuple(payload.get("asset_ids", [])),
         files=files,
         blender_enabled=settings.blender_tools_enabled and mind.phone_scope is None,
@@ -653,6 +656,16 @@ def _readable_files(user_id, attached: list[str]) -> tuple[tuple[str, str], ...]
     except Exception:  # noqa: BLE001 - a turn never fails because the file list did
         logger.exception("chat worker: listing readable files failed")
         return ()
+
+
+def _sent_photos(user_id: uuid.UUID) -> bool:
+    """Whether the user has sent photos she could open again; never fails a turn."""
+    try:
+        with SessionLocal() as db:
+            return photos.any_sent(db, user_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("chat worker: checking for photos failed")
+        return False
 
 
 def _phone_recent(user_id: uuid.UUID, turn_id: uuid.UUID | None) -> str | None:

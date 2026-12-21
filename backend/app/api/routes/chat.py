@@ -1148,6 +1148,7 @@ async def chat_ws(websocket: WebSocket) -> None:
             drive_access_token=drive_access_token,
             macrovision_enabled=settings.macrovision_tools_enabled,
             image_ids=tuple(attached),
+            photos=await asyncio.to_thread(chat_worker._sent_photos, user_id),
             asset_ids=tuple(attached_assets),
             blender_enabled=settings.blender_tools_enabled,
             voice=voice,
@@ -2006,6 +2007,10 @@ async def chat_ws(websocket: WebSocket) -> None:
                              if image_store.exists(user_id, image_id)]
                 attached_assets = [asset_id for asset_id in message.asset_ids
                                    if asset_store.exists(user_id, asset_id)]
+                if not message.content and not attached and not attached_assets:
+                    # Only photos or files that aren't there (deleted since the upload): nothing to answer.
+                    await send_json({"type": "error", "detail": "That attachment is no longer there. Attach it again."})
+                    continue
                 db = SessionLocal()
                 try:
                     conversation = chat_service.get_or_create_conversation(

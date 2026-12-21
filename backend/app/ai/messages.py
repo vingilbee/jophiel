@@ -11,7 +11,8 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 # A single chat turn from the caller: {"role": "user"|"assistant"|"record", "content": str}, optionally with a
-# "marker" (services/chat.get_history): the app's line about when it was said.
+# "marker" (services/chat.get_history): the app's line about when it was said, and "photos": the pictures the user
+# attached to it that she still sees ({"id", "jpeg_b64"}, services/photos.py).
 ChatTurn = dict[str, Any]
 
 
@@ -27,12 +28,22 @@ def to_lc_messages(history: Iterable[ChatTurn]) -> list[BaseMessage]:
         if role == "record":
             messages.append(SystemMessage(content))
         elif role == "user":
-            messages.append(HumanMessage(content))
+            messages.append(HumanMessage(_with_photos(content, turn["photos"]) if turn.get("photos") else content))
         elif role == "assistant":
             messages.append(AIMessage(content))
         else:
             raise ValueError(f"Unsupported message role: {role!r}")
     return messages
+
+
+def _with_photos(content: str, photos: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """The message with its pictures, each after its id. Always built the same way: the prompt cache depends on it."""
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
+    for photo in photos:
+        blocks.append({"type": "text", "text": f"[Photo {photo['id']}:]"})
+        blocks.append({"type": "image_url", "image_url": {
+            "url": "data:image/jpeg;base64," + photo["jpeg_b64"], "detail": "high"}})
+    return blocks
 
 
 def extract_text(content: Any) -> str:

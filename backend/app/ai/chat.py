@@ -48,6 +48,7 @@ from app.ai.subagents import SUBAGENT_TAG, build_subagent_tool, subagents_for
 from app.ai.subagents.registry import SubAgentSpec
 from app.ai.tools.macrovision import macrovision_mcp_url, mint_scope_token
 from app.ai.tools.attachments import build_attachment_tools
+from app.ai.tools.photos import build_photo_tools
 from app.ai.tools.desktop import build_desktop_tools
 from app.ai.tools.desktop_control import build_desktop_control_tools, screenshot_hook
 from app.ai.tools.desktop_control.tools import RECURSION_LIMIT as DESKTOP_RECURSION_LIMIT
@@ -213,9 +214,9 @@ def _build_inputs(
         # Her game as the user saw it when they spoke, on the in-flight message
         # only (never persisted): she sees it without a tool round trip.
         last = lc_messages[-1]
-        text = last.content if isinstance(last.content, str) else extract_text(last.content)
+        said = [{"type": "text", "text": last.content}] if isinstance(last.content, str) else list(last.content)
         lc_messages[-1] = HumanMessage(content=[
-            {"type": "text", "text": text},
+            *said,
             {"type": "text", "text": context.game_picture_note or "[Your game when the user spoke.]"},
             {"type": "image_url", "image_url": {
                 "url": "data:image/jpeg;base64," + base64.b64encode(context.game_picture).decode(),
@@ -366,6 +367,10 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     if context.files and context.game_event is None:
         direct_tools.extend(build_attachment_tools(context.user_id, conversation_id=context.conversation_id,
                                                    message_id=context.source_message_id))
+    # Opening a photo they sent earlier (recent ones are on their messages): never on game-event turns or nudges.
+    if context.photos and context.game_event is None and context.nudge is None:
+        direct_tools.extend(build_photo_tools(context.user_id, zone=context.zone))
+        hook = hook or screenshot_hook
     # Her working memory's tools: same exception (few, cheap, and the next turn must see the change).
     if context.memory_tools:
         # Her memory is open on a wake with someone on the phone too (PLAN_PEOPLE_P3.md): what she keeps there is

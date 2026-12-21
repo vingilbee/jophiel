@@ -55,9 +55,11 @@ class AgentRuntimeContext:
     macrovision_enabled: bool = False
 
     # Images the user attached to *this* message, newest last, as ids in the
-    # per-user image store. The agent never sees the pixels: it passes an id to
-    # the food-vision sub-agent, which runs the model on it.
+    # per-user image store. The pictures themselves are on the message in her
+    # history (services/photos.py); the ids are for tools that take a photo.
     image_ids: tuple[str, ...] = ()
+    # The user has sent photos in their chat: she gets ``look_at_photo`` to open an older one.
+    photos: bool = False
 
     # Files (documents, Blender projects/meshes) attached to this turn.
     asset_ids: tuple[str, ...] = ()

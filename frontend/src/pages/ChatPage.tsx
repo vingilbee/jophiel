@@ -412,18 +412,12 @@ export function ChatPage({ active = true }: { active?: boolean }) {
 
   async function send(text: string) {
     const trimmed = text.trim()
-    // A photo on its own is a valid turn — the agent is told to analyze it.
+    // A photo or file on its own is a valid turn.
     if ((!trimmed && attachments.length === 0) || status !== 'open' || voiceBusy || voiceStarting) return
 
     const imageIds = attachments.filter((a) => a.kind === 'image').map((a) => a.id)
     const assetIds = attachments.filter((a) => a.kind === 'asset').map((a) => a.id)
-    // Attachments on their own are valid turns, but the backend schema still
-    // requires an instruction for the orchestrator.
-    const content = trimmed || (
-      assetIds.length > 0
-        ? 'Help me with the attached file.'
-        : 'What is in this photo, and what are its macros?'
-    )
+    const content = trimmed || (assetIds.length > 0 ? 'Help me with the attached file.' : '')
 
     // Capture and clear the composer immediately. When a turn is active this
     // is a barge-in: stop it now, then enqueue this message after `stopped`.
@@ -876,7 +870,7 @@ const MessageBubble = memo(function MessageBubble({
                 <a key={id} href={imageUrl(id)} target="_blank" rel="noreferrer">
                   <img
                     src={imageUrl(id)}
-                    alt="Food photo"
+                    alt="Photo"
                     className="max-h-48 rounded-2xl border border-[#D9E8F6] object-cover transition-opacity hover:opacity-90"
                   />
                 </a>

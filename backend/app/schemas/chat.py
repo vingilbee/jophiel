@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from app.schemas.phone import PhoneActionResultFrame, PhoneNotificationsFrame, PhoneStateReport
 
@@ -28,10 +28,10 @@ class ChatRunRequest(BaseModel):
     # None → start a new conversation; otherwise append to this one.
     conversation_id: uuid.UUID | None = None
     turn_id: uuid.UUID | None = None
-    content: str = Field(min_length=1, max_length=8000)
+    # Empty only when something is attached: a photo on its own is a message.
+    content: str = Field(default="", max_length=8000)
     # Ids of images already uploaded via POST /api/images. Sending ids rather
-    # than pixels keeps this frame small and means the agent hands the id
-    # straight to the food-vision specialist. Capped so one turn can't attach
+    # than pixels keeps this frame small. Capped so one turn can't attach
     # an unbounded number of photos.
     image_ids: list[str] = Field(default_factory=list, max_length=8)
     asset_ids: list[str] = Field(default_factory=list, max_length=4)
@@ -39,6 +39,12 @@ class ChatRunRequest(BaseModel):
     # ``chat_messages.written_at``, clamped to now; information only, never ordering. A resend with the same
     # ``turn_id`` is the same message: the server answers with the original ``ack`` and saves nothing new.
     written_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _says_something(self) -> "ChatRunRequest":
+        if not self.content and not self.image_ids and not self.asset_ids:
+            raise ValueError("A message needs text or an attachment.")
+        return self
 
 
 class ChatStopRequest(BaseModel):

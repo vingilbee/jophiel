@@ -13,6 +13,7 @@ from sqlalchemy import case, exists, func, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
 from app.db.models import ChatJob, ChatMessage, Conversation
+from app.services import photos
 from app.services.heard import heard_text
 from datetime import datetime, timedelta, timezone
 import secrets
@@ -134,7 +135,7 @@ def add_message(
     from app.services import background_wake
     background_wake.mark(db)
     # Backfill a title from the first user message if we don't have one yet.
-    if conversation.title is None and role == "user":
+    if conversation.title is None and role == "user" and content.strip():
         conversation.title = _derive_title(content)
     # Touch the parent so conversation lists sort by latest activity.
     conversation.updated_at = func.now()
@@ -219,10 +220,9 @@ def get_history(
 ) -> list[ChatTurn]:
     """Return the conversation's messages, oldest first, one turn per stored message.
 
-    Attachments are folded into the text as a trailing marker. The AI layer
-    takes plain role/content turns and we want to keep it that way, but an
-    image id has to survive into later turns — otherwise "what about the photo
-    I sent earlier?" has nothing to point at.
+    Attachments are folded into the text as a trailing marker, so "what about
+    the photo I sent earlier?" has an id to point at. With ``records``, recent
+    photos also come as pictures (``photos``, services/photos.py).
 
     Messages are never merged: two messages in a row from the user stay two
     turns, so an instruction scoped to one message can't bleed into the next.
@@ -278,6 +278,8 @@ def get_history(
     phone_done = (_with_steps(conversation.user_id, _phone_lines(db, conversation.id, stopped_turns), stopped_turns,
                               carry_on=carry_on)
                   if records else {})
+    # Recent photos are pictures on their messages (her mind only: other readers of a history want its text).
+    pictured = photos.in_view(rows, step=HISTORY_STEP, current=current_message_id) if records else set()
     history: list[ChatTurn] = []
     kept: list[tuple[datetime, ChatTurn]] = []
     now = datetime.now(timezone.utc)
@@ -293,12 +295,17 @@ def get_history(
         if message.role == "assistant" and message.heard_chars is not None:
             # Interrupted voice reply: the model sees what the user heard.
             content = heard_text(content, message.heard_chars)
+        shown: list[dict] = []
         if message.image_ids:
-            attached = ", ".join(message.image_ids)
-            content = f"{content}\n\n[Attached image ids: {attached}]"
+            if message.id in pictured:
+                shown = photos.load(conversation.user_id, message.image_ids)
+            line = photos.label(message.image_ids, [p["id"] for p in shown], conversation.user_id)
+            content = f"{content}\n\n{line}".strip()
         if message.asset_ids:
             content = f"{content}\n\n[Attached files: {_file_labels(conversation.user_id, message.asset_ids)}]"
         turn: ChatTurn = {"role": message.role, "content": content}
+        if shown:
+            turn["photos"] = shown
         if records:
             turn["marker"] = _marker(message, zone, now, current=message.id == current_message_id,
                                      phone=phone_done.get(message.turn_id))
