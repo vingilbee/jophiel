@@ -236,7 +236,7 @@ def _payload(**kw):
 def test_desktop_actions_are_registered_observations():
     shaped = registry.normalize("desktop", "desktop_action", _payload())
     assert shaped.salience == "routine" and "chrome.exe" in shaped.summary
-    assert shaped.spec.consumers == ("memory", "learning")
+    assert shaped.spec.consumers == ("memory",)
     with pytest.raises(registry.ObservationInvalid):
         registry.normalize("desktop", "desktop_action", _payload(tool="teleport"))
 
