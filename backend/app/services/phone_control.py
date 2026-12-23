@@ -250,11 +250,13 @@ _stamps: dict[str, dict[str, list[tuple[float, str | None]]]] = {}
 _answered: dict[str, set[str]] = {}
 # user id -> turn id -> (the epoch, her moments: (when, the app in front, her line)); kept and dropped with its steps.
 _moments: dict[str, dict[str, tuple[int, list[tuple[float, str | None, str]]]]] = {}
+# user id -> the last turn whose hands acted and that she finished herself: (when, the epoch, the app, the turn).
+_left: dict[str, tuple[float, int, str | None, str]] = {}
 
 
 def _forget(user_id: uuid.UUID | str) -> None:
     """Drop a user's remembered turns (steps, their times and places, last screens, her moments). Under ``_lock``."""
-    for kept in (_steps, _screens, _stamps, _answered, _moments):
+    for kept in (_steps, _screens, _stamps, _answered, _moments, _left):
         kept.pop(str(user_id), None)
 
 
@@ -516,6 +518,28 @@ def answered(user_id: uuid.UUID | str, turn: uuid.UUID | str) -> None:
     with _lock:
         if str(turn) in (_steps.get(str(user_id)) or {}):
             _answered.setdefault(str(user_id), set()).add(str(turn))
+
+
+def left(user_id: uuid.UUID | str, turn: uuid.UUID | str, place: str | None, *, now: float | None = None) -> None:
+    """A turn whose hands acted ended with her own answer: where she left their phone (no wake: a fact only)."""
+    epoch = _epoch(user_id)
+    if epoch is None:
+        return
+    with _lock:
+        _left[str(user_id)] = (time.time() if now is None else now, epoch, place, str(turn))
+
+
+def left_at(user_id: uuid.UUID | str, *, now: float | None = None) -> tuple[float, str | None, str] | None:
+    """Where she last left their phone (when, the app, the turn), within ``RECENT_SECONDS``; same memory and wipe as
+    her screens."""
+    now = time.time() if now is None else now
+    epoch = _epoch(user_id)
+    off = _control_off(user_id)
+    with _lock:
+        kept = _left.get(str(user_id))
+        if off or epoch is None or kept is None or kept[1] != epoch or now - kept[0] >= RECENT_SECONDS:
+            return None
+        return kept[0], kept[2], kept[3]
 
 
 def _ago(seconds: float) -> str:

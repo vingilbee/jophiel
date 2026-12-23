@@ -1,5 +1,6 @@
-"""She looks at the phone again after a turn whose hands acted there (services/phone_look.py): when a look is
-scheduled, what drops it, and that only such a wake (never one someone else's words caused) has her hands."""
+"""Her come-backs to their phone (services/phone_look.py, PLAN_RELIABLE_HANDS.md): code never schedules a look, a
+turn whose hands acted leaves only a fact for her next moments, her own come-backs about the owner's request have the
+reply turn's hands, and a wake someone else's words caused never does."""
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +9,6 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
 
 from app.ai import chat as ai_chat
 from app.ai.context import AgentRuntimeContext
@@ -26,39 +26,52 @@ from db_support import create_conversation, create_user, database  # noqa: F401
 
 @pytest.fixture
 def ended(monkeypatch):
-    """Finish a turn's control synchronously, with the phone and the store faked; returns the looks scheduled."""
-    scheduled, state = [], {"superseded": False}
+    """Finish a turn's control synchronously, with the phone and the store faked; returns where she left it."""
+    left, state = [], {"superseded": False}
     monkeypatch.setattr(phone_actions, "record_line", lambda *args, **kwargs: None)
     monkeypatch.setattr(phone_actions, "act", lambda *args, **kwargs: None)
     monkeypatch.setattr(phone_control, "superseded", lambda *args, **kwargs: state["superseded"])
-    monkeypatch.setattr(phone_look, "schedule", lambda **kwargs: scheduled.append(kwargs))
+    monkeypatch.setattr(phone_control, "left", lambda *args, **kwargs: left.append(args))
 
     def finish(**fields):
         control = control_tools.PhoneControl(uuid.uuid4(), uuid.uuid4(), str(uuid.uuid4()),
                                              asked=fields.pop("asked", uuid.uuid4()), zone="America/Vancouver",
                                              steps=3, **fields)
+        control.place = "Spotify"
         control._finish()
         return control
 
-    return scheduled, state, finish
+    return left, state, finish
 
 
-def test_a_turn_whose_hands_acted_schedules_a_look(ended):
-    scheduled, _, finish = ended
+def test_a_turn_whose_hands_acted_schedules_nothing_and_notes_where_she_left_it(ended):
+    left, _, finish = ended
     control = finish(acted=True, ended=False, answered=True)
-    assert scheduled == [{"user_id": control.user_id, "conversation_id": control.conversation_id,
-                          "turn": control.turn, "asked": control.asked, "zone": "America/Vancouver"}]
+    assert left == [(control.user_id, control.turn, "Spotify")]
+    assert not hasattr(phone_look, "schedule")  # code's look is gone: only her own come_back_to brings her back
 
 
-@pytest.mark.parametrize("why", ["only_read", "taken_over", "superseded", "no_message", "stopped"])
-def test_no_look_after_reading_only_a_takeover_their_next_words_or_no_message(ended, why):
-    """"stopped": their voice stopped the turn before their words were a message (seen live 2026-11-25: the look
-    was booked in the two seconds before the transcript arrived)."""
-    scheduled, state, finish = ended
+@pytest.mark.parametrize("why", ["only_read", "taken_over", "superseded", "stopped"])
+def test_nothing_noted_after_reading_only_a_takeover_or_their_next_words(ended, why):
+    left, state, finish = ended
     state["superseded"] = why == "superseded"
-    finish(acted=why != "only_read", taken_over=why == "taken_over", ended=False, answered=why != "stopped",
-           **({"asked": None} if why == "no_message" else {}))
-    assert scheduled == []
+    finish(acted=why != "only_read", taken_over=why == "taken_over", ended=False, answered=why != "stopped")
+    assert left == []
+
+
+def test_where_she_left_it_is_a_fact_for_her_next_moments(monkeypatch):
+    user, turn = uuid.uuid4(), str(uuid.uuid4())
+    monkeypatch.setattr(phone_control, "_epoch", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(phone_control, "_control_off", lambda *args, **kwargs: False)
+    phone_control.left(user, turn, "Spotify", now=datetime(2026, 12, 21, 22, 33, tzinfo=timezone.utc).timestamp())
+    monkeypatch.setattr(phone_control.time, "time",
+                        lambda: datetime(2026, 12, 21, 22, 34, tzinfo=timezone.utc).timestamp())
+    monkeypatch.setattr(phone_look, "come_back_set", lambda *args: False)
+    line = phone_look.left_line(user, "UTC")
+    assert line.startswith("You left their phone at") and "22:33" in line and "in Spotify" in line
+    assert line.endswith("nothing is scheduled to bring you back to it.")
+    monkeypatch.setattr(phone_look, "come_back_set", lambda *args: True)
+    assert phone_look.left_line(user, "UTC") is None
 
 
 # --------------------------------------------------------------------------- #
@@ -82,18 +95,33 @@ def _registered(monkeypatch):
     return lambda context: asyncio.run(registered(context))
 
 
-def test_a_look_wake_has_her_hands_for_the_message_it_follows(monkeypatch):
+def test_a_come_back_about_their_request_has_her_hands(monkeypatch):
     registered = _registered(monkeypatch)
     asked = uuid.uuid4()
     look = AgentRuntimeContext(uuid.uuid4(), conversation_id=uuid.uuid4(), turn_id=uuid.uuid4(),
-                               phone="Notifications: shared", wake="look again", phone_look=asked)
+                               phone="Notifications: shared", wake="came due", phone_hands=True, phone_look=asked)
     assert set(control_tools.TOOL_NAMES) <= registered(look)
-    assert look.phone_control.asked == asked and look.phone_control.turn == str(look.turn_id)
+    assert look.phone_control.asked == asked and look.phone_control.on_wake
+    # Without their message known it still has them (the screen is for their request, not for that message).
+    beyond = replace(look, phone_look=None, phone_control=None)
+    assert set(control_tools.TOOL_NAMES) <= registered(beyond) and beyond.phone_control.asked is None
     # Not on any other wake, one someone else's words caused, or without a phone.
-    for other in (replace(look, phone_look=None, phone_control=None),
+    for other in (replace(look, phone_hands=False, phone_control=None),
                   replace(look, third_party=True, phone_control=None),
                   replace(look, phone=None, phone_control=None)):
         assert not set(control_tools.TOOL_NAMES) & registered(other)
+
+
+def test_which_wakes_are_come_backs_about_their_request():
+    due = {"kind": "wake", "input": {"asked_by": "user"}}
+    assert phone_look.hands(due)
+    assert phone_look.hands({"kind": "wake", "input": {"asked_by": "mind", "item": str(uuid.uuid4())}})
+    assert phone_look.hands({"kind": "wake", "input": {"asked_by": "mind", "look": {"own": True}}})
+    assert phone_look.hands({"kind": "mind", "input": {"autonomous": True, "wake": "condition"}})
+    assert not phone_look.hands({"kind": "wake", "input": {"asked_by": "mind"}})  # her own idea, nothing owed
+    assert not phone_look.hands({"kind": "mind", "input": {"autonomous": True, "wake": "thought"}})
+    assert not phone_look.hands({"kind": "wake", "input": {"asked_by": "user", "third_party": True}})
+    assert not phone_look.hands({"kind": "wake", "input": {"asked_by": "user", "phone_follow_up": {"p": 1}}})
 
 
 def test_a_reply_turns_control_carries_the_users_message(monkeypatch):
@@ -104,19 +132,24 @@ def test_a_reply_turns_control_carries_the_users_message(monkeypatch):
     assert reply.phone_control.asked == reply.source_message_id and reply.phone_control.zone == "Europe/Paris"
 
 
-def test_the_wake_reads_what_they_asked_and_leaves_the_choice_to_her():
+def test_her_look_reads_her_note_first_then_where_it_started(monkeypatch):
+    monkeypatch.setattr(phone_look, "screen_for", lambda info: uuid.uuid4())
+    monkeypatch.setattr(phone_look, "_did", lambda turn: "phone_press ×2, last: Pressed previous" if turn else None)
     ended_at = (datetime.now(timezone.utc) - timedelta(seconds=12)).isoformat()
     info = {"work_id": str(uuid.uuid4()), "reason": "due",
-            "input": {"origin": "phone_look:t", "look": {"text": "Okay, so, try to attack.", "ended_at": ended_at}}}
+            "input": {"about": "See whether the song after this one is bye X.",
+                      "look": {"own": True, "turn": "t", "text": "after this one play bye X", "ended_at": ended_at}}}
     text = coordinator.render_wake(info)
-    assert "Okay, so, try to attack." in text and "read_phone_screen" in text and "stay_silent" in text
-    assert "until 12 s ago" in text or "until 13 s ago" in text
-    assert phone_look.asked_of({"origin": "phone_look:t", "look": {"asked": "nope"}}) is None
-    assert phone_look.asked_of({"origin": "elsewhere", "look": {"asked": str(uuid.uuid4())}}) is None
+    note = text.index("What's left, as you wrote it: See whether the song after this one is bye X.")
+    assert note < text.index('Where it started, their message: "after this one play bye X"')
+    assert "What you already did on the turn that set it: phone_press ×2, last: Pressed previous" in text
+    assert "carry on" not in text and "nobody asked" not in text
+    assert phone_look.asked_of({"look": {"own": True, "asked": "nope"}}) is None
+    assert phone_look.asked_of({"origin": "phone_look:t", "look": {"asked": str(uuid.uuid4())}}) is None
 
 
 # --------------------------------------------------------------------------- #
-# Scheduling and validity (real PostgreSQL)
+# Her own looks (real PostgreSQL)
 # --------------------------------------------------------------------------- #
 
 
@@ -130,61 +163,6 @@ def talk(database):  # noqa: F811
         db.commit()
         return type("Talk", (), {"db": database, "user": user.id, "conversation": conversation.id,
                                  "message": message.id, "at": message.created_at})
-
-
-def _looks(talk):
-    with talk.db() as db:
-        return list(db.scalars(select(CoordinatorWork).where(CoordinatorWork.kind == "wake")
-                               .order_by(CoordinatorWork.created_at)))
-
-
-def test_a_look_is_a_wake_shortly_after_and_a_newer_one_replaces_it(talk):
-    now = datetime.now(timezone.utc)
-    first = phone_look.schedule(user_id=talk.user, conversation_id=talk.conversation, turn="t1",
-                                asked=talk.message, now=now)
-    second = phone_look.schedule(user_id=talk.user, conversation_id=talk.conversation, turn="t2",
-                                 asked=talk.message, now=now)
-    rows = {row.id: row for row in _looks(talk)}
-    assert rows[first].status == "cancelled" and rows[second].status == "queued"
-    work = rows[second]
-    assert abs((work.next_attempt_at - now).total_seconds() - phone_look.LOOK_SECONDS) < 1
-    assert work.input["origin"] == "phone_look:t2" and work.input["look"]["asked"] == str(talk.message)
-    assert work.input["look"]["text"] == "Okay, so, try to attack." and not work.input.get("third_party")
-    with talk.db() as db:
-        assert phone_look.valid(db, db.get(CoordinatorWork, second))
-
-
-def test_their_next_words_drop_the_look(talk):
-    work_id = phone_look.schedule(user_id=talk.user, conversation_id=talk.conversation, turn="t", asked=talk.message)
-    with talk.db() as db:
-        db.add(ChatMessage(conversation_id=talk.conversation, role="user", content="Uh, please say it again."))
-        db.commit()
-        assert not phone_look.valid(db, db.get(CoordinatorWork, work_id))
-    # And no new look follows that old message.
-    assert phone_look.schedule(user_id=talk.user, conversation_id=talk.conversation, turn="t2",
-                               asked=talk.message) is None
-
-
-def test_the_window_from_their_message_bounds_the_chain(talk):
-    at = talk.at if talk.at.tzinfo else talk.at.replace(tzinfo=timezone.utc)
-    inside = at + timedelta(seconds=phone_look.WINDOW_SECONDS - phone_look.LOOK_SECONDS - 5)
-    assert phone_look.schedule(user_id=talk.user, conversation_id=talk.conversation, turn="t", asked=talk.message,
-                               now=inside) is not None
-    late = at + timedelta(seconds=phone_look.WINDOW_SECONDS - phone_look.LOOK_SECONDS + 5)
-    assert phone_look.schedule(user_id=talk.user, conversation_id=talk.conversation, turn="t2", asked=talk.message,
-                               now=late) is None
-    with talk.db() as db:
-        work = db.scalar(select(CoordinatorWork).where(CoordinatorWork.kind == "wake"))
-        assert not phone_look.valid(db, work, now=at + timedelta(seconds=phone_look.WINDOW_SECONDS + 1))
-
-
-def test_a_look_never_follows_someone_elses_words(talk):
-    work_id = phone_look.schedule(user_id=talk.user, conversation_id=talk.conversation, turn="t", asked=talk.message)
-    with talk.db() as db:
-        work = db.get(CoordinatorWork, work_id)
-        work.input = {**work.input, "third_party": True}
-        db.commit()
-        assert not phone_look.valid(db, db.get(CoordinatorWork, work_id))
 
 
 # --------------------------------------------------------------------------- #
@@ -206,15 +184,14 @@ def test_her_own_come_back_to_the_phone_is_a_look_in_the_window(talk):
         assert phone_look.own_look(db, row, asked=talk.message, turn="t")
         db.commit()
         work_id = row.id
-    # Code's next look doesn't replace hers.
-    phone_look.schedule(user_id=talk.user, conversation_id=talk.conversation, turn="t2", asked=talk.message)
     with talk.db() as db:
         work = db.get(CoordinatorWork, work_id)
         assert work.status == "queued" and phone_look.is_own(work.input) and phone_look.valid(db, work)
         info = {"work_id": str(work_id), "input": work.input, "reason": "due"}
         assert phone_look.screen_for(info) == talk.message
         text = phone_look.render(info)
-        assert "you chose to come back to their phone" in text and "Check the battle near its end." in text
+        assert "you chose to come back to their phone" in text
+        assert "What's left, as you wrote it: Check the battle near its end." in text
         # Moving it keeps it a look.
         moved = _her_wake(talk, db, 60, moves=work)
         db.commit()
@@ -234,4 +211,12 @@ def test_her_own_look_past_the_window_or_after_their_words_comes_back_without_th
         db.commit()
         info = {"work_id": str(row.id), "input": row.input, "reason": "due"}
     assert phone_look.screen_for(info) is None
-    assert "Their screen isn't yours in this turn" in phone_look.render(info)
+    assert "their latest word stands over it" in phone_look.render(info)
+
+
+def test_a_come_back_set_by_a_turn_is_found(talk):
+    with talk.db() as db:
+        _her_wake(talk, db, 100)
+        db.commit()
+    assert phone_look.come_back_set(talk.user, "x")
+    assert not phone_look.come_back_set(talk.user, "y")

@@ -170,6 +170,7 @@ def _image(b64: str) -> dict:
 def _tools() -> list:
     """The tools as the model reads them; ``_look`` carries them out."""
     from langchain_core.tools import tool
+    from openai.lib._pydantic import to_strict_json_schema
 
     @tool
     def open_picture(picture: int) -> str:
@@ -191,7 +192,13 @@ def _tools() -> list:
         """Your verdict on every action of the stretch, once you've looked."""
         return ""
 
-    return [open_picture, zoom_picture, compare_pictures, judge_actions]
+    write = {"type": "function", "function": {
+        "name": "write_review", "description": "Your review of the stretch, once you've judged every action.",
+        "parameters": to_strict_json_schema(L.Review), "strict": True}}
+    return [open_picture, zoom_picture, compare_pictures, judge_actions, write]
+
+
+LOOKING_TOOLS = ("open_picture", "zoom_picture", "compare_pictures", "judge_actions")
 
 
 def _square(size: tuple[int, int], x: int, y: int, side: int) -> tuple[int, int, int, int]:
@@ -241,7 +248,7 @@ def investigate(stretch: P.Stretch, pictures: list[str], plain: list[str], marks
     from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
     from pydantic import ValidationError
 
-    from app.ai.agent import get_chat_model, invoke_private
+    from app.ai.agent import allowed_tools, get_chat_model, invoke_private
     from app.core.config import get_settings
     if model is None:
         settings = get_settings()
@@ -259,9 +266,13 @@ def investigate(stretch: P.Stretch, pictures: list[str], plain: list[str], marks
     content.append({"type": "text", "text": f"The actions to judge are steps {', '.join(map(str, todo))}. You can "
                                             f"look closer up to {L.LOOKS_MAX} times."})
     messages: list = [SystemMessage(L.system_prompt()), HumanMessage(content=content)]
+    # Every call is shown the same tools and only told which it may call (OpenAI's allowed_tools): the prompt cache
+    # reads the tools first, so a call with other tools (or a structured output instead) reads the whole stretch and
+    # every picture it opened again at full price (measured 2026-12-21: the review's last call was a third of it).
     tools = _tools()
-    free = model.bind_tools(tools)
-    forced = model.bind_tools(tools, tool_choice="judge_actions")
+    free = model.bind_tools(tools, tool_choice=allowed_tools(model, LOOKING_TOOLS))
+    forced = model.bind_tools(tools, tool_choice=allowed_tools(model, ["judge_actions"], mode="required"))
+    writer = model.bind_tools(tools, tool_choice=allowed_tools(model, ["write_review"], mode="required"))
     looks: list[str] = []
     given: dict[int, L.Verdict] = {}
     calls, asked_again = 0, False
@@ -304,11 +315,15 @@ def investigate(stretch: P.Stretch, pictures: list[str], plain: list[str], marks
             break
     verdicts, notes = L.check_verdicts(list(given.values()), stretch.steps, len(pictures))
     messages.append(HumanMessage(L.WRITE + "\n" + L.verdicts_text(verdicts)))
-    written = invoke_private(model.with_structured_output(L.Review, include_raw=True), messages)
-    _count(tokens, written["raw"])
-    if written["parsed"] is None:
-        raise ValueError(f"the review couldn't be read: {written['parsing_error']}")
-    review = written["parsed"]
+    written = invoke_private(writer, messages)
+    _count(tokens, written)
+    call = next((c for c in written.tool_calls if c["name"] == "write_review"), None)
+    if call is None:
+        raise ValueError(f"the review wasn't written: {written.response_metadata or written.content!r}"[:2000])
+    try:
+        review = L.Review.model_validate(call["args"])
+    except ValidationError as exc:
+        raise ValueError(f"the review couldn't be read: {exc}") from exc
     review.tallies = L.tallies(verdicts)
     notes += L.check_changes(review, verdicts)
     return Looked(review, verdicts, notes, looks, changed, calls + 1, tokens, looker_tokens)

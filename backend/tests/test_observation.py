@@ -681,3 +681,35 @@ def test_a_shared_file_and_her_reads_of_it_reach_memory_without_its_text(db, ali
     history = chat_service.get_history(db, conversation=conversation)
     assert f'[Attached files: "notes.txt" (id {record.asset_id})]' in history[0]["content"]
     assert not any("pineapple" in event.text for event in _events(db, alice))
+
+
+def test_what_she_read_online_reaches_memory_and_her_recall_finds_it(db, alice):
+    from app.ai import web_read
+    from app.ai.recall.contracts import RecallRequest
+    from app.services import recall
+
+    _start(db)
+    conversation = _conversation(db, alice)
+    turn = uuid.uuid4()
+    message = chat_service.add_message(db, conversation=conversation, role="user", content="who won the ballon d'or?",
+                                       turn_id=turn)
+    chat_service.add_message(db, conversation=conversation, role="assistant", content="Harry Kane.", turn_id=turn)
+    db.commit()
+    reading = web_read.Reading("Who won the 2026 Ballon d'Or?",
+                               [web_read.Claim("Harry Kane won the 2026 men's Ballon d'Or.", "https://www.uefa.com/n")])
+    observation.record(db, Report(  # her read, as search_web records it
+        user_id=alice.id, source="conversation", source_instance=str(conversation.id), source_event_key="web_read:1",
+        kind="web_read", message_id=message.id, payload=web_read.payload(reading),
+        occurred_at=datetime.now(timezone.utc)))
+    db.commit()
+    _tick(db, at=datetime.now(timezone.utc) + timedelta(seconds=40))
+    _tick(db, at=datetime.now(timezone.utc) + timedelta(seconds=80))
+
+    [kept] = _events(db, alice, "web_read")
+    assert kept.epistemic == "reported"
+    assert kept.text == ('You read online for "Who won the 2026 Ballon d\'Or?" (what pages said, not checked): '
+                         "Harry Kane won the 2026 men's Ballon d'Or. (uefa.com)")
+    now = datetime.now(timezone.utc)
+    found = recall.render_bundle(recall.search(db, RecallRequest(
+        user_id=alice.id, query="Ballon d'Or winner", purpose="explicit_search", now=now)), now=now, zone="UTC")
+    assert "You read online" in found and "uefa.com" in found

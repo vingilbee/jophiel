@@ -7,7 +7,7 @@
 Scoped to the authenticated user (session cookie), like the rest of the API.
 The handler stays thin — validation + inference live in the service layer.
 """
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from app.core.limiter import limiter
 
 from app.ai.MacroVision import PredictionMode
@@ -23,6 +23,7 @@ router = APIRouter(prefix="/predict", tags=["predict"])
 @limiter.limit("10/minute")
 async def predict_macros(
     request: Request,
+    response: Response,
     file: UploadFile = File(..., description="Food image to analyze"),
     mode: PredictionMode = Query(
         default="combined",

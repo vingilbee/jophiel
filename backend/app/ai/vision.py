@@ -42,6 +42,34 @@ words. If the screen is empty or unreadable, say exactly that."""
 _MAX_CAPTION_TOKENS = 120
 
 
+# What is kept of a photo once its pixels leave her conversation: what it shows, for remembering and finding it.
+_PHOTO_PROMPT = """\
+Someone sent this photo in a chat. Write down what it shows, so it can be remembered and found later without the photo.
+
+One to three plain sentences: the subject, the place or setting if it shows, what's going on, and what would tell this \
+photo from another like it (colours, objects, a title or sign that can be read). For a page, screenshot or document, \
+say what it is and what it's about, with its key text.
+
+Only what's visible. Don't guess who a person is, how people are related, or why it was sent. Never write out \
+passwords, one-time codes, full card, account or ID numbers: say that there is one. No preamble, no markdown."""
+_MAX_PHOTO_TOKENS = 400
+
+
+def describe_photo(jpeg_b64: str) -> str:
+    """What a photo shows, in a few sentences. Blocking; raises when the model fails or says nothing (the caller
+    tries again later)."""
+    settings = get_settings()
+    model = get_chat_model(settings.photo_description_model or settings.chat_model, max_tokens=_MAX_PHOTO_TOKENS)
+    reply = model.invoke([HumanMessage(content=[
+        {"type": "text", "text": _PHOTO_PROMPT},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + jpeg_b64, "detail": "high"}},
+    ])])
+    text = " ".join(extract_text(reply.content).split())
+    if not text:
+        raise ValueError("the model described nothing")
+    return text
+
+
 async def describe_screen(data: bytes, media_type: str) -> str | None:
     """One-line description of a screen frame, or None if it couldn't be made.
 

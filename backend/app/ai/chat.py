@@ -25,13 +25,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import json
 import logging
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
-from langchain_core.messages import AIMessageChunk, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.sessions import create_session
 from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
@@ -40,7 +39,7 @@ from mcp.types import Tool as MCPTool
 from app.ai.agent import build_agent, get_agent
 from app.ai.context import AgentRuntimeContext
 from app.ai.mcp_registry import build_server_config
-from app.ai.messages import ChatTurn, extract_text, refused, to_lc_messages
+from app.ai.messages import ChatTurn, extract_text, to_lc_messages
 from app.ai.loop_timing import LoopTimer
 from app.ai.phone_usage import UsageMeter
 from app.ai.prompts import build_prompt_parts
@@ -48,6 +47,8 @@ from app.ai.subagents import SUBAGENT_TAG, build_subagent_tool, subagents_for
 from app.ai.subagents.registry import SubAgentSpec
 from app.ai.tools.macrovision import macrovision_mcp_url, mint_scope_token
 from app.ai.tools.attachments import build_attachment_tools
+from app.ai.tools.web import build_web_tools
+from app.ai.tools.photos import build_photo_tools
 from app.ai.tools.desktop import build_desktop_tools
 from app.ai.tools.desktop_control import build_desktop_control_tools, screenshot_hook
 from app.ai.tools.desktop_control.tools import RECURSION_LIMIT as DESKTOP_RECURSION_LIMIT
@@ -59,6 +60,7 @@ from app.ai.tools.phone import build_exchange_tools, build_people_tools, build_p
 from app.ai.tools.phone_control import SCREEN_TOOLS as PHONE_SCREEN_TOOLS
 from app.ai.tools.phone_control import build_phone_control_tools
 from app.ai.tools.screen import build_look_at_screen
+from app.ai import tool_record
 from app.core.config import get_settings
 from app.services.phone_control import record_line as phone_control_record_line
 
@@ -191,6 +193,50 @@ async def _load_subagent_tools(
     return subagent_tools
 
 
+CACHE_POINT = {"mode": "explicit"}
+
+
+def _cache_point(message: BaseMessage) -> BaseMessage:
+    """Mark the end of ``message`` as a place OpenAI's prompt cache may write to and read from.
+
+    OpenAI reuses a cached prefix only where a request ends at a cache breakpoint: its latest user message, the end of
+    the opening system block, or one marked like this (measured 2026-12-21 on terra: two typed turns sharing ~10k
+    tokens of tools and standing prompt cached 0, because the earlier turn wrote only at its own last message, right
+    after a moment the next turn no longer has). The standing prompt and the history's newest points are marked
+    (``_cache_points``), so the next turn finds a write where its own prefix still matches: only the moment and the
+    newest exchange are sent fresh.
+    An assistant turn's text isn't marked (her replies come back as output items, which take no breakpoint).
+    """
+    if isinstance(message, AIMessage):
+        return message
+    content = message.content
+    if isinstance(content, str):
+        if not content:
+            return message
+        blocks: list = [{"type": "text", "text": content, "prompt_cache_breakpoint": CACHE_POINT}]
+    else:
+        blocks = list(content)
+        at = next((i for i in range(len(blocks) - 1, -1, -1)
+                   if isinstance(blocks[i], dict) and blocks[i].get("type") == "text"), None)
+        if at is None:
+            return message
+        blocks[at] = {**blocks[at], "prompt_cache_breakpoint": CACHE_POINT}
+    return message.model_copy(update={"content": blocks})
+
+
+def _cache_points(earlier: list[BaseMessage]) -> list[BaseMessage]:
+    """The history with its last user message marked (``_cache_point``). The next turn's request still holds that
+    message with everything before it unchanged, and OpenAI looks up earlier user messages' ends by itself, so it
+    reads back through here: only the newest exchange, the moment and what this evaluation answers are sent fresh.
+    (A request writes at most four: this, the standing prompt and the implicit one at the message it answers.)
+    """
+    marked = list(earlier)
+    at = next((i for i in range(len(marked) - 1, -1, -1) if isinstance(marked[i], HumanMessage)), None)
+    if at is not None:
+        marked[at] = _cache_point(marked[at])
+    return marked
+
+
 def _build_inputs(
     messages: Sequence[ChatTurn],
     context: AgentRuntimeContext,
@@ -204,8 +250,8 @@ def _build_inputs(
     # prompt and the history (services/chat.get_history keeps the window's start in place for several turns).
     earlier, last = list(messages[:-1]), list(messages[-1:])
     lc_messages: list[BaseMessage] = [
-        SystemMessage(standing),
-        *to_lc_messages(earlier),
+        _cache_point(SystemMessage(standing)),
+        *_cache_points(to_lc_messages(earlier)),
         SystemMessage(moment),
         *to_lc_messages(last),
     ]
@@ -213,9 +259,9 @@ def _build_inputs(
         # Her game as the user saw it when they spoke, on the in-flight message
         # only (never persisted): she sees it without a tool round trip.
         last = lc_messages[-1]
-        text = last.content if isinstance(last.content, str) else extract_text(last.content)
+        said = [{"type": "text", "text": last.content}] if isinstance(last.content, str) else list(last.content)
         lc_messages[-1] = HumanMessage(content=[
-            {"type": "text", "text": text},
+            *said,
             {"type": "text", "text": context.game_picture_note or "[Your game when the user spoke.]"},
             {"type": "image_url", "image_url": {
                 "url": "data:image/jpeg;base64," + base64.b64encode(context.game_picture).decode(),
@@ -285,6 +331,8 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     # never starts using the desktop on its own.
     hook = None
     reasoning = None
+    # Tools she sees listed but can't call this evaluation (allowed_tools: app/ai/agent.build_agent).
+    shown_only: set[str] = set()
     hands: frozenset[str] = frozenset()  # her phone-screen tools: thinking from their first answer on
     hands_model = None if context.model_override else settings.phone_control_model
     base_model = model  # specialists keep the turn's usual model (their calls run without reasoning)
@@ -302,6 +350,10 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     if (context.wake is None and context.game_event is None and context.nudge is None and not context.voice
             and reasoning is None and not context.model_override):
         reasoning = settings.message_mind_reasoning_effort
+    # Her mind on a typed message or a wake runs on mind_model; voice, games, nudges and overrides keep theirs.
+    if (context.mind is not None and model is None and not context.voice and context.game_event is None
+            and context.nudge is None and not context.model_override and settings.mind_model):
+        model = settings.mind_model
     if context.desktop is not None and context.desktop_usable and context.game_event is None and context.nudge is None:
         direct_tools.extend(build_desktop_control_tools(context.user_id, turn_id=context.turn_id,
                                                         conversation_id=context.conversation_id,
@@ -313,29 +365,36 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         reasoning = settings.desktop_control_reasoning_effort
         if not context.model_override and settings.desktop_control_model:
             model = settings.desktop_control_model
-    # Her phone (app/ai/tools/phone.py): every action on a reply to the user; the quiet ones on her own turns (a
-    # wake); none at all on a turn someone else's words caused (a notification, or what such a wake started or
-    # scheduled), however it was carried; never on game events (other players' chat) or nudges.
+    # Her phone (app/ai/tools/phone.py): every action on a reply to the user and on her come-backs about the owner's
+    # own request (services/phone_look.hands); the quiet ones on her other own turns (a wake); none at all on a turn
+    # someone else's words caused (a notification, or what such a wake started or scheduled), however it was
+    # carried; never on game events (other players' chat) or nudges. On any wake, nothing while the Jophiel app is
+    # in front.
     phone_reply = context.source_message_id is not None and context.wake is None
+    owner_wake = context.wake is not None and context.phone_hands and not context.third_party
     if (settings.redis_url and context.conversation_id is not None and not context.third_party
             and context.game_event is None and context.nudge is None and (phone_reply or context.wake is not None)):
-        direct_tools.extend(build_phone_tools(context.user_id, context.conversation_id, own_turn=not phone_reply,
-                                              message_id=context.source_message_id if phone_reply else None,
-                                              evaluation=context.mind))
-        # Who she knows on the phone (read only): the user's own reply turns, never a wake.
-        if phone_reply:
-            direct_tools.extend(build_people_tools(context.user_id, context.source_message_id))
+        direct_tools.extend(build_phone_tools(context.user_id, context.conversation_id,
+                                              own_turn=not phone_reply and not owner_wake, on_wake=not phone_reply,
+                                              message_id=context.source_message_id if phone_reply else None))
+        # Who she knows on the phone (read only): the user's own reply turns, never a wake. On a wake it's listed
+        # where a reply has it but can't be called (``shown_only``), so the wake's tools open the same way and
+        # OpenAI's prompt cache carries over from the reply before it (it reads the tools first).
+        people_tools = build_people_tools(context.user_id, context.source_message_id if phone_reply else None)
+        direct_tools.extend(people_tools)
+        if not phone_reply:
+            shown_only.update(t.name for t in people_tools)
         # Phase 9: her hands on their phone's screen (frontend-phone/PLAN_PHASE_9.md): the user's reply turns (typed
-        # or spoken), and a wake to look again after one of them used the screen, for what the user's message asked
-        # (services/phone_look.py; never a wake someone else's words caused: excluded above). Building them takes
-        # the phone's control for this turn: an older turn still acting there is answered taken_over. Its
-        # screenshots reach her through the picture hook. A turn whose hands acted schedules her next look.
+        # or spoken), and her come-backs about the owner's own request (services/phone_look.hands; never a wake
+        # someone else's words caused: excluded above). Building them takes the phone's control for this turn: an
+        # older turn still acting there is answered taken_over. Its screenshots reach her through the picture hook.
         asked = context.source_message_id if phone_reply else context.phone_look
-        if asked is not None and context.phone is not None and context.turn_id is not None:
+        if (phone_reply or owner_wake) and context.phone is not None and context.turn_id is not None:
             control_tools, context.phone_control = build_phone_control_tools(
-                context.user_id, context.conversation_id, turn_id=context.turn_id, asked=asked, zone=context.zone)
+                context.user_id, context.conversation_id, turn_id=context.turn_id, asked=asked, zone=context.zone,
+                on_wake=not phone_reply)
             direct_tools.extend(control_tools)
-            if context.mind is not None:  # her come_back_to(on="phone") can be a look of her own (phone_look)
+            if context.mind is not None and asked is not None:  # come_back_to(on="phone") can be a look (phone_look)
                 context.mind.phone_asked = asked
             hook = hook or screenshot_hook
             hands = frozenset(t.name for t in control_tools)
@@ -366,6 +425,15 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     if context.files and context.game_event is None:
         direct_tools.extend(build_attachment_tools(context.user_id, conversation_id=context.conversation_id,
                                                    message_id=context.source_message_id))
+    # Opening a photo they sent earlier (recent ones are on their messages): never on game-event turns or nudges.
+    if context.photos and context.game_event is None and context.nudge is None:
+        direct_tools.extend(build_photo_tools(context.user_id, zone=context.zone))
+        hook = hook or screenshot_hook
+    # Reading up online (the owner's decision, 2026-12-21: everywhere, voice and wakes with someone on the phone
+    # included): a separate reader sees the pages, she gets claims and links (app/ai/tools/web). Not on nudges.
+    if context.nudge is None:
+        direct_tools.extend(build_web_tools(context.user_id, conversation_id=context.conversation_id,
+                                            message_id=context.source_message_id, zone=context.zone))
     # Her working memory's tools: same exception (few, cheap, and the next turn must see the change).
     if context.memory_tools:
         # Her memory is open on a wake with someone on the phone too (PLAN_PEOPLE_P3.md): what she keeps there is
@@ -374,12 +442,19 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
                                                background=context.game_event is not None,
                                                wake=context.wake is not None, evaluation=context.mind,
                                                phone_scope=getattr(context.mind, "phone_scope", None)))
-        # "Forget that" (PLAN_PEOPLE_P2.md 2c): letting go, only on a reply to the user's own message.
+        # "Forget that" (PLAN_PEOPLE_P2.md 2c): letting go, only on a reply to the user's own message. On her own
+        # wakes it's listed there but can't be called (``shown_only``, as read_person above); a wake with someone on
+        # the phone has its own let_go.
+        from app.ai.tools.memory.let_go import build_let_go_tools
+
         if (context.source_message_id is not None and context.wake is None and context.game_event is None
                 and context.nudge is None and not context.third_party):
-            from app.ai.tools.memory.let_go import build_let_go_tools
-
             direct_tools.extend(build_let_go_tools(context.user_id, message_id=context.source_message_id))
+        elif (context.wake is not None and not context.third_party and context.game_event is None
+              and context.nudge is None and not any(t.name == "let_go" for t in direct_tools)):
+            listed = build_let_go_tools(context.user_id)
+            direct_tools.extend(listed)
+            shown_only.update(t.name for t in listed)
     # Her read tools over what she remembers: their results come straight back into this same loop.
     if context.recall_turn is not None:
         direct_tools.extend(build_recall_tools(context.recall_turn))
@@ -408,14 +483,14 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         # tool-less agent and can only serve the genuinely tool-less case.
         yield (build_agent(direct_tools, model=model, pre_model_hook=hook, reasoning=reasoning,
                            hands=hands, hands_reasoning=settings.phone_control_reasoning_effort,
-                           hands_model=hands_model) if direct_tools or reasoning else get_agent(model)), []
+                           hands_model=hands_model, shown_only=frozenset(shown_only)) if direct_tools or reasoning else get_agent(model)), []
         return
 
     subagent_tools = await _load_subagent_tools(server_config, specs, base_model, queue=queue)
     if not subagent_tools:
         yield (build_agent(direct_tools, model=model, pre_model_hook=hook, reasoning=reasoning,
                            hands=hands, hands_reasoning=settings.phone_control_reasoning_effort,
-                           hands_model=hands_model) if direct_tools or reasoning else get_agent(model)), []
+                           hands_model=hands_model, shown_only=frozenset(shown_only)) if direct_tools or reasoning else get_agent(model)), []
         return
 
     # Keep specs in step with the tools that actually built, so the prompt
@@ -424,7 +499,7 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     specs = [spec for spec in specs if spec.tool_name in live]
     yield build_agent([*direct_tools, *subagent_tools], model=model, pre_model_hook=hook, reasoning=reasoning,
                            hands=hands, hands_reasoning=settings.phone_control_reasoning_effort,
-                           hands_model=hands_model), specs
+                           hands_model=hands_model, shown_only=frozenset(shown_only)), specs
 
 def _run_config(context: AgentRuntimeContext) -> dict | None:
     """A desktop or phone-control turn alternates looking and acting many times: more graph steps than a chat turn
@@ -446,34 +521,32 @@ def _her_words(metadata: dict | None) -> bool:
     return "|" not in str(metadata.get("langgraph_checkpoint_ns") or "")
 
 
-ARGS_NOT_KEPT = {"phone_type"}  # what she types on their phone is never stored, refused or not
-
-
 class _ToolArgs:
-    """Her tool calls' arguments as they stream in pieces, by call id (kept only for a refused call's record)."""
+    """Her tool calls' arguments as they stream in, by call id (their main ones go on the evaluation's record:
+    app/ai/tool_record.py). Each model message's chunks are merged the way LangChain merges them, so the pieces of
+    a call line up however the API numbers them (the Responses API streams them differently from Chat Completions)."""
 
     def __init__(self) -> None:
-        self._by_index: dict[int, str] = {}
-        self._args: dict[str, str] = {}
+        self._messages: dict[str, AIMessage] = {}
 
-    def add(self, pieces) -> None:
-        for piece in pieces:
-            index = piece.get("index") or 0
-            if piece.get("id"):
-                self._by_index[index] = piece["id"]
-                self._args.setdefault(piece["id"], "")
-            call_id = self._by_index.get(index)
-            if call_id is not None and piece.get("args"):
-                self._args[call_id] += piece["args"]
+    def add(self, chunk: AIMessage, step=None) -> None:
+        """``step``: the model call it belongs to (its graph step): a chunk's own id isn't on every piece."""
+        key = str(step) if step is not None else (chunk.id or "_")
+        kept = self._messages.get(key)
+        merge = isinstance(chunk, AIMessageChunk) and isinstance(kept, AIMessageChunk)
+        self._messages[key] = kept + chunk if merge else chunk
 
     def of(self, call_id: str | None) -> dict | str | None:
-        raw = self._args.get(call_id or "")
-        if not raw:
+        if not call_id:
             return None
-        try:
-            return json.loads(raw)
-        except ValueError:
-            return raw[:500]
+        for message in self._messages.values():
+            for call in message.tool_calls or ():
+                if call.get("id") == call_id:
+                    return call.get("args") or None
+            for bad in getattr(message, "invalid_tool_calls", None) or ():
+                if bad.get("id") == call_id:
+                    return (bad.get("args") or "")[:500] or None
+        return None
 
 
 async def stream_chat(
@@ -514,13 +587,12 @@ async def stream_chat(
                         if chunk.name in PHONE_SCREEN_TOOLS:
                             # A phone screen is never stored: the record keeps which screen and app, not what's on it.
                             result = phone_control_record_line(result)
-                        action = {"tool": chunk.name, "status": getattr(chunk, "status", None), "result": result[:300]}
-                        if refused(result) and chunk.name not in ARGS_NOT_KEPT:
-                            action["args"] = calls.of(chunk.tool_call_id)  # what she asked for, to see why
+                        action = {"tool": chunk.name, "status": getattr(chunk, "status", None), "result": result[:300],
+                                  "args": tool_record.args_of(chunk.name, calls.of(chunk.tool_call_id))}
                         context.mind.actions.append(action)
                         continue
-                    if isinstance(chunk, AIMessageChunk) and chunk.tool_call_chunks:
-                        calls.add(chunk.tool_call_chunks)
+                    if isinstance(chunk, AIMessage) and (getattr(chunk, "tool_call_chunks", None) or chunk.tool_calls):
+                        calls.add(chunk, (metadata.get("langgraph_checkpoint_ns"), metadata.get("langgraph_step")))
                         continue
                     if not isinstance(chunk, AIMessageChunk):
                         continue

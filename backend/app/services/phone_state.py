@@ -196,6 +196,10 @@ def report(user_id: uuid.UUID | str, fields: dict, *, conversation_id: uuid.UUID
             # Phase 9: the master switch or Phone control went off: her short-term screen memory goes at once.
             from app.services import phone_control
             phone_control.wipe(user_id, client=client)
+        if "navigation" in changed:
+            # Her wakes on the trip (come_back_to on="navigation") come when it moves on, not on a clock.
+            from app.services import navigation_wakes
+            navigation_wakes.changed(user_id, fields.get("navigation"), since=at, client=client)
         if changed:
             client.rpush(MIND_WAKEUPS, "phone")
             client.ltrim(MIND_WAKEUPS, -100, -1)

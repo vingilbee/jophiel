@@ -200,15 +200,15 @@ def voice_socket(monkeypatch):
     cookie = auth.create_session(user)
     headers = {"Cookie": f"{settings.session_cookie_name}={cookie}", "Origin": settings.cors_origins[0]}
 
-    def say(synthesize) -> list[str]:
-        """Deliver one unprompted message to a live, idle voice session, with this TTS."""
+    def say(synthesize, sense: dict | None = None) -> list[str]:
+        """Deliver one unprompted message to a live, idle voice session (or one with these senses), with this TTS."""
         monkeypatch.setattr(chat.tts_service, "synthesize", synthesize)
         spoken.clear()
         message_id = str(uuid.uuid4())
         channel = chat.agent_say.channel(user.id)
         with TestClient(app, base_url="https://testserver") as client, \
                 client.websocket_connect("/api/chat/ws", headers=headers) as ws:
-            ws.send_json({"type": "sense", "hearing_enabled": True, "voice_state": "idle"})
+            ws.send_json({"type": "sense", **(sense or {"hearing_enabled": True, "voice_state": "idle"})})
             deadline = time.time() + 5
             while publisher.pubsub_numsub(channel)[0][1] < 1:
                 assert time.time() < deadline, "delivery loop never subscribed"
@@ -254,6 +254,17 @@ def test_a_message_said_in_full_is_marked_spoken(voice_socket):
     assert spoken == [message_id]
 
 
+def test_a_muted_call_still_hears_her(voice_socket):
+    # Muting closes their mic, not the call (PLAN_VOICE_OUTSIDE.md step 3).
+    spoken, message_id = voice_socket(_speaks, {"hearing_enabled": False, "call_live": True, "voice_state": "idle"})
+    assert spoken == [message_id]
+
+
+def test_no_call_means_text_only(voice_socket):
+    spoken, _ = voice_socket(_speaks, {"hearing_enabled": False, "call_live": False, "voice_state": "off"})
+    assert spoken == []
+
+
 @pytest.mark.parametrize("synthesize", [_tts_fails, _tts_silent, _tts_drops_mid_stream, _socket_drops],
                          ids=["tts-fails", "tts-silent", "tts-drops-mid-stream", "socket-drops"])
 def test_speech_that_failed_or_was_cut_off_is_not_marked_spoken(voice_socket, synthesize):
@@ -285,3 +296,19 @@ def test_synthesize_reports_a_stream_that_breaks_after_the_first_chunk(monkeypat
     assert chunks and report.failed
     # Callers that pass no report still just get the audio that came (no error).
     assert asyncio.run(run(None))
+
+
+def test_a_message_with_a_photo_from_the_phone_is_saved_and_acked(worker_socket):
+    import io
+
+    from PIL import Image
+
+    from app.services import image_store
+    out = io.BytesIO()
+    Image.new("RGB", (60, 40), "green").save(out, format="JPEG")
+    image_id = image_store.save_bytes(worker_socket.user_id, out.getvalue(), content_type="image/jpeg").image_id
+    turn_id = uuid.uuid4()
+    with worker_socket.client.websocket_connect("/api/chat/ws", headers=worker_socket.headers) as ws:
+        ws.send_json({**_run(turn_id, worker_socket.conversation_id), "image_ids": [image_id]})
+        frame = _until(ws, "ack")
+        assert frame["turn_id"] == str(turn_id), frame

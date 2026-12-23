@@ -109,7 +109,7 @@ def build_mind_tools(ev) -> list[BaseTool]:
     async def come_back_to(what: str, asked_by: Literal["user", "me"], in_seconds: int | None = None,
                            at: str | None = None, item: str | None = None, moves: str | None = None,
                            reason: str | None = None, their_urgency: str | None = None,
-                           phone: str | None = None, on: Literal["desktop", "phone"] | None = None) -> str:
+                           phone: str | None = None, on: Literal["desktop", "phone", "navigation"] | None = None) -> str:
         """Choose to come back to something later without waiting for them to write: you'll be woken then, with
         the situation as it is by then, and decide what it calls for (say something, act, put it off again, or
         let it go). Use it for whatever you'd otherwise lose: a check-in they asked for, keeping a promise at a
@@ -136,7 +136,9 @@ def build_mind_tools(ev) -> list[BaseTool]:
         comes back to them, in their chat, without it.
         on: "desktop" or "phone" when you're coming back to look at something there (an install finishing, a
         download): if you've used it again meanwhile (you already looked), the wake moves to that much time after
-        your last use instead of waking you for nothing.
+        your last use instead of waking you for nothing. "navigation" when you're coming back on their Maps trip:
+        you're woken as soon as the trip moves on (a new next step, the trip ending or starting), and at the time
+        you gave at the latest; the distance and time left changing don't wake you.
         """
         from app.ai.mind import when as W
 
@@ -249,8 +251,13 @@ def build_mind_tools(ev) -> list[BaseTool]:
                      " It replaces the time you had set for that item." if row.input.get("moved") else "")
             hint = ("" if moving is not None or not waking else
                     " This is a new, separate wake: to postpone the one that woke you instead, use moves.")
-            later = (f" If you use your {on} again before then, it moves to {W.span((due - now).total_seconds())} "
-                     "after your last use." if on else "")
+            if on == "navigation":
+                from app.services import navigation_wakes
+                later = (" You'll be woken sooner if their Maps trip moves on (now: "
+                         f"{navigation_wakes.describe((row.input or {}).get('trip'))}).")
+            else:
+                later = (f" If you use your {on} again before then, it moves to "
+                         f"{W.span((due - now).total_seconds())} after your last use." if on else "")
             return (f"Scheduled [wake:{str(row.id)[:8]}] for {W.describe(due, ev.zone)} "
                     f"({W.span((due - now).total_seconds())} from now).{moved}{kept}{hint}{later}{looking}"
                     + (f" (Read {'; '.join(read_as)}.)" if read_as else ""))
@@ -281,20 +288,4 @@ def build_mind_tools(ev) -> list[BaseTool]:
         tools += [come_back_to, drop_come_back]
         return tools
     tools += [think_it_over, stop_thinking, come_back_to, drop_come_back]
-
-    from app.services import follow_through
-
-    if follow_through.of(ev) is not None:
-        @tool
-        async def settle_attempt(attempt: str, outcome: Literal["achieved", "not_achieved", "unresolved"],
-                                 evidence: str) -> str:
-            """Say how an attempt of yours for this promise turned out (its id in brackets under FOLLOWING THROUGH),
-            only once a fresh report after the attempt is there (the device taking the command is not the result):
-            achieved / not_achieved when it shows that; unresolved when it can't tell. No fresh report yet: don't
-            settle, leave it pending; its check wakes you when there's something to read. The promise itself stays
-            as it is. evidence: what the fresh report shows, in a few words."""
-            return await asyncio.to_thread(follow_through.settle, ev, attempt, outcome, evidence)
-
-        tools.append(settle_attempt)
-
     return tools

@@ -316,10 +316,13 @@ def test_position_reply_is_encrypted_and_only_activity_is_persisted(channel, mon
                 assert rejected.status_code == 422 and "91.12345" not in rejected.text
                 assert channel.client.post(url, headers=auth_headers, json={"status": "done", "data": {
                     "lat": point[0], "lng": point[1], "accuracy_m": 4, "fix_at": "2026-11-22T02:00:00Z",
+                    "heading_deg": 47.5, "heading_source": "compass", "heading_accuracy": "ok",
                 }}).status_code == 204
                 relayed = listener.get_message(timeout=2)["data"].decode()
                 assert "point" in relayed and all(str(coord) not in relayed for coord in point)
-            assert result.result(timeout=5) == "Main Street"
+                assert "47.5" not in relayed and "compass" not in relayed
+            assert result.result(timeout=5) == (
+                "Main Street\nFacing north-east (compass: where the phone points).")
         assert receive(ws, "phone_activity")["text"] == "Used your location once"
     with channel.db() as db:
         [activity] = phone_actions.history(db, room)
@@ -369,7 +372,9 @@ def test_maps_tools_are_registered_only_on_direct_replies(monkeypatch):
     settings = get_settings().model_copy(update={"redis_url": "redis://unused"})
     monkeypatch.setattr(ai_chat, "get_settings", lambda: settings)
     monkeypatch.setattr(ai_chat, "build_server_config", lambda connections: {})
-    monkeypatch.setattr(ai_chat, "build_agent", lambda tools, **kwargs: {tool.name for tool in tools})
+    # The tools she can call (a wake also lists a reply's read_person, never callable there: app/ai/agent.py).
+    monkeypatch.setattr(ai_chat, "build_agent", lambda tools, shown_only=frozenset(), **kwargs:
+                        {tool.name for tool in tools if tool.name not in shown_only})
     monkeypatch.setattr(ai_chat, "get_agent", lambda *args: set())
     reply = AgentRuntimeContext(uuid.uuid4(), conversation_id=uuid.uuid4(), source_message_id=uuid.uuid4())
 
@@ -378,12 +383,12 @@ def test_maps_tools_are_registered_only_on_direct_replies(monkeypatch):
             return names
 
     assert asyncio.run(registered(reply)) == {"phone_action", "get_route", "search_places", "where_am_i",
-                                              "check_notifications", "read_person"}
+                                              "check_notifications", "read_person", "search_web"}
     # Her own turns get the quiet actions (tests/test_phone_phase8.py checks which); a turn someone else's words
-    # caused gets none, nor do nudges.
+    # caused gets none, nor do nudges. Reading online is on every turn but a nudge (app/ai/tools/web).
     own = replace(reply, source_message_id=None, wake="late result")
-    assert asyncio.run(registered(own)) == {"phone_action", "get_route", "search_places", "where_am_i"}
-    assert asyncio.run(registered(replace(own, third_party=True))) == set()
+    assert asyncio.run(registered(own)) == {"phone_action", "get_route", "search_places", "where_am_i", "search_web"}
+    assert asyncio.run(registered(replace(own, third_party=True))) == {"search_web"}
     assert asyncio.run(registered(replace(reply, nudge="say hello"))) == set()
 
 
@@ -423,7 +428,8 @@ def test_route_and_nearby_return_only_human_readable_location_data(monkeypatch):
     places = json.loads(asyncio.run(nearby.ainvoke({"query": "pharmacy", "nearby": True})))
     assert places == [{"name": "Pharmacy", "address": "High Street", "open_now": False,
                        "opening_hours": ["Monday: 9 AM–5 PM"], "place_id": "pharmacy-id",
-                       "approx_distance_m": google_maps.distance_m(position, (21.13, 34.87))}]
+                       "approx_distance_m": google_maps.distance_m(position, (21.13, 34.87)),
+                       "direction": "north-west"}]
     assert [request["travelMode"] for request in calls[:2]] == ["TWO_WHEELER", "DRIVE"]
 
 
@@ -463,7 +469,9 @@ def test_place_ids_resolve_in_a_fresh_turn(monkeypatch):
     navigate, route, *_ = tools.build_phone_tools(user, room)
     destination = {"destination_place_id": result["place_id"]}
     assert "250 m" in asyncio.run(route.ainvoke({**destination, "origin_place_id": "station-id"}))
-    assert asyncio.run(navigate.ainvoke({"action": "navigate_to", **destination})) == "Opened Maps → Museum"
+    monkeypatch.setattr(tools, "NAVIGATION_WAIT_SECONDS", 0.2)
+    assert asyncio.run(navigate.ainvoke({"action": "navigate_to", **destination})).startswith(
+        "Opened Maps → Museum\nNo Maps trip reported")
     assert asyncio.run(navigate.ainvoke({"action": "navigate_to", "destination_place_id": "invalid-id"})) == (
         "Maps couldn't find that place ID."
     )

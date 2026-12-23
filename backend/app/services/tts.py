@@ -187,16 +187,54 @@ class SpeechReport:
         self.failed = False
 
 
-async def synthesize(text: str, report: SpeechReport | None = None) -> AsyncIterator[bytes]:
-    """Stream PCM for `text` from the sidecar.
+OPENAI_SAMPLE_RATE = 24000  # the speech API's "pcm": 16-bit signed little-endian mono at 24 kHz, no header
+OPENAI_SPEECH_URL = "https://api.openai.com/v1/audio/speech"
 
-    Yields nothing more if the sidecar is down or errors -- voice degrades to a
+
+def sample_rate() -> int:
+    """The rate of the PCM ``synthesize`` yields: announced in ``audio_start`` (the phone plays what it's told)."""
+    settings = get_settings()
+    return OPENAI_SAMPLE_RATE if settings.tts_engine == "openai" else settings.tts_sample_rate
+
+
+@lru_cache(maxsize=1)
+def _openai_client() -> httpx.AsyncClient:
+    # Pooled per event loop and kept alive between clauses (app/ai/openai_http.py): no TLS handshake per clause.
+    from app.ai import openai_http
+    return openai_http.async_client()
+
+
+async def synthesize(text: str, report: SpeechReport | None = None) -> AsyncIterator[bytes]:
+    """Stream PCM for `text`, at ``sample_rate()``: from the sidecar, or from OpenAI's speech API when
+    ``tts_engine`` is "openai".
+
+    Yields nothing more if the engine is down or errors -- voice degrades to a
     text-only reply rather than breaking the turn. The stream still ends
     quietly; ``report`` (when given) records that it failed.
     """
     settings = get_settings()
     text = text.strip()
     if not text:
+        return
+
+    if settings.tts_engine == "openai":
+        if not settings.openai_api_key:
+            if report is not None:
+                report.failed = True
+            return
+        request = dict(method="POST", url=OPENAI_SPEECH_URL,
+                       headers={"Authorization": f"Bearer {settings.openai_api_key}"},
+                       json={"model": settings.tts_openai_model, "voice": settings.tts_openai_voice,
+                             "input": text, "response_format": "pcm"},
+                       timeout=settings.tts_timeout_seconds)
+        try:
+            async with _openai_client().stream(**request) as resp:
+                resp.raise_for_status()
+                async for aligned in _sample_aligned(_chunks(resp)):
+                    yield aligned
+        except (httpx.HTTPError, OSError):
+            if report is not None:
+                report.failed = True
         return
 
     url = f"{settings.tts_sidecar_url.rstrip('/')}/tts"
@@ -219,3 +257,7 @@ async def synthesize(text: str, report: SpeechReport | None = None) -> AsyncIter
         return
 
 
+async def _chunks(resp: httpx.Response) -> AsyncIterator[bytes]:
+    async for chunk in resp.aiter_bytes():
+        if chunk:
+            yield chunk

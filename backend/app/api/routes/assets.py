@@ -1,5 +1,5 @@
 """Upload and retrieve user-owned files (documents she can read, Blender/3D assets)."""
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile, status
 from app.core.limiter import limiter
 from fastapi.responses import FileResponse
 
@@ -27,7 +27,7 @@ def get_slide_image(token: str) -> FileResponse:
 @router.post("", response_model=AssetOut, status_code=status.HTTP_201_CREATED, dependencies=[Depends(validate_origin)])
 @limiter.limit("10/minute")
 async def upload_asset(
-    request: Request, background: BackgroundTasks, file: UploadFile = File(...),
+    request: Request, response: Response, background: BackgroundTasks, file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
 ) -> AssetOut:
 

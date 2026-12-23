@@ -78,6 +78,7 @@ class Message:
     text: str
     zone: str | None = None  # the zone the speaker's client reported, when known
     source: dict = field(default_factory=dict)  # {"app": message id} / {"phone": conversation, "event": id}
+    photo: str = ""  # what photos sent with it show, as the app described them: never the speaker's words
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,7 @@ class Stretch:
 
     def spoke(self) -> bool:
         """Someone other than her said something here (a stretch only she spoke in has nothing to keep)."""
-        return any(m.who is not None and m.text.strip() for m in self.messages)
+        return any(m.who is not None and (m.text.strip() or m.photo) for m in self.messages)
 
 
 # --------------------------------------------------------------------------- #
@@ -308,6 +309,9 @@ Also:
   value again.
 - The messages may be speech transcripts and misheard: never keep something from a phrase that doesn't make sense
   in context; when unsure keep nothing.
+- [A photo they sent shows: …] is what a photo on that message shows, described by the app: not their words, so never
+  quote it as something they said. A photo is worth keeping for what it tells you of their life, together with what was
+  said about it ("this is my sister" beside it says who that is). Don't guess who or whose something in it is.
 - Don't guess at diagnoses, labels for someone's personality, or anything they didn't say or plainly show.
 {phone_rules}"""
 
@@ -339,6 +343,10 @@ def _cut(text: str | None, limit: int) -> str:
     return words if len(words) <= limit else words[: limit - 1] + "…"
 
 
+def _said(m: Message, limit: int) -> str:
+    return " ".join(filter(None, (_cut(m.text, limit), m.photo)))
+
+
 def _who(stretch: Stretch, ref: str | None) -> str:
     if ref is None or ref == SELF_REF:
         return "You"
@@ -359,9 +367,9 @@ def render(stretch: Stretch) -> str:
         out.append(f"- {p.ref} = {p.name}{whose} ({how}{', wrote here' if p.spoke else ''})")
     if stretch.before:
         out += ["", "Before this stretch (already kept; for what it continues):"]
-        out += [f"   [{m.label}] {_who(stretch, m.who)}: {_cut(m.text, 400)}" for m in stretch.before]
+        out += [f"   [{m.label}] {_who(stretch, m.who)}: {_said(m, 400)}" for m in stretch.before]
     out += ["", f"This stretch ({len(stretch.messages)} messages):"]
-    out += [f"{m.ref} [{m.label}] {_who(stretch, m.who)}: {_cut(m.text, MESSAGE_CHARS)}" for m in stretch.messages]
+    out += [f"{m.ref} [{m.label}] {_who(stretch, m.who)}: {_said(m, MESSAGE_CHARS)}" for m in stretch.messages]
     if stretch.known:
         out += ["", "What you remember of them (k ref, who it's about, who told you):"]
         for k in stretch.known:

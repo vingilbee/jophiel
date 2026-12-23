@@ -201,6 +201,8 @@ of your turns (when you chose silence and why, what your tools did), your notes 
 you're still trying to understand about them, your earlier looks back at conversations with them, and the questions
 you already have open.
 
+[A photo they sent shows: …] is what a photo on that message shows, described by the app: not their words.
+
 Think it over the way a person would, for each person here:
 - What was going on? What did they want from this stretch: something done, company, to tell you something, to see
   what you'd do? Did it change along the way?

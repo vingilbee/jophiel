@@ -12,10 +12,14 @@ to be complete.
 from __future__ import annotations
 
 import io
+import json
 import logging
+import math
 import re
+import time
 import wave
 from functools import lru_cache
+from pathlib import Path
 
 from app.core.config import get_settings
 
@@ -29,20 +33,21 @@ logger = logging.getLogger(__name__)
 # quiet clip ("wait" over the tail of the assistant's own voice) can still come
 # back as 喂 or 웨이, and the agent then answers in that language. A prompt
 # biases the model far more strongly than the language code does.
-# No example phrases in it: on near-silent audio these models can echo prompt
-# words back as a transcript, which would put "stop" in the user's mouth.
-TRANSCRIBE_PROMPT = "The speaker is talking in English to Jophiel, nicknamed Jofy."
-# While the user plays Minecraft with Columbina: game words the model would
-# otherwise hear as everyday ones ("sheep" as "ship", "creeper" as "keeper").
-# Only nouns, and no command words, for the echo reason above; a transcript made
-# of nothing but these words is treated as an echo and dropped.
+# No example phrases and no names in it: in noise these models fall back on the
+# prompt's words. Seen 2026-12-22 on a bus: every "Jofy" / "Jophiel" of the trip
+# was invented, never said. Her name, when it is said, is spelled by fix_name.
+TRANSCRIBE_PROMPT = "The speaker is talking in English."
+# While the user plays Minecraft: game words the model would otherwise hear as
+# everyday ones ("sheep" as "ship", "creeper" as "keeper"). Only nouns, and no
+# command words or names, for the reasons above; a transcript made of nothing
+# but these words is treated as an echo and dropped.
 MINECRAFT_WORDS = (
     "sheep", "wool", "bed", "creeper", "zombie", "skeleton", "spider", "enderman",
     "pickaxe", "crafting table", "furnace", "torch", "cobblestone", "oak logs",
     "planks", "iron", "diamond", "village", "cave", "Nether",
 )
 MINECRAFT_PROMPT = (
-    "The speaker is talking in English to Jophiel (Jofy) while playing Minecraft, so they may "
+    "The speaker is talking in English while playing Minecraft, so they may "
     "mention " + ", ".join(MINECRAFT_WORDS) + "."
 )
 _PROMPT_WORDS = {w for phrase in MINECRAFT_WORDS for w in phrase.lower().split()} | {
@@ -50,11 +55,20 @@ _PROMPT_WORDS = {w for phrase in MINECRAFT_WORDS for w in phrase.lower().split()
 }
 # A transcript sharing this many words in a row with a prompt is the prompt read
 # back (seen live: "The speaker is talking in English while playing Minecraft,
-# so they may mention sheep, ..." and "context: ### The speaker is ...").
+# so they may mention sheep, ..." and "context: ### The speaker is ..."). A
+# shorter run is an echo only when it is the whole transcript ("in English.").
 _ECHO_RUN = 4
+# A transcript that opens with a bare label and a colon ("context:", "prompt:")
+# is the request read back, not speech. A time ("10:30") is not a label.
+_LABEL = re.compile(r"^\s*[A-Za-z]+\s*:(?!\d)")
+# How sure the transcriber was, from its own token log-probabilities: a measure
+# of the audio, never of the words. Until a probe has set it (a week of
+# var/stt.jsonl outside), nothing is dropped for it: None records only.
+MIN_MEAN_PROBABILITY: float | None = None
+TRACE = Path("var/stt.jsonl")
 # Her name ("Jo-fy-el") and nickname ("Jofy") spelled the way the transcriber
 # guesses them. Only spellings that aren't English words, so a real "jovial" is
-# never rewritten; the prompt's names are what steer that one.
+# never rewritten.
 _NAME_VARIANTS = re.compile(
     r"\bjo[\s-]?(?:ph|f|ff)(?:i|y|ee|ie)[\s-]?(?:e|ie)?l+e?\b", re.IGNORECASE,
 )
@@ -113,17 +127,53 @@ async def transcribe(pcm: bytes, sample_rate: int, *, minecraft: bool = False) -
     audio = pcm_to_wav(pcm, sample_rate)
 
     prompt = MINECRAFT_PROMPT if minecraft else TRANSCRIBE_PROMPT
-    text = await _create(client, settings.stt_model, audio, prompt=prompt)
-    if is_wrong_script(text) and settings.stt_model != FALLBACK_MODEL:
+    model = settings.stt_model
+    text, probs = await _create(client, model, audio, prompt=prompt)
+    if is_wrong_script(text) and model != FALLBACK_MODEL:
         logger.warning("STT returned non-English script; retrying with %s", FALLBACK_MODEL)
-        text = await _create(client, FALLBACK_MODEL, audio, prompt=prompt)
-    if is_wrong_script(text):
-        # Still not English: better to hear nothing than to switch languages.
-        return ""
-    if is_prompt_echo(text):
+        model = FALLBACK_MODEL
+        text, probs = await _create(client, model, audio, prompt=prompt)
+    outcome = _judge(text, probs)
+    _trace({
+        "at": time.time(), "model": model, "seconds": round(seconds, 2), "minecraft": minecraft,
+        "tokens": len(probs), **confidence(probs), "outcome": outcome,
+    })
+    if outcome == "echo":
         logger.warning("STT echoed its prompt; treating it as silence")
+    if outcome != "kept":
         return ""
     return fix_name(text)
+
+
+def _judge(text: str, probs: list[float]) -> str:
+    if not text:
+        return "empty"
+    if is_wrong_script(text):
+        # Still not English: better to hear nothing than to switch languages.
+        return "wrong_script"
+    if is_prompt_echo(text):
+        return "echo"
+    mean = confidence(probs).get("mean_p")
+    if MIN_MEAN_PROBABILITY is not None and mean is not None and mean < MIN_MEAN_PROBABILITY:
+        return "unsure"
+    return "kept"
+
+
+def confidence(probs: list[float]) -> dict:
+    """Mean and lowest token probability of a transcript; nothing when the model gave none (whisper-1)."""
+    if not probs:
+        return {}
+    return {"mean_p": round(sum(probs) / len(probs), 4), "min_p": round(min(probs), 4)}
+
+
+def _trace(row: dict) -> None:
+    """Numbers only: never the transcript."""
+    try:
+        TRACE.parent.mkdir(parents=True, exist_ok=True)
+        with TRACE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:  # noqa: BLE001 - a count is never worth a turn
+        pass
 
 
 def fix_name(text: str) -> str:
@@ -136,19 +186,23 @@ def _runs(words: list[str], n: int) -> set[tuple[str, ...]]:
     return {tuple(words[i:i + n]) for i in range(len(words) - n + 1)}
 
 
-_PROMPT_RUNS = set().union(*(_runs(re.findall(r"[a-z]+", p.lower()), _ECHO_RUN)
-                             for p in (TRANSCRIBE_PROMPT, MINECRAFT_PROMPT)))
+_PROMPT_TEXTS = tuple(" ".join(re.findall(r"[a-z]+", p.lower())) for p in (TRANSCRIBE_PROMPT, MINECRAFT_PROMPT))
+_PROMPT_RUNS = set().union(*(_runs(p.split(), _ECHO_RUN) for p in _PROMPT_TEXTS))
 
 
 def is_prompt_echo(text: str) -> bool:
     """True when a transcript is the model reading its prompt back on
-    near-silent audio: several game-prompt words and nothing else, or any
-    stretch of the prompt's own sentence. One word ("Sheep.") is a real answer
-    and is kept."""
+    near-silent audio: several game-prompt words and nothing else, a stretch of
+    the prompt's own sentence, the whole transcript a piece of it, or a label
+    and a colon. One word ("Sheep.") is a real answer and is kept."""
+    if _LABEL.match(text):
+        return True
     words = re.findall(r"[a-z]+", text.lower())
     if len(words) >= 3 and all(w in _PROMPT_WORDS for w in words):
         return True
-    return bool(_runs(words, _ECHO_RUN) & _PROMPT_RUNS)
+    if _runs(words, _ECHO_RUN) & _PROMPT_RUNS:
+        return True
+    return len(words) >= 2 and any(f" {' '.join(words)} " in f" {p} " for p in _PROMPT_TEXTS)
 
 
 def is_wrong_script(text: str) -> bool:
@@ -159,7 +213,9 @@ def is_wrong_script(text: str) -> bool:
     return sum(1 for c in letters if _CJK.match(c)) * 2 > len(letters)
 
 
-async def _create(client, model: str, audio: bytes, *, prompt: str) -> str:
+async def _create(client, model: str, audio: bytes, *, prompt: str) -> tuple[str, list[float]]:
+    """The transcript and, from the gpt-4o models, each token's probability (whisper-1 gives none)."""
+    extra: dict = {"include": ["logprobs"]} if model.startswith("gpt-4o") else {}
     try:
         result = await client.audio.transcriptions.create(
             model=model,
@@ -168,8 +224,14 @@ async def _create(client, model: str, audio: bytes, *, prompt: str) -> str:
             # this alone isn't enough.
             language="en",
             prompt=prompt,
+            **extra,
         )
     except Exception as e:  # openai raises a family of errors; treat alike
         logger.exception("Speech transcription failed")
         raise STTError("Transcription failed.") from e
-    return (getattr(result, "text", "") or "").strip()
+    probs = []
+    for token in getattr(result, "logprobs", None) or []:
+        logprob = getattr(token, "logprob", None)
+        if logprob is not None:
+            probs.append(math.exp(logprob))
+    return (getattr(result, "text", "") or "").strip(), probs

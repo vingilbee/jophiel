@@ -57,7 +57,6 @@ WAKES = ("mind", "wake")
 # A scheduled reconsideration is kept this long past its time (the worker was down): then it wakes her as late.
 WAKE_GRACE = timedelta(days=30)
 WAKE_MAX_AHEAD = timedelta(days=60)
-FOLLOW_KEYS = ("follow_item", "follow_check", "follow_transition")  # a follow-through check's identity
 # A wake that's about looking at her desktop or the phone (``on``) moves instead of firing when she has used it
 # since: to the same delay after her last use, at most this many times (then it fires).
 ON_BODIES = ("desktop", "phone")
@@ -238,6 +237,11 @@ def _last_use(user_id: uuid.UUID, body: str) -> float | None:
     except Exception:  # noqa: BLE001 - unknown: it fires as set
         logger.exception("coordinator: last use of %s unreadable", body)
         return None
+
+
+def _trip_now(user_id: uuid.UUID) -> dict:
+    from app.services import navigation_wakes
+    return navigation_wakes.now_trip(user_id)
 
 
 def _reset(work: CoordinatorWork, now: datetime) -> bool:
@@ -581,7 +585,7 @@ def schedule_wake(db, *, user_id: uuid.UUID, conversation_id: uuid.UUID, about: 
                   asked_by: str = "mind", origin_message: uuid.UUID | None = None,
                   their_urgency: str | None = None, moves: CoordinatorWork | None = None,
                   reason: str | None = None, third_party: bool = False,
-                  phone_follow_up: dict | None = None, extra: dict | None = None,
+                  phone_follow_up: dict | None = None,
                   on: str | None = None) -> CoordinatorWork:
     """Keep the mind's choice to come back to something at ``due_at`` (UTC), in the conversation it chose it in.
     The caller commits.
@@ -597,9 +601,9 @@ def schedule_wake(db, *, user_id: uuid.UUID, conversation_id: uuid.UUID, about: 
     else's words woke (a phone notification): the wake gets no device action either, through every revision.
     ``phone_follow_up`` (affinity B3, services/phone_replies.py ``follow_up_for``): who and where on the phone it's a
     follow-up with, by stable ids (never a draft): kept through revisions, and it makes the wake ``third_party``.
-    ``extra``: what its producer reads back when it comes due (services/follow_through.py: the attempt a check is
-    about), kept on its input as is. ``on``: ``desktop`` / ``phone`` when she's coming back to look at something
-    there: her using it again before it's due moves it (``_reset``), kept through revisions."""
+    ``on``: ``desktop`` / ``phone`` when she's coming back to look at something
+    there: her using it again before it's due moves it (``_reset``), kept through revisions; ``navigation``: the
+    phone's Maps trip moving on brings it forward (``services/navigation_wakes.py``), ``due_at`` is the latest."""
     now = _now()
     if due_at.tzinfo is None:
         raise ValueError("a due time needs its time zone")
@@ -629,7 +633,7 @@ def schedule_wake(db, *, user_id: uuid.UUID, conversation_id: uuid.UUID, about: 
         chain = old.get("chain") or str(moves.id)
         inherited = {k: old.get(k) for k in ("purpose", "asked_by", "origin_message", "origin", "their_urgency",
                                              "first_scheduled_at", "item", "channel_identity_id", "third_party",
-                                             "phone_follow_up", "on", "look", *FOLLOW_KEYS)}
+                                             "phone_follow_up", "on", "look")}
         revisions = list(old.get("revisions") or [])
         # A follow-up with someone on the phone keeps its recipient through every revision: the same intention never
         # moves to another person or conversation (a new one is a new come_back_to).
@@ -676,9 +680,9 @@ def schedule_wake(db, *, user_id: uuid.UUID, conversation_id: uuid.UUID, about: 
                **({"on": on or inherited.get("on"), "delay_s": max(0.0, (due_at - now).total_seconds()),
                    "since": now.isoformat(), "resets": 0}
                   if (on or inherited.get("on")) in ON_BODIES else {}),
-               # A check on a follow-through attempt stays that check through every move (services/follow_through.py).
-               **{k: v for k, v in {**{k: inherited.get(k) for k in FOLLOW_KEYS}, **(extra or {})}.items()
-                  if k in FOLLOW_KEYS and v},
+               # On the trip (services/navigation_wakes.py): the trip as it is now; a report that differs wakes it.
+               **({"on": "navigation", "trip": _trip_now(user_id)}
+                  if (on or inherited.get("on")) == "navigation" else {}),
                **({"third_party": True} if third_party or phone_follow_up or inherited.get("third_party")
                   else {})})
     db.add(row)
@@ -850,10 +854,7 @@ def follow_up_still_valid(work_id: uuid.UUID) -> tuple[bool, dict | None]:
             from app.services import autonomous_speech
             if not autonomous_speech.valid(db, work):
                 return False, None
-        from app.services import phone_look
-        if phone_look.is_look(work.input) and not phone_look.is_own(work.input) and not phone_look.valid(db, work):
-            return False, None  # their window closed or they wrote since: their new turn holds the phone
-        # (A look she chose herself still wakes her then, without the screen: phone_look.screen_for.)
+        # (A look she chose herself still wakes her past its window, without the screen: phone_look.screen_for.)
         trigger = _trigger(db, work)
         promised = awaiting(db, work)
         if work.kind != "wake" and trigger is not None and trigger.conversation_sequence is not None \
@@ -873,12 +874,9 @@ def follow_up_still_valid(work_id: uuid.UUID) -> tuple[bool, dict | None]:
         if work.input.get("autonomous"):
             from app.services import autonomous_speech
             info["speech_facts"] = autonomous_speech.facts(db, work)
-        from app.services import follow_through
-        follow = follow_through.of(info)
-        if follow is not None:
-            act = (work.result or {}).get("conclusion") if follow.check is None else None
-            say = ((work.input or {}).get("extra") or {}).get("say") if follow.check is None else None
-            info["follow_through"] = follow_through.lines(db, work.user_id, follow, act=act, say=say)
+        from app.services import promise_conditions
+        if promise_conditions.item_of(info) is not None:
+            info["condition"] = promise_conditions.render(db, info)
         return True, info
 
 
@@ -894,10 +892,8 @@ def render_wake(info: dict) -> str:
     never shown."""
     r = info.get("result") or {}
     reason, inp = info.get("reason"), info.get("input") or {}
-    from app.services import follow_through
-    follow = follow_through.of(info)
-    if follow is not None:
-        return "\n".join(follow_through.render(follow, info.get("follow_through") or []))
+    if info.get("condition"):
+        return info["condition"]
     from app.services import phone_look
     if phone_look.is_look(inp):
         return phone_look.render(info)
@@ -907,7 +903,13 @@ def render_wake(info: dict) -> str:
         whose = {"user": "a check-in they asked you for", "mind": "something you chose to come back to"}.get(
             inp.get("asked_by"), "something you scheduled")
         lines = [f"[wake:{str(info.get('work_id') or '')[:8]}] came due: {whose}.",
-                 f"What you wrote when you set it: {inp.get('about') or r.get('about')}"]
+                 f"What's left, as you wrote it when you set it: {inp.get('about') or r.get('about')}"]
+        set_by = str(inp.get("scheduled_by") or "")
+        if set_by.startswith("turn:") and (did := phone_look._did(set_by[5:])):
+            lines.append(f"What you already did on the turn that set it: {did}")
+        if inp.get("on") == "navigation":
+            from app.services import navigation_wakes
+            lines.append(navigation_wakes.woke_line(inp))
         if info.get("late"):
             lines.append("It came due a while ago: you couldn't be woken then. Check whether it still matters.")
         if inp.get("item"):

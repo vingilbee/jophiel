@@ -1,9 +1,10 @@
 """Her hands on the user's phone screen (frontend-phone/PLAN_PHASE_9.md): she sees the screen, then taps, types,
 scrolls, swipes and presses back / home, one step at a time, on the real screen in front of the user.
 
-Offered on reply turns (the user wrote or spoke to her, in the app or a background voice call) and on her look again
-after one whose hands acted (services/phone_look.py: same message, its window); never on her other own turns, never
-on a turn someone else's words caused (app/ai/chat.py decides). Like her desktop tools they sit on
+Offered on reply turns (the user wrote or spoke to her, in the app or a background voice call) and on her
+come-backs about the owner's own request (services/phone_look.hands, 2026-12-21); never on her other own turns, never
+on a turn someone else's words caused (app/ai/chat.py decides). On a wake nothing is done while the Jophiel app is in
+front (``IN_FRONT``: they may be writing to her); on a reply turn back / home still leave it. Like her desktop tools they sit on
 the orchestrator itself: she looks, acts and looks again in one loop.
 
 - **Seeing.** Every action but ``end_phone_control`` answers with the screen after it settles: its numbered items
@@ -22,9 +23,9 @@ the orchestrator itself: she looks, acts and looks again in one loop.
 - **Limits.** ``MAX_ACTIONS_PER_TURN`` per turn; the user tapping Stop on the banner or their new words end her control for the turn
   (``taken_over``, or ``taken_over_after`` when the action itself happened first), and she's told to stop.
 - **Afterwards** (``PhoneControl.finish``, when the turn ends however it ends): ``end_control`` when control is
-  still on, one chat line for the turn ("Used your phone in Spotify, 9 steps"), and, when her hands acted and nobody
-  took over, a look again shortly after (``phone_look.schedule``) when the turn ended with her answer (not when it
-  was stopped). Each step is kept as one line for the next turn (``phone_control.note_step``): what she did (with
+  still on, one chat line for the turn ("Used your phone in Spotify, 9 steps"), and, when her hands acted and she
+  ended the turn herself, a note for her next moments that she left their phone there (``phone_control.left``; no
+  wake: she comes back only through her own ``come_back_to``). Each step is kept as one line for the next turn (``phone_control.note_step``): what she did (with
   what she said she was tapping) and the screen's first line, and the turn's latest screen as text
   (``phone_control.note_screen``), so a turn cut off by the user's new words is read back step by step, with where
   things stood. Screens are never stored; her
@@ -49,7 +50,7 @@ from app.ai.tools import phone_changed, phone_grounding, phone_picture, phone_un
 from app.ai import practice as practice_notes
 from app.ai import place_memory as place_pictures
 from app.ai import strategy as strategy_notes
-from app.services import phone_actions, phone_control, phone_look, place_memory, practice, strategy
+from app.services import phone_actions, phone_control, place_memory, practice, strategy
 
 log = logging.getLogger(__name__)
 
@@ -141,8 +142,9 @@ class PhoneControl:
     latest: str | None = None
     size: tuple[int, int] | None = None  # the latest screen's picture, in its pixels (width, height)
     picture: str | None = None  # the latest screen's picture as the phone sent it (base64 JPEG), for phone_tap_on
-    asked: uuid.UUID | None = None  # the user's message this turn (or the look it's on) answers
+    asked: uuid.UUID | None = None  # the user's message this turn (or the come-back it's on) answers
     zone: str | None = None
+    on_wake: bool = False  # a come-back of hers, not a reply turn: nothing while the Jophiel app is in front
     answered: bool = False  # the turn ended with her own answer (said something, or chose silence): not stopped
     items: dict[int, str] = field(default_factory=dict)  # the latest screen's numbered items, as labelled
     place: str | None = None  # the app in front on the latest screen
@@ -198,16 +200,10 @@ class PhoneControl:
         except Exception:  # noqa: BLE001 - the phone ends control itself 20 s after her last action
             log.exception("phone_control: finishing the turn's control")
             return
-        # What's on the screen keeps going after she answers: her hands acted and nobody took over, so she looks
-        # again shortly (services/phone_look.py; whether anything is left is hers to judge then).
-        # Only a turn she finished herself: one the user's new words stopped is theirs again, even before those
-        # words arrive as a message (a voice barge-in stops it seconds before the transcript exists).
-        if self.acted and self.answered and not self.taken_over and not superseded and self.asked is not None:
-            try:
-                phone_look.schedule(user_id=self.user_id, conversation_id=self.conversation_id, turn=self.turn,
-                                    asked=self.asked, zone=self.zone)
-            except Exception:  # noqa: BLE001 - no look again: the turn itself is unaffected
-                log.exception("phone_control: scheduling her look again")
+        # A fact for her next moments, never a wake: she left their phone here (whether a come-back of hers is set
+        # is read when the moment is). Only a turn she finished herself: one the user's new words stopped is theirs.
+        if self.acted and self.answered and not self.taken_over and not superseded:
+            phone_control.left(self.user_id, self.turn, self.place)
 
 
 def _below_first(text: str, line: str | None) -> str:
@@ -221,12 +217,12 @@ def _below_first(text: str, line: str | None) -> str:
 
 def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, turn_id: uuid.UUID,
                               asked: uuid.UUID | None = None, zone: str | None = None,
-                              ) -> tuple[list[BaseTool], PhoneControl]:
+                              on_wake: bool = False) -> tuple[list[BaseTool], PhoneControl]:
     """The phone-control tools for one reply turn, and the turn's control (``finish`` it when the turn ends).
     Building them takes the user's phone control for this turn: an older turn still acting is answered
     ``taken_over`` from now on."""
     turn = str(turn_id)
-    control = PhoneControl(user_id, conversation_id, turn, asked=asked, zone=zone)
+    control = PhoneControl(user_id, conversation_id, turn, asked=asked, zone=zone, on_wake=on_wake)
     phone_control.begin_turn(user_id, turn)
 
     def stopped() -> str | None:
@@ -260,6 +256,10 @@ def build_phone_control_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *,
             return why, None
         if not control.allowed:
             return "Not done: start with read_phone_screen. Nothing was done.", None
+        if control.on_wake and acting:
+            from app.ai.tools.phone import IN_FRONT, jophiel_in_front
+            if await asyncio.to_thread(jophiel_in_front, user_id):
+                return IN_FRONT.replace("Nothing was sent", "Nothing was done"), None
         index = control.steps
         control.steps += 1
         control.acted = control.acted or acting

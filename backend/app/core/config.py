@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     # One read_attachment call returns at most this many characters of the file; one reply at most the second.
     attachment_read_chars: int = 16_000
     attachment_turn_chars: int = 48_000
+    # Her reading online (services/web_read.py): a separate reader with OpenAI's web search and no other tool; it
+    # answers with claims and links, never page text. Searches per evaluation, and the longest one read may take.
+    web_read_model: str = "gpt-6-luna"
+    web_read_reasoning_effort: str | None = "low"
+    web_reads_per_turn: int = 4
+    web_read_max_seconds: float = 45.0
     # The bridge is an explicit opt-in because it controls a desktop Blender
     # process. Keep it bound to loopback unless Blender is isolated elsewhere.
     blender_tools_enabled: bool = False
@@ -92,6 +98,8 @@ class Settings(BaseSettings):
     # a small one: this runs per *changed* frame the agent is asked about, and
     # its whole job is to compress ~1300 tokens of pixels into ~40 of text.
     screen_caption_model: str = "gpt-4.1-mini"
+    # Writes what a photo the user sent shows, once, in the background (services/photos.py). None → ``chat_model``.
+    photo_description_model: str | None = None
 
     # --- AI chatbot (LangChain + OpenAI) ---
     # Uses OPENAI_API_KEY below, shared with memory, vision, and speech.
@@ -133,6 +141,10 @@ class Settings(BaseSettings):
     # Replies to a typed message of theirs: she thinks before she decides what they meant (2026-11-28, the user's
     # choice; before, these stayed on chat_reasoning_effort "none"). Voice replies stay quick. None: no thinking.
     message_mind_reasoning_effort: str | None = "low"
+    # Her mind's model on typed messages and every wake (option 3, the owner's choice 2026-12-21: terra kept her
+    # promises and used the screen where luna pressed at once; scripts/hands_eval.py). Voice replies stay on
+    # voice_chat_model, games on game_mind_model, specialists on chat_model. None: chat_model.
+    mind_model: str | None = "gpt-6.1-terra"
     chat_max_tokens: int = 4096
     # Only this many persisted messages are replayed into a live turn. The DB
     # remains the complete transcript; this is the agent's bounded working
@@ -238,6 +250,12 @@ class Settings(BaseSettings):
     tts_timeout_seconds: float = 60.0
     # Sample rate the sidecar emits (16-bit mono PCM). Must match engine output.
     tts_sample_rate: int = 32000
+    # Where her voice comes from (temporary, 2026-12-22: away from the Mac's GPU the CPU sidecar is slow): "local"
+    # = the sidecar above, her fine-tuned voice; "openai" = OpenAI's speech API (another voice, 24 kHz PCM, paid per
+    # character; reuses `openai_api_key`). gpt-4o-mini-tts is deprecated, shut down 2027-01-06.
+    tts_engine: Literal["local", "openai"] = "local"
+    tts_openai_model: str = "gpt-4o-mini-tts"
+    tts_openai_voice: str = "coral"
     # Determine whether Fillers Output enabled or not
     # Optional pre-rendered acknowledgement while the first clause is prepared.
     # Disabled by default: latency work should improve the real answer rather
