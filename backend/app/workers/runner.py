@@ -9,7 +9,7 @@ import redis
 from app.core.config import get_settings
 from app.services import system_status
 from app.workers import (
-    agent_events, chat, desktop, file_deletion, game_practice, learning,
+    agent_events, chat, desktop, file_deletion, game_practice, guidance, learning,
     memory, mind, photos, push, recall_embeddings, observation,
     whatsapp,
 )
@@ -114,6 +114,9 @@ def run(stop: threading.Event | None = None) -> None:
             worker_specs.append(("trajectory", learning.trajectory_once, "macrovision:trajectory:wakeups", 2.0))
         # Phone pushes (frontend-phone/PLAN_PHASE_0-3.md phase 2): her messages the user hasn't seen anywhere.
         worker_specs.append(("push", push.run_once, "macrovision:push:wakeups", 1.0))
+        # A trip she's guiding (services/guidance.py): each new Maps step, its lines written beside her replies, and
+        # their audio. The model runs on the chat worker's loop: this thread only starts them.
+        worker_specs.append(("guidance", guidance.run_once, "macrovision:guidance:wakeups", 1.0))
         # What a photo the user sent shows, in words (services/photos.py): one small model call each, after her reply.
         worker_specs.append(("photos", photos.run_once, "macrovision:photos:wakeups", 3.0))
         # Embedding memory events for recall: background, batched; recall works before it catches up.

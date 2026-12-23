@@ -110,6 +110,9 @@ class AgentRuntimeContext:
     mind_state: str | None = None
     mind: Any = None
     wake: str | None = None
+    # Set on an evaluation that only writes the lines of a trip she's guiding (workers/guidance.py): why she's awake,
+    # and she has the guidance tools alone.
+    guidance: str | None = None
     # Woken by someone else's words (a phone notification), or by what such a wake started or scheduled: no device
     # action at all this turn (app/ai/chat.py; docs/PHONE_PHASE_8_AFFINITY.md O1).
     third_party: bool = False

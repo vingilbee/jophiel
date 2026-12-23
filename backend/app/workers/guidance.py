@@ -1,0 +1,172 @@
+"""The guidance worker (services/guidance.py): follows every trip she's guiding, and for each new step runs one
+evaluation of her mind that only writes its lines, beside any reply she's in (the owner's decision, 2026-12-23: only
+these run alongside; everything else stays one job at a time per conversation). It also makes the lines' audio.
+
+``run_once`` never waits for a model: it brings the trips up to the phone's last report, then starts what's due on
+the chat worker's turn loop (its connections are warm). A step that passes while its lines are being written stops
+that evaluation: lines she already kept are kept, and the new step's evaluation starts at once.
+"""
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import contextlib
+import logging
+import time
+import uuid
+
+from sqlalchemy import select
+
+from app.ai import AgentRuntimeContext, prompts, stream_chat
+from app.db.models import ChatJob, Conversation, GuidedTrip, User
+from app.db.session import SessionLocal
+from app.services import chat as chat_service
+from app.services import guidance, memory_manager, mind_turn
+from app.services import tts as tts_service
+from app.workers import chat as chat_worker
+
+logger = logging.getLogger(__name__)
+
+WRITE_SECONDS = 60.0  # an evaluation still going after this is stopped: Maps' own line stands in
+AUDIO_SECONDS = 30.0
+
+_writing: dict[uuid.UUID, concurrent.futures.Future] = {}  # the line-writing under way, per trip
+
+
+def run_once() -> bool:
+    guidance.sync_all()
+    for line_id, wordings in guidance.claim_audio():
+        _start(make_audio(line_id, wordings))
+    for trip_id, step in guidance.claim_steps():
+        if (before := _writing.pop(trip_id, None)) is not None:
+            before.cancel()  # its step has passed
+        _writing[trip_id] = _start(write_lines(trip_id, step))
+    for trip_id in [t for t, running in _writing.items() if running.done()]:
+        _writing.pop(trip_id)
+    return False  # everything started runs on its own: wait for the next report or second
+
+
+def _start(work) -> concurrent.futures.Future:
+    future = asyncio.run_coroutine_threadsafe(work, chat_worker._turn_loop())
+    future.add_done_callback(_ended)
+    return future
+
+
+def _ended(future: concurrent.futures.Future) -> None:
+    if not future.cancelled() and (error := future.exception()) is not None:
+        logger.error("guidance: a line or its audio failed", exc_info=error)
+
+
+# --------------------------------------------------------------------------- #
+# Writing a step's lines
+# --------------------------------------------------------------------------- #
+
+def _prepare(trip_id: uuid.UUID, step: int):
+    """What this evaluation reads (blocking), or None when the trip or the step is over already."""
+    with SessionLocal() as db:
+        trip = db.get(GuidedTrip, trip_id)
+        if trip is None or trip.status != "on" or trip.step_seq != step:
+            return None
+        conversation = db.get(Conversation, trip.conversation_id)
+        user = db.get(User, trip.user_id)
+        if conversation is None or user is None:
+            return None
+        history = chat_service.get_history(db, conversation=conversation, records=True, zone=trip.zone)
+        replying = db.scalar(select(ChatJob.turn_id).where(
+            ChatJob.conversation_id == trip.conversation_id, ChatJob.status == "processing",
+            ChatJob.user_message_id.is_not(None)).order_by(ChatJob.created_at.desc()).limit(1))
+        user_id, conversation_id, zone, name = trip.user_id, trip.conversation_id, trip.zone, user.name
+        came = trip.step_at.timestamp() if trip.step_at is not None else time.time()
+    ev = mind_turn.prepare_guidance(user_id=user_id, conversation_id=conversation_id, zone=zone, user_name=name,
+                                    turn_id=uuid.uuid5(trip_id, f"step:{step}"))
+    now = ev.situation()
+    if ev.trip_step is None:  # the trip couldn't be read for "Now": her lines are still for the step she's woken for
+        ev.trip_step = step
+    notes, watch = chat_worker._talk_learning(user_id)
+    context = AgentRuntimeContext(
+        user_id=user_id, user_name=name, personality=chat_worker._personality(), talk_notes=notes, talk_watch=watch,
+        working_memory=memory_manager.view_for(user_id, user_name=name), now=now,
+        turn_boundary=ev.boundary(), mind=ev, guidance=_why(replying), zone=zone, turn_id=ev.request_id,
+        conversation_id=conversation_id)
+    return ev, [*history, {"role": "user", "content": prompts.WAKE_TRIGGER}], context, came
+
+
+def _why(replying: uuid.UUID | None) -> str:
+    """Why she's awake, as facts: what this evaluation is, and the reply she's giving beside it."""
+    lines = ["The trip you're guiding is at a new step (under Now, with the lines waiting and what was said so far). "
+             "This evaluation is only for its lines: it runs beside your replies, so it answers none of their "
+             "messages, and only what you keep with say_at reaches them. Anything you write here as a reply is seen "
+             "by nobody."]
+    if replying is not None:
+        so_far = " ".join(chat_worker.said_so_far(replying).split())
+        lines.append("Beside this you're answering their latest message right now; that reply so far: "
+                     + (f'"{so_far[-600:]}"' if so_far else "(no words yet)."))
+    return "\n\n".join(lines)
+
+
+async def write_lines(trip_id: uuid.UUID, step: int) -> None:
+    began = time.time()
+    prepared = await asyncio.to_thread(_prepare, trip_id, step)
+    if prepared is None:
+        return
+    ev, messages, context, came = prepared
+    marks: dict[str, float] = {}
+    spent = {"calls": 0, "input": 0, "cached": 0, "output": 0}
+
+    def mark(stage: str, **dims) -> None:
+        if stage == "loop_tool_end" and dims.get("tool") == "say_at":
+            marks.setdefault("first_line", time.time())
+        elif stage == "loop_model_end":
+            spent["calls"] += 1
+            for key in ("input", "cached", "output"):
+                spent[key] += dims.get(f"{key}_tokens") or 0
+
+    prepared_at = time.time()
+    outcome, error = "silent", None
+    try:
+        async with asyncio.timeout(WRITE_SECONDS), contextlib.aclosing(
+                stream_chat(messages=messages, context=context, on_stage=mark)) as events:
+            async for _ in events:
+                pass  # her words here go nowhere: what counts is what she kept (say_at)
+    except asyncio.CancelledError:
+        outcome = "cancelled"  # the step passed
+        raise
+    except Exception as exc:  # noqa: BLE001 - Maps' own line stands in
+        outcome, error = "failed", f"{type(exc).__name__}: {exc}"[:300]
+        logger.exception("guidance: writing the lines of step %s failed", step)
+    finally:
+        def record() -> None:
+            mind_turn.finish(ev, outcome=outcome, reply="", assistant_message_id=None, error=error)
+            guidance.note({
+                "op": "written", "trip": str(trip_id), "step": step, "outcome": outcome, "model": ev.model,
+                "kept": sum(1 for a in ev.actions if a.get("tool") == "say_at"
+                            and str(a.get("result") or "").startswith("Kept")),
+                "started_after_step_ms": round((began - came) * 1000),
+                "prepare_ms": round((prepared_at - began) * 1000),
+                "first_line_after_step_ms": round((marks["first_line"] - came) * 1000) if marks else None,
+                "took_ms": round((time.time() - began) * 1000), **spent})
+        await asyncio.shield(asyncio.to_thread(record))
+
+
+# --------------------------------------------------------------------------- #
+# Their audio
+# --------------------------------------------------------------------------- #
+
+async def make_audio(line_id: uuid.UUID, wordings: dict[str, str]) -> None:
+    """Every wording of a line, whole, in her current voice."""
+    made = await asyncio.gather(*(_speech(words) for words in wordings.values()))
+    await asyncio.to_thread(guidance.keep_audio, line_id, dict(zip(wordings, made)), tts_service.sample_rate())
+
+
+async def _speech(words: str) -> bytes:
+    """Empty when it couldn't be made whole: half an instruction is worse than a notification."""
+    report = tts_service.SpeechReport()
+    pcm = bytearray()
+    try:
+        async with asyncio.timeout(AUDIO_SECONDS), contextlib.aclosing(
+                tts_service.synthesize(words, report)) as chunks:
+            async for chunk in chunks:
+                pcm += chunk
+    except TimeoutError:
+        return b""
+    return b"" if report.failed else bytes(pcm)

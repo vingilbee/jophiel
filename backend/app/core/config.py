@@ -335,6 +335,8 @@ class Settings(BaseSettings):
     # One evaluation of her mind per wake (services/mind_turn.py): one trace line each (ids, labels, counts,
     # timings; no message or memory text), with the coordinator's lifecycle lines.
     mind_turn_log_path: str = "var/mind_turns.jsonl"
+    # Live guidance (services/guidance.py): when steps came, lines were written, made and said (numbers only).
+    guidance_log_path: str = "var/guidance.jsonl"
     # The phone's check (services/phone_reply_check.py): each outgoing-message verdict, one line each (diagnostic
     # only, never shown to the user).
     phone_check_log_path: str = "var/phone_checks.jsonl"

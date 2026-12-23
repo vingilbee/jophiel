@@ -526,6 +526,83 @@ class PhoneActivity(Base, TimestampMixin):
 
 
 # --------------------------------------------------------------------------- #
+# Live guidance (services/guidance.py): a Maps trip she guides, and the lines she wrote for it ahead of time.
+# --------------------------------------------------------------------------- #
+
+class GuidedTrip(Base):
+    """A Maps trip she guides the user on (``guide_trip``): on until they arrive, stop it, or the trip is gone. The
+    step is the one the phone last reported; ``step_seq`` counts them. ``written_seq``: the last step her
+    line-writing was started for (services/guidance.py claims a step once)."""
+
+    __tablename__ = "guided_trips"
+    __table_args__ = (
+        CheckConstraint("status IN ('on', 'ended')", name="ck_guided_trips_status"),
+        Index("uq_guided_trips_on", "user_id", unique=True, postgresql_where=text("status = 'on'")),
+        Index("ix_guided_trips_conversation", "conversation_id", "started_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False)
+    zone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="on", server_default="on")
+    # stopped (she did) / trip_over (Maps shows no trip any more) / no_trip (none ever started) / phone_lost
+    end_reason: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    step_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    written_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    step_text: Mapped[str | None] = mapped_column(Text, nullable=True)  # as Maps words it
+    distance_text: Mapped[str | None] = mapped_column(String(40), nullable=True)  # at the last report, not live
+    eta_text: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    step_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    missing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # no trip shown
+    # She is sending Maps somewhere else: the next step reported belongs to the new trip.
+    rerouted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")  # what the phone has
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class GuidedTripLine(Base):
+    """One line for one step of a guided trip, written before it's said. ``source``: ``her`` (her own words) or
+    ``maps`` (Maps' own instruction, the backup, never recorded as hers). ``moment``: ``soon`` (a heads-up, waits for
+    a pause) or ``now`` (the turn itself, cuts in). ``step_seq`` is empty while it's for a step still to come (matched
+    by Maps' words). Only the phone's answer makes a line said, cut or notified."""
+
+    __tablename__ = "guided_trip_lines"
+    __table_args__ = (
+        CheckConstraint("source IN ('her', 'maps')", name="ck_guided_trip_lines_source"),
+        CheckConstraint("moment IN ('soon', 'now')", name="ck_guided_trip_lines_moment"),
+        CheckConstraint("status IN ('making', 'ready', 'failed', 'replaced', 'passed', 'played', 'cut', 'dropped', "
+                        "'notified')", name="ck_guided_trip_lines_status"),
+        Index("ix_guided_trip_lines_trip", "trip_id", "created_at"),
+        Index("ix_guided_trip_lines_making", "created_at", postgresql_where=text("status = 'making'")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    trip_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("guided_trips.id", ondelete="CASCADE"), nullable=False)
+    step_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    step_text: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(String(8), nullable=False)
+    moment: Mapped[str] = mapped_column(String(8), nullable=False)
+    distance_m: Mapped[int] = mapped_column(Integer, nullable=False)
+    words: Mapped[str] = mapped_column(Text, nullable=False)
+    cut_in_words: Mapped[str | None] = mapped_column(Text, nullable=True)  # said when it cuts in on someone
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="making", server_default="making")
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # its audio
+    # Which versions have audio, in seconds ({"plain": 2.1, "cut_in": 1.4}); the audio itself is in Redis.
+    audio: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    sample_rate: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # What became of it, from the phone.
+    version: Mapped[str | None] = mapped_column(String(8), nullable=True)  # plain / cut_in
+    heard_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cut_in_on: Mapped[str | None] = mapped_column(String(8), nullable=True)  # user / her
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+# --------------------------------------------------------------------------- #
 # People she meets through the phone (phase 8 affinity, docs/PHONE_PHASE_8_AFFINITY_B1.md): names, opaque ids and
 # her own sent text only, never anyone else's message text. services/phone_people.py.
 # --------------------------------------------------------------------------- #

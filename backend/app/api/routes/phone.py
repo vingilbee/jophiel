@@ -5,6 +5,7 @@ Bearer-authenticated phone sessions only (``POST /api/auth/token``): the device 
 registered it and is deleted with it (sign-out, ``DELETE``). Business logic is in services/phone_devices.py.
 """
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -17,11 +18,11 @@ from app.core.limiter import limiter
 from app.db.models import PhoneDevice, User
 from app.db.session import get_db
 from app.schemas.phone import (
-    DeviceOut, DeviceRegister, DeviceUpdate, PhoneActionResult, PhoneActionResultFrame, PhoneNotificationsFrame,
+    DeviceOut, DeviceRegister, DeviceUpdate, GuidanceOut, GuidanceOutcome, PhoneActionResult, PhoneActionResultFrame, PhoneNotificationsFrame,
     PhoneNotificationsOut, PhoneNotificationsReport, PhonePlaceOut, PhoneStateOut, PhoneStateReport,
 )
 from app.services import auth as auth_service
-from app.services import google_maps, phone_actions, phone_devices, phone_notifications, phone_state
+from app.services import google_maps, guidance, phone_actions, phone_devices, phone_notifications, phone_state
 
 router = APIRouter(prefix="/phone", tags=["phone"])
 
@@ -131,6 +132,33 @@ async def post_action_result(
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Phone action result unavailable") from None
     if not accepted:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Phone action not found")
+
+
+@router.get("/guidance", response_model=GuidanceOut)
+def get_guidance(session: PhoneSession = Depends(phone_session)) -> dict:
+    """The trip she's guiding and the lines to say on it (services/guidance.py). Read again on every ``guidance``
+    frame or push, on connecting, and when Maps shows a new step."""
+    return guidance.for_phone(session.user.id)
+
+
+@router.get("/guidance/lines/{line_id}/audio/{version}", response_class=Response)
+def get_line_audio(line_id: UUID, version: Literal["plain", "cut_in"],
+                   session: PhoneSession = Depends(phone_session)) -> Response:
+    """One wording of a line, whole: 16-bit mono PCM at ``X-Sample-Rate``."""
+    found = guidance.audio(session.user.id, line_id, version)
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No audio for that line")
+    pcm, rate = found
+    return Response(pcm, media_type="application/octet-stream", headers={"X-Sample-Rate": str(rate)})
+
+
+@router.post("/guidance/lines/{line_id}/outcome", status_code=status.HTTP_204_NO_CONTENT,
+             dependencies=[Depends(validate_origin)])
+def post_line_outcome(line_id: UUID, payload: GuidanceOutcome,
+                      session: PhoneSession = Depends(phone_session)) -> None:
+    """What became of a line, once (a repeated answer changes nothing)."""
+    if not guidance.settle(session.user.id, line_id, **payload.model_dump()):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Line not found")
 
 
 @router.get("/places/search", response_model=list[PhonePlaceOut])

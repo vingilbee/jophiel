@@ -77,6 +77,18 @@ def publish(turn_id: uuid.UUID | str, event: dict) -> None:
         pipe.execute()
 
 
+def said_so_far(turn_id: uuid.UUID | str) -> str:
+    """The words of a reply still being written, as streamed so far ("" when there are none, or no bus)."""
+    r = _redis()
+    if r is None:
+        return ""
+    try:
+        events = [json.loads(fields[b"event"]) for _, fields in r.xrange(stream_key(turn_id))]
+    except (redis.RedisError, KeyError, ValueError):
+        return ""
+    return "".join(e.get("content") or "" for e in events if e.get("type") == "token")
+
+
 def request_cancel(turn_id: uuid.UUID | str) -> None:
     r = _redis()
     if r is not None:

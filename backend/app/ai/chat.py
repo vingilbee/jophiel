@@ -50,6 +50,7 @@ from app.ai.tools.attachments import build_attachment_tools
 from app.ai.tools.web import build_web_tools
 from app.ai.tools.photos import build_photo_tools
 from app.ai.tools.desktop import build_desktop_tools
+from app.ai.tools.guidance import build_guidance_tools
 from app.ai.tools.desktop_control import build_desktop_control_tools, screenshot_hook
 from app.ai.tools.desktop_control.tools import RECURSION_LIMIT as DESKTOP_RECURSION_LIMIT
 from app.ai.tools.security import build_security_tools
@@ -309,6 +310,19 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         settings.voice_chat_model if context.voice else None
     )
 
+    if context.guidance is not None:
+        # Writing a trip's lines, beside whatever else she's doing (workers/guidance.py): these tools alone, the same
+        # every step, so OpenAI's prompt cache serves them and her standing prompt from one step to the next.
+        from app.ai.naming import name_people
+        model = context.model_override or settings.mind_model
+        context.mind.model = model or settings.chat_model
+        lines = build_guidance_tools(context.user_id, context.conversation_id, zone=context.zone,
+                                     step=context.mind.trip_step or 0)
+        for one in lines:
+            one.description = name_people(one.description, context.user_name)
+        yield build_agent(lines, model=model, reasoning=settings.wake_mind_reasoning_effort), []
+        return
+
     # The eye is the one tool the orchestrator holds itself rather than
     # delegating — see app/ai/tools/screen. Built per turn because it closes
     # over the newest frame, and only when sharing is on.
@@ -384,6 +398,13 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         direct_tools.extend(people_tools)
         if not phone_reply:
             shown_only.update(t.name for t in people_tools)
+        # Guiding their Maps trip (services/guidance.py): the owner's reply turns and her come-backs about their own
+        # request; listed on her other wakes, as read_person is.
+        trip_tools = build_guidance_tools(context.user_id, context.conversation_id, zone=context.zone,
+                                          step=getattr(context.mind, "trip_step", None))
+        direct_tools.extend(trip_tools)
+        if not phone_reply and not owner_wake:
+            shown_only.update(t.name for t in trip_tools)
         # Phase 9: her hands on their phone's screen (frontend-phone/PLAN_PHASE_9.md): the user's reply turns (typed
         # or spoken), and her come-backs about the owner's own request (services/phone_look.hands; never a wake
         # someone else's words caused: excluded above). Building them takes the phone's control for this turn: an
