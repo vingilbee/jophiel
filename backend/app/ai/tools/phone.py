@@ -26,9 +26,9 @@ always shown with them). No device action, no message: nothing she can send.
 from __future__ import annotations
 
 import asyncio
-import logging
 import json
 import re
+import time
 import uuid
 from typing import Literal, Optional
 from urllib.parse import urlsplit
@@ -36,6 +36,7 @@ from urllib.parse import urlsplit
 from langchain_core.tools import BaseTool, StructuredTool, tool
 from pydantic import BaseModel, Field, create_model
 
+from app.ai import bearing
 from app.core.config import get_settings
 from app.services import google_maps, phone_actions, phone_notifications, phone_people, phone_state
 from app.services.google_maps import Mode, Waypoint
@@ -53,7 +54,10 @@ ACTION_HELP = {
     "navigate_to": "start Google Maps navigation: destination (a place name or address), or "
                    "destination_place_id (a Maps ID from search_places, also one from an earlier reply), or "
                    "saved_place with destination = one of their saved names (home, work); mode from their request "
-                   "and recent motion, default drive. A new trip replaces the current one.",
+                   "and recent motion, default drive. Driving, walking, cycling and two-wheeler start turn-by-turn; "
+                   "transit opens Maps' directions with its rides, and the trip starts when Start is pressed "
+                   "there. The answer says what Maps reports after it (its next step and arrival), or that its "
+                   "trip didn't change: a trip already under way can stay over a new one.",
     "media_control": "command: play / pause / next / previous, on whatever is playing. One press each: the "
                      "phone's answer says it pressed, not what plays now. Most players' previous restarts the "
                      "current track when it's past its first few seconds, and only a second press goes back a "
@@ -94,6 +98,78 @@ def _query(value: str) -> str:
 
 def _display(value: str) -> str:
     return COORDINATE_PAIR.sub("a location", value)
+
+
+def _way_out(route: google_maps.Route, heading: bearing.Heading | None) -> list[str]:
+    """The route from where they stand: which way it leaves (relative to their phone when it could tell, else a
+    compass direction), then its first steps' own words. Facts only; nothing when Maps gave neither."""
+    lines = []
+    if route.start_bearing is not None:
+        way = (bearing.relative(heading, route.start_bearing) if heading is not None
+               else bearing.compass_name(route.start_bearing))
+        lines.append(f"The route leaves from where they stand: {way}.")
+        if heading is not None:
+            lines.append(heading.describe())
+    for number, step in enumerate(route.first_steps, 1):
+        metres = f" ({step.distance_m} m)" if step.distance_m else ""
+        lines.append(f"Step {number}: {_display(step.instruction)}{metres}")
+    return lines
+
+
+def _ride_lines(route: google_maps.Route) -> list[str]:
+    """A transit route as Maps gave it: each ride (line, towards, from and get-off stop, stops, times) and the
+    walks between."""
+    lines, rides = [], 0
+    for part in route.transit:
+        if isinstance(part, google_maps.Walk):
+            minutes = max(1, round(part.duration_s / 60)) if part.duration_s else None
+            lines.append(f"Walk {part.distance_m} m" + (f", about {minutes} min" if minutes else "") + ".")
+            continue
+        rides += 1
+        line = f"Ride {rides}: {part.vehicle.lower() + ' ' if part.vehicle else ''}{_display(part.line)}"
+        if part.headsign:
+            line += f" towards {_display(part.headsign)}"
+        if part.board:
+            line += f", from {_display(part.board)}"
+        if part.departs:
+            line += f" at {part.departs}"
+        if part.stops is not None:
+            line += f", {part.stops} stop{'s' * (part.stops != 1)}"
+        if part.alight:
+            line += f", get off at {_display(part.alight)}"
+        if part.arrives:
+            line += f" ({part.arrives})"
+        lines.append(line + ".")
+    return lines
+
+
+NAVIGATION_WAIT_SECONDS = 6.0  # how long navigate_to waits for Maps' report of the trip it shows
+
+
+def _trip_after(user_id: uuid.UUID, before: dict | None, opened_at: float, mode: Mode) -> str:
+    """What Maps reports after navigate_to opened it: the trip it shows now, or that nothing it reported changed
+    (the trip from before is still the last word). Facts from the phone's reports, never a guess."""
+    wait = NAVIGATION_WAIT_SECONDS
+    deadline = time.time() + wait
+    while True:
+        state = phone_state.read(user_id)
+        changed = state is not None and (state.since("navigation") or 0) >= opened_at
+        if changed or time.time() >= deadline:
+            break
+        time.sleep(0.25)
+    now = state.get("navigation") if state is not None else None
+    now = now if isinstance(now, dict) else None
+    if changed and now is not None:
+        line = f"Maps now reports a trip: {phone_state.trip(now)}."
+        return line + (f" (Before it: {phone_state.trip(before)}.)" if before is not None else "")
+    if changed:
+        return "Maps reports no trip under way now."
+    if before is not None:
+        return (f"Maps reported no change in {wait:.0f} s: the trip it had before is still its last report "
+                f"({phone_state.trip(before)}).")
+    if mode == "transit":
+        return f"No Maps trip reported in {wait:.0f} s (transit opens as directions: the trip starts on Start)."
+    return f"No Maps trip reported in {wait:.0f} s."
 
 
 def _schema(allowed: tuple[str, ...]) -> type[BaseModel]:
@@ -181,37 +257,67 @@ def _device_args(action: str, given: dict) -> tuple[dict | str, dict]:
     return f"Unknown action {action}.", {}
 
 
-def _record_interrupted(evaluation, attempt) -> None:
-    import threading
+IN_FRONT = ("Not done: the Jophiel app is in front on their phone (they may be writing to you), so nothing is done "
+            "on the phone from a wake. Nothing was sent.")
 
-    def run():
-        from app.services import follow_through
 
-        try:
-            follow_through.finish(evaluation, attempt, "unconfirmed", "interrupted before the device answered")
-        except Exception:  # noqa: BLE001 - follow_through.sweep picks a stranded attempt up
-            logging.getLogger(__name__).exception("follow_through: recording an interrupted attempt")
+def jophiel_in_front(user_id: uuid.UUID) -> bool:
+    """The phone reports the Jophiel app open on its screen."""
+    state = phone_state.read(user_id)
+    return state is not None and state.app == "open"
 
-    threading.Thread(target=run, name="follow-through-interrupted", daemon=True).start()
+
+PLAYING_WAIT_SECONDS = 2.5  # how long a media key waits for the phone's report of what it did
+
+
+def _playing(user_id: uuid.UUID, pressed_at: float | None = None, *, wait: float = PLAYING_WAIT_SECONDS) -> str | None:
+    """What the phone reports playing (and where in it, and what's queued next when it says): the fact a media key
+    is read against. With ``pressed_at``, it waits a moment for a report from after the press."""
+    deadline = time.time() + (wait if pressed_at is not None else 0)
+    while True:
+        state = phone_state.read(user_id)
+        # A report from after the press: what plays changed, or where in it was observed again (a restart).
+        seen = [state.since("media"), (state.media_position or {}).get("at")] if state is not None else []
+        fresh = pressed_at is None or any(at is not None and at >= pressed_at for at in seen)
+        if fresh or time.time() >= deadline:
+            break
+        time.sleep(0.25)
+    media = state.get("media") if state is not None else None
+    if not isinstance(media, dict) or not (media.get("title") or media.get("state")):
+        return None
+    what = " — ".join(f'"{x}"' if i == 0 else str(x)
+                      for i, x in enumerate((media.get("title"), media.get("artist"))) if x) or "something"
+    when = "Now" if pressed_at is not None and fresh else "The phone last reported"
+    line = f"{when}: {what} ({media.get('state') or 'state unknown'}" + (
+        f", in {media['app']})" if media.get("app") else ")")
+    position = state.media_position or {}
+    if position.get("position_ms") is not None:
+        line += f", at {phone_state._clock(position['position_ms'])}"
+        if position.get("duration_ms"):
+            line += f" of {phone_state._clock(position['duration_ms'])}"
+    if media.get("next"):
+        line += f"; next in its queue: {media['next']}"
+    if pressed_at is not None and not fresh:
+        line += "; nothing reported since the press yet, so it may not show what the press did"
+    return line + "."
 
 
 def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_turn: bool = False,
-                      message_id: uuid.UUID | None = None, evaluation=None) -> list[BaseTool]:
-    """Her phone tools for one turn. ``own_turn``: she wasn't written to (a wake): quiet actions only. On the owner's
-    reply turns, messages to other people pass the codes check (services/phone_reply_check.py). ``message_id``: the
-    owner's message this turn answers.
-    ``evaluation``: her mind's evaluation; when it follows a promise through (services/follow_through.py), each
-    device action is an attempt for it, recorded and fenced before it's sent, its result said back with it."""
-    from app.services import follow_through, phone_reply_check
+                      message_id: uuid.UUID | None = None, on_wake: bool = False) -> list[BaseTool]:
+    """Her phone tools for one turn. ``own_turn``: she wasn't written to (a wake): quiet actions only. ``on_wake``:
+    a wake of hers (a come-back about the owner's own request has the reply turn's actions, ``own_turn`` False):
+    nothing at all while the Jophiel app is in front. On the owner's turns, messages to other people pass the codes
+    check (services/phone_reply_check.py). ``message_id``: the owner's message this turn answers."""
+    from app.services import phone_reply_check
 
-    following = follow_through.of(evaluation) if own_turn and evaluation is not None else None
+    on_wake = on_wake or own_turn
 
     found: dict[str, google_maps.Place] = {}
 
     async def ask(action: str, args: dict, target: tuple[str, str | None] | None = None,
                   view: dict | None = None) -> phone_actions.Outcome:
         return await asyncio.to_thread(phone_actions.act, user_id, conversation_id, action, args, target=target,
-                                       view=view, asked_by="her" if own_turn else "user")
+                                       view=view, asked_by="her" if on_wake else "user")
 
     async def position(target: tuple[str, str | None] | None = None) -> phone_actions.Outcome:
         outcome = await ask("get_position", {}, target)
@@ -278,8 +384,15 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
         }
         if place and (place.place_id or place_id):
             args["place_id"] = place.place_id or place_id
+        state = await asyncio.to_thread(phone_state.read, user_id)
+        before = state.get("navigation") if state is not None else None
+        opened_at = time.time()
         outcome = await ask("navigate_to", args, target)
-        return f"{TWO_WHEELER_FALLBACK} {outcome.text}" if fell_back else outcome.text
+        text = outcome.text
+        if outcome.status == "done":  # what Maps shows after it is the fact, not that it was opened
+            text += "\n" + await asyncio.to_thread(_trip_after, user_id, before if isinstance(before, dict) else None,
+                                                   opened_at, mode)
+        return f"{TWO_WHEELER_FALLBACK} {text}" if fell_back else text
 
     async def device(action: str, **given) -> str:
         """Any action but navigation: arguments checked here, sent as the phone's contract has them."""
@@ -319,22 +432,14 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
                 check = await asyncio.to_thread(phone_reply_check.check_draft, user_id, args.get("to"), args["text"])
                 if not check.send:
                     return _held_by_check(check).replace("Nothing was sent", "Nothing was opened")
-        attempt = None
-        if following is not None:
-            attempt = await asyncio.to_thread(follow_through.begin, evaluation, action, view)
-            if isinstance(attempt, str):
-                return attempt
-        try:
-            outcome = await ask(action, {k: v for k, v in args.items() if v is not None}, view=view)
-        except BaseException:
-            if attempt is not None:
-                # It may still have reached the phone: unknown, checked like any other. Recorded off the event loop
-                # and never awaited (a cancellation stays a cancellation; the sweep covers it if this fails too).
-                _record_interrupted(evaluation, attempt)
-            raise
-        if attempt is not None:
-            note = await asyncio.to_thread(follow_through.finish, evaluation, attempt, outcome.status, outcome.text)
-            return f"{outcome.text}\n{note}".strip()
+        if on_wake and await asyncio.to_thread(jophiel_in_front, user_id):
+            return IN_FRONT
+        pressed_at = time.time()
+        outcome = await ask(action, {k: v for k, v in args.items() if v is not None}, view=view)
+        if action == "media_control":  # what plays is the fact a media key is read against: never press blind
+            playing = await asyncio.to_thread(_playing, user_id, pressed_at if outcome.status == "done" else None)
+            if playing:
+                return f"{outcome.text}\n{playing}"
         return outcome.text
 
     allowed = tuple(a for a in (OWN_TURN_ACTIONS if own_turn else REPLY_TURN_ACTIONS))
@@ -375,7 +480,10 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
         """Estimate travel time and distance. Driving and supported two-wheeler routes account for live traffic.
 
         Use the requested travel mode or pick from recent motion, defaulting to drive. Omit origin to use
-        the phone's position once. Pass an address, give a Google Maps ID in origin_place_id or
+        the phone's position once: then the answer also gives the first steps, and which way the route leaves from
+        where they stand, relative to where their phone points when the phone could tell (ahead, behind-left, a
+        clock hour), else as a compass direction. A transit route lists each ride (line, towards, the stop to
+        board and when, how many stops, the stop to get off) and the walks between. Pass an address, give a Google Maps ID in origin_place_id or
         destination_place_id, or set the relevant saved_place flag for a saved name such as home or work.
         """
         if not get_settings().google_maps_api_key:
@@ -394,17 +502,18 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
         end = await waypoint(value, destination_saved_place, end_id, target)
         if isinstance(end, str):
             return end
+        here = None
         if start is None and start_id is None:
-            result = await position(target)
-            if result.point is None:
-                return result.text
-            beginning = Waypoint(point=result.point)
+            here = await position(target)
+            if here.point is None:
+                return here.text
+            beginning = Waypoint(point=here.point)
         else:
             beginning = await waypoint(start, origin_saved_place, start_id, target)
             if isinstance(beginning, str):
                 return beginning
         try:
-            route = await asyncio.to_thread(google_maps.route, beginning, end, mode)
+            route = await asyncio.to_thread(google_maps.route, beginning, end, mode, steps=here is not None)
         except google_maps.MapsUnavailable:
             return MAPS_UNAVAILABLE
         if route is None:
@@ -413,6 +522,10 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
         distance = f"{route.distance_m / 1000:.1f} km" if route.distance_m >= 1000 else f"{route.distance_m} m"
         traffic = " with live traffic" if route.traffic_aware else ""
         estimate = f"About {minutes} min by {MODE_LABELS[route.mode]}, {distance}{traffic}."
+        if here is not None:
+            estimate = "\n".join([estimate, *_way_out(route, here.heading)])
+        if route.transit:
+            estimate = "\n".join([estimate, *_ride_lines(route)])
         return f"{TWO_WHEELER_FALLBACK} {estimate}" if route.fell_back else estimate
 
     @tool
@@ -420,19 +533,21 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
         """Find places and their opening hours. Set nearby for requests near the user's current position.
 
         Use a specific query with a city, address, or neighborhood when the user provides one.
-        Returns names, addresses, whether they're open now, regular opening hours and reusable place IDs.
+        Returns names, addresses, whether they're open now, regular opening hours and reusable place IDs; with
+        nearby also each place's straight-line distance and direction from them: relative to where their phone
+        points when the phone could tell (ahead-left, about 10 o'clock), else a compass direction.
         """
         if not get_settings().google_maps_api_key:
             return MAPS_UNAVAILABLE
         query = _query(query)
         if not query:
             return "A place search query is needed."
-        point = None
+        point = heading = None
         if nearby:
             result = await position()
             if result.point is None:
                 return result.text
-            point = result.point
+            point, heading = result.point, result.heading
         try:
             places = await asyncio.to_thread(google_maps.search, query, near=point, hours=True)
         except google_maps.MapsUnavailable:
@@ -448,12 +563,15 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
                 row["place_id"] = place.place_id
             if point is not None:
                 row["approx_distance_m"] = google_maps.distance_m(point, place.point)
+                row["direction"] = bearing.direction(point, place.point, heading)
             public_results.append(row)
         return json.dumps(public_results, ensure_ascii=False)
 
     @tool
     async def where_am_i() -> str:
-        """Use the phone's position once to name the user's current street or area when they ask where they are."""
+        """Use the phone's position once to name the user's current street or area when they ask where they are,
+        and which way they face when the phone could tell (its direction of travel while moving, else its compass:
+        where the phone points, not always where they look)."""
         if not get_settings().google_maps_api_key:
             return MAPS_UNAVAILABLE
         result = await position()
@@ -463,7 +581,8 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
             address = await asyncio.to_thread(google_maps.address_at, result.point)
         except google_maps.MapsUnavailable:
             return MAPS_UNAVAILABLE
-        return _display(address) if address else "Maps couldn't identify a street or area there."
+        named = _display(address) if address else "Maps couldn't identify a street or area there."
+        return f"{named}\n{result.heading.describe()}" if result.heading is not None else named
 
     @tool
     async def check_notifications(app: str) -> str:

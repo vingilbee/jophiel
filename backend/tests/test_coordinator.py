@@ -818,8 +818,11 @@ def test_her_usual_slips_with_come_back_to_are_read_as_what_she_meant(env):
 def test_a_refused_tool_call_is_kept_with_what_she_asked():
     from app.ai.chat import _ToolArgs
     from app.ai.messages import refused
-    calls = _ToolArgs()
-    calls.add([{"index": 0, "id": "c1", "name": "come_back_to", "args": '{"what": "x", '}])
-    calls.add([{"index": 0, "id": None, "args": '"phone": "Sam"}'}])
+    from langchain_core.messages import AIMessageChunk
+    calls, step = _ToolArgs(), ("agent", 1)
+    calls.add(AIMessageChunk(content="", tool_call_chunks=[
+        {"index": 0, "id": "c1", "name": "come_back_to", "args": '{"what": "x", '}]), step)
+    calls.add(AIMessageChunk(content="", tool_call_chunks=[
+        {"index": 0, "id": None, "name": None, "args": '"phone": "Sam"}'}]), step)
     assert calls.of("c1") == {"what": "x", "phone": "Sam"} and calls.of("nope") is None
     assert refused("Not done: there's no notification Sam") and refused("Failed: timeout") and not refused("Done.")

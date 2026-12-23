@@ -31,6 +31,15 @@ PLACE_FIELDS = ("id", "displayName", "formattedAddress", "location")
 BASIC_FIELDS = ",".join(f"places.{field}" for field in PLACE_FIELDS)
 HOURS_FIELDS = ",places.currentOpeningHours.openNow,places.regularOpeningHours.weekdayDescriptions"
 TIMEOUT = 5.0
+ROUTE_FIELDS = "routes.distanceMeters,routes.duration,fallbackInfo.routingMode"
+STEP_FIELDS = (",routes.legs.steps.distanceMeters,routes.legs.steps.polyline.encodedPolyline,"
+               "routes.legs.steps.navigationInstruction.instructions")
+# A transit route's rides and the walks between them (PLAN_VOICE_OUTSIDE.md step 5): asked for every transit route.
+TRANSIT_FIELDS = (",routes.legs.steps.travelMode,routes.legs.steps.staticDuration,routes.legs.steps.distanceMeters,"
+                  "routes.legs.steps.transitDetails")
+START_METRES = 25
+FIRST_STEPS = 2
+MOST_PARTS = 12
 
 
 class MapsUnavailable(RuntimeError):
@@ -63,12 +72,44 @@ class Waypoint:
 
 
 @dataclass(frozen=True)
+class Step:
+    instruction: str
+    distance_m: int
+
+
+@dataclass(frozen=True)
+class Ride:
+    """One ride of a transit route, in the words the Routes API gives (times in the stop's own zone)."""
+    line: str
+    vehicle: str | None = None
+    headsign: str | None = None
+    board: str | None = None
+    alight: str | None = None
+    stops: int | None = None
+    departs: str | None = None
+    arrives: str | None = None
+
+
+@dataclass(frozen=True)
+class Walk:
+    """Walking between rides (consecutive walking steps as one)."""
+    distance_m: int
+    duration_s: float
+
+
+@dataclass(frozen=True)
 class Route:
     distance_m: int
     duration_s: float
     mode: Mode
     traffic_aware: bool
     fell_back: bool
+    # Asked for only from the phone's own position (PLAN_HEADING.md): the first steps' instructions and the
+    # bearing of the way out, taken ~``START_METRES`` along it so the first metres of GPS noise don't decide it.
+    first_steps: tuple[Step, ...] = ()
+    start_bearing: float | None = None
+    # A transit route only: its rides and the walks between, in order (empty when Maps gave none).
+    transit: tuple[Ride | Walk, ...] = ()
 
 
 def _lat_lng(point: Point) -> dict[str, float]:
@@ -146,11 +187,14 @@ def _country(result: dict, field: str) -> str | None:
                  if "country" in part.get("types", [])), None)
 
 
-def _compute(origin: Waypoint, destination: Waypoint, mode: Mode) -> dict | None:
+def _compute(origin: Waypoint, destination: Waypoint, mode: Mode, steps: bool = False) -> dict | None:
     body = {"origin": origin.request_data(), "destination": destination.request_data(), "travelMode": MODES[mode]}
     if mode in ("drive", "two_wheeler"):
         body["routingPreference"] = "TRAFFIC_AWARE"
-    response = _post(ROUTES_URL, body, "routes.distanceMeters,routes.duration,fallbackInfo.routingMode")
+    fields = ROUTE_FIELDS + (STEP_FIELDS if steps else "")
+    if mode == "transit":
+        fields += "".join(f",{f}" for f in TRANSIT_FIELDS.strip(",").split(",") if f not in fields)
+    response = _post(ROUTES_URL, body, fields)
     if mode == "two_wheeler" and response.status_code in (400, 404):
         # Routes rejects a two-wheeler request where that travel mode is unavailable.
         return None
@@ -164,21 +208,144 @@ def _compute(origin: Waypoint, destination: Waypoint, mode: Mode) -> dict | None
     }
 
 
-def route(origin: Waypoint, destination: Waypoint, mode: Mode) -> Route | None:
-    row = _compute(origin, destination, mode)
+def route(origin: Waypoint, destination: Waypoint, mode: Mode, *, steps: bool = False) -> Route | None:
+    row = _compute(origin, destination, mode, steps)
     fell_back = row is None and mode == "two_wheeler"
     if fell_back:
         mode = "drive"
-        row = _compute(origin, destination, mode)
+        row = _compute(origin, destination, mode, steps)
     if row is None:
         return None
     try:
         duration = row["duration"]
         if not duration.endswith("s"):
             raise ValueError
-        return Route(row.get("distanceMeters", 0), float(duration[:-1]), mode, row["traffic_aware"], fell_back)
+        found = Route(row.get("distanceMeters", 0), float(duration[:-1]), mode, row["traffic_aware"], fell_back)
     except (KeyError, ValueError, AttributeError, TypeError):
         raise MapsUnavailable from None
+    parts = _transit(row) if mode == "transit" else ()
+    if not steps:
+        return Route(found.distance_m, found.duration_s, mode, found.traffic_aware, fell_back, transit=parts)
+    listed, way_out = _first_steps(row)
+    return Route(found.distance_m, found.duration_s, mode, found.traffic_aware, fell_back, listed,
+                 _start_bearing(way_out), parts)
+
+
+def _words(value, limit: int = 120) -> str | None:
+    return " ".join(value.split())[:limit] or None if isinstance(value, str) else None
+
+
+def _seconds(value) -> float:
+    try:
+        return float(value[:-1]) if isinstance(value, str) and value.endswith("s") else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _ride(details: dict) -> Ride | None:
+    line = details.get("transitLine") if isinstance(details.get("transitLine"), dict) else {}
+    vehicle = line.get("vehicle") if isinstance(line.get("vehicle"), dict) else {}
+    name = _words(line.get("nameShort")) or _words(line.get("name"))
+    if name is None:
+        return None
+    stops = details.get("stopDetails") if isinstance(details.get("stopDetails"), dict) else {}
+    when = details.get("localizedValues") if isinstance(details.get("localizedValues"), dict) else {}
+
+    def stop(key: str) -> str | None:
+        return _words((stops.get(key) or {}).get("name")) if isinstance(stops.get(key), dict) else None
+
+    def time(key: str) -> str | None:
+        value = when.get(key)
+        return _words(((value.get("time") or {}).get("text"))) if isinstance(value, dict) else None
+
+    count = details.get("stopCount")
+    return Ride(name, _words((vehicle.get("name") or {}).get("text")) if isinstance(vehicle.get("name"), dict)
+                else None, _words(details.get("headsign")), stop("departureStop"), stop("arrivalStop"),
+                count if isinstance(count, int) and count >= 0 else None, time("departureTime"),
+                time("arrivalTime"))
+
+
+def _transit(row: dict) -> tuple[Ride | Walk, ...]:
+    """Every leg's rides and the walks between them, in order; walking steps in a row are one walk. Anything
+    malformed is left out: the route's time and distance still stand."""
+    parts: list[Ride | Walk] = []
+    for leg in row.get("legs") if isinstance(row.get("legs"), list) else []:
+        for step in (leg.get("steps") or []) if isinstance(leg, dict) else []:
+            if not isinstance(step, dict):
+                continue
+            details = step.get("transitDetails")
+            if step.get("travelMode") == "TRANSIT" or isinstance(details, dict):
+                ride = _ride(details) if isinstance(details, dict) else None
+                if ride is not None:
+                    parts.append(ride)
+            elif step.get("travelMode") == "WALK":
+                metres, seconds = int(step.get("distanceMeters") or 0), _seconds(step.get("staticDuration"))
+                if parts and isinstance(parts[-1], Walk):
+                    parts[-1] = Walk(parts[-1].distance_m + metres, parts[-1].duration_s + seconds)
+                elif metres or seconds:
+                    parts.append(Walk(metres, seconds))
+    return tuple(parts[:MOST_PARTS])
+
+
+def _first_steps(row: dict) -> tuple[tuple[Step, ...], list[Point]]:
+    """The first steps with words, and the line of the way out (the first steps' points, in order). Anything
+    malformed is left out: the route's time and distance still stand."""
+    listed: list[Step] = []
+    line: list[Point] = []
+    legs = row.get("legs") if isinstance(row.get("legs"), list) else []
+    for step in (legs[0].get("steps") or []) if legs and isinstance(legs[0], dict) else []:
+        if not isinstance(step, dict):
+            continue
+        encoded = (step.get("polyline") or {}).get("encodedPolyline")
+        if isinstance(encoded, str) and len(line) < 200:
+            try:
+                line.extend(decode_polyline(encoded))
+            except (IndexError, ValueError):
+                pass
+        words = (step.get("navigationInstruction") or {}).get("instructions")
+        if isinstance(words, str) and words.strip() and len(listed) < FIRST_STEPS:
+            listed.append(Step(" ".join(words.split())[:200], int(step.get("distanceMeters") or 0)))
+        if len(listed) >= FIRST_STEPS and len(line) >= 2:
+            break
+    return tuple(listed), line
+
+
+def _start_bearing(line: list[Point]) -> float | None:
+    """The bearing from the start to the first point ~``START_METRES`` along the way out (or its last point)."""
+    if len(line) < 2:
+        return None
+    from app.ai.bearing import bearing_deg  # pure; kept local so this module stays a thin client
+
+    start, gone = line[0], 0
+    for previous, point in zip(line, line[1:]):
+        gone += distance_m(previous, point)
+        if gone >= START_METRES:
+            return bearing_deg(start, point)
+    return bearing_deg(start, line[-1]) if distance_m(start, line[-1]) >= 3 else None
+
+
+def decode_polyline(encoded: str) -> list[Point]:
+    """Google's encoded polyline format (precision 5)."""
+    points: list[Point] = []
+    index = lat = lng = 0
+    while index < len(encoded):
+        values = []
+        for _ in range(2):
+            shift = result = 0
+            while True:
+                byte = ord(encoded[index]) - 63
+                index += 1
+                if byte < 0:
+                    raise ValueError("bad polyline")
+                result |= (byte & 0x1F) << shift
+                shift += 5
+                if byte < 0x20:
+                    break
+            values.append(~(result >> 1) if result & 1 else result >> 1)
+        lat += values[0]
+        lng += values[1]
+        points.append((lat / 1e5, lng / 1e5))
+    return points
 
 
 def _reverse(point: Point, fields: str) -> list[dict]:

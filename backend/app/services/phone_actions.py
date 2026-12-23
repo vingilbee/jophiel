@@ -26,6 +26,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.ai import bearing
 from app.core.config import get_settings
 from app.db.models import Conversation, PhoneActivity
 from app.db.session import SessionLocal
@@ -107,6 +108,8 @@ class Outcome:
     # A reply of hers: whether this answer is what first settled it as sent (an echo may have shown it first). What
     # her words carried out is read only on the path that first knows it was sent, once per reply.
     first_sent: bool = False
+    # ``get_position``: where the phone points, when it could tell (PLAN_HEADING.md); in this process only.
+    heading: bearing.Heading | None = field(default=None, repr=False)
 
 
 class InvalidResult(ValueError):
@@ -470,6 +473,10 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
                 "waiter_records_activity": True,
             }
             client.set(_pending_key(action_id), json.dumps(pending), ex=ACTION_TTL)
+            # What this can change is hers for a few seconds: it meets none of her promises' conditions.
+            from app.services import promise_conditions
+            promise_conditions.mark_own(user_id, action, client=client,
+                                        control=control and action not in ("read_screen", "end_control"))
             frame = {
                 "type": "phone_action", "action_id": str(action_id), "action": action, "args": args,
                 "expires_at": datetime.fromtimestamp(expires, timezone.utc).isoformat(timespec="milliseconds"),
@@ -504,16 +511,17 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
                     continue
                 result = json.loads(message["data"])
                 point = screen = None
+                heading = None
                 if private is not None and "point" in result:
-                    point = tuple(json.loads(_cipher(private, result["key"], action_id)
-                                             .decrypt(result["point"].encode())))
+                    sealed = json.loads(_cipher(private, result["key"], action_id).decrypt(result["point"].encode()))
+                    point, heading = tuple(sealed[:2]), bearing.heading_from(sealed[2:])
                 if private is not None and "screen" in result:
                     screen = json.loads(_cipher(private, result["key"], action_id).decrypt(result["screen"].encode()))
                 first_sent = recorded and phone_people.settle_outbound(action_id, result["status"])
                 if not control and (action != "get_position" or result["status"] != "done"):
                     _try_record(client, user_id, conversation_id, action_id, result["text"])
                 return Outcome(result["status"], action_id, result["text"], point, reason=result.get("reason"),
-                               screen=screen, first_sent=first_sent)
+                               screen=screen, first_sent=first_sent, heading=heading)
     except (redis.RedisError, SQLAlchemyError, InvalidToken):
         log.warning("Phone action transport interrupted")
     if delivery is None:
@@ -537,6 +545,13 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
 
 def _name(value) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def _heading(action: str, data: PhoneActionData) -> list:
+    """The heading sealed beside the point: only from ``get_position``, and only whole (degrees and source)."""
+    if action != "get_position" or data.heading_deg is None or data.heading_source is None:
+        return []
+    return [data.heading_deg, data.heading_source, data.heading_accuracy or "ok"]
 
 
 def _valid_result(action: str, result: PhoneActionResult) -> bool:
@@ -608,7 +623,7 @@ def accept_result(
                 private = X25519PrivateKey.generate()
                 reply["key"] = _public_key(private)
                 reply["point"] = _cipher(private, pending["public_key"], action_id).encrypt(
-                    json.dumps([result.data.lat, result.data.lng]).encode()
+                    json.dumps([result.data.lat, result.data.lng, *_heading(action, result.data)]).encode()
                 ).decode()
             if needs_screen:
                 # The screen goes to the waiting worker only, sealed: never in a stored key, never readable on the bus.

@@ -12,11 +12,11 @@ network, Do Not Disturb, moving, a named place, the part of the day, a longer qu
 restart, a phone seen again) is the baseline, not news. No pressure is ever "urgent" here and nothing is a problem
 for hard thinking: code reports facts; whether any of it matters is her mind's.
 
-Follow-through (services/follow_through.py): her own moments list what she's waiting for (her open promises and
-intentions, by id, with attempts still waiting for a result), and carry a key for what was observed
-(``transition``), so a quick thought that finds one due wakes her mind once per change. While something of hers waits
-on a condition, each track is news too (``snapshot(tracks=True)``): a promise about what plays can't be missed between
-other news. A pacing rule only: whether the track matters is hers.
+Conditions (services/promise_conditions.py): her own moments list what she's waiting for (her open promises and
+intentions, by id), so a quick thought that sees a condition happen wakes her mind, once (``waiting``). What changed
+within a few seconds of her own device action is marked hers (``own``) and meets no condition. While something of
+hers waits on a condition, each track is news too (``snapshot(tracks=True)``): a promise about what plays can't be
+missed between other news. A pacing rule only: whether the track matters is hers.
 
 Phase 8: what's playing starting or stopping, a Maps trip starting or ending, the Messages switch, and the phone's
 notifications (services/phone_notifications.py: a new message, a removal), always as someone else's words. A moment
@@ -92,7 +92,7 @@ def quiet_band(seconds: float | None) -> str | None:
 
 def snapshot(state: phone_state.PhoneState, *, tracks: bool = False) -> dict[str, Any]:
     """What the phone says, as news reads it (bands, not numbers): two equal snapshots mean nothing to notice.
-    ``tracks``: each track is news too (she's waiting on a condition: services/follow_through.watching)."""
+    ``tracks``: each track is news too (she's waiting on a condition: services/promise_conditions.watching)."""
     return {
         "app": state.app, "voice": state.voice, "screen": state.get("screen"), "locked": state.get("locked"),
         "battery": phone_state.battery_band(state.get("battery"), state.get("charging")),
@@ -125,14 +125,21 @@ def aligned(before: dict[str, Any] | None, now: dict[str, Any]) -> dict[str, Any
     return before
 
 
-def transition(state: phone_state.PhoneState) -> str:
-    """What the phone reports, as a key for the change she observed: when each reading last changed (the battery by
-    band). Two ticks seeing the same change share it; the same value coming back later is a new change."""
-    from app.services import follow_through
+# A snapshot's reading -> the phone field it comes from (when it changed: ``PhoneState.since``).
+FIELD_OF = {"network": "network", "navigating": "navigation", "battery": "battery"}
 
-    values = {name: round(value.since, 3) for name, value in state.values.items() if name != "battery"}
-    values["battery"] = phone_state.battery_band(state.get("battery"), state.get("charging"))
-    return "phone:" + follow_through.key_of(values)
+
+def own(user_id: uuid.UUID, state: phone_state.PhoneState, changed: list[str]) -> bool:
+    """Whether everything that changed in this moment changed right after her own device action (her Next, her
+    tap): then it's hers, and meets none of her promises' conditions (services/promise_conditions.py)."""
+    from app.services import promise_conditions
+
+    fields = {FIELD_OF.get(name, name): state.since(FIELD_OF.get(name, name))
+              for name in changed if name not in ("part_of_day", "quiet", "app", "voice")}
+    try:
+        return promise_conditions.own_change(user_id, fields)
+    except Exception:  # noqa: BLE001 - unknown is not hers
+        return False
 
 
 def _network(value) -> str:
@@ -213,13 +220,13 @@ WATCH_READ_SECONDS = 10.0
 
 
 def _waiting_lines(db: Session | None, user_id: uuid.UUID, at: float) -> list[str]:
-    """Her open promises and intentions with their ids (services/follow_through.waiting_lines); nothing without a
-    database, or when they can't be read (the moment goes on without them)."""
+    """Her open promises and intentions with their ids (services/promise_conditions.waiting_lines); nothing without
+    a database, or when they can't be read (the moment goes on without them)."""
     if db is None:
         return []
-    from app.services import follow_through
+    from app.services import promise_conditions
     try:
-        return follow_through.waiting_lines(db, user_id, datetime.fromtimestamp(at, timezone.utc))
+        return promise_conditions.waiting_lines(db, user_id, datetime.fromtimestamp(at, timezone.utc))
     except Exception:  # noqa: BLE001
         return []
 
@@ -289,9 +296,9 @@ class PhoneSource:
             return seen[0]
         if db is None:
             return False
-        from app.services import follow_through
+        from app.services import promise_conditions
         try:
-            value = follow_through.watching(db, user_id)
+            value = promise_conditions.watching(db, user_id)
         except Exception:  # noqa: BLE001 - the coarser news still flows
             value = seen[0] if seen is not None else False
         self._watching[user_id] = (value, now)
@@ -425,8 +432,9 @@ class PhoneSource:
                             # Affinity B3: each eligible one bound to the message that caused it (ids only): the
                             # only exchanges the wake this leads to may answer (services/phone_replies.py).
                             "reply_targets": phone_replies.targets_from_news(notes),
-                            # The change observed, for follow-through (two ticks of one change share it).
-                            "transition": transition(state)})
+                            # What she's waiting for is in this moment, and whether what changed was her own
+                            # action's (services/promise_conditions.py: one wake when a condition is first met).
+                            "waiting": bool(waiting), "own": own(scope.user_id, state, changed)})
 
     def _their_moment(self, db, scope: Scope, state, notes: list[dict], current: dict, previous: Any,
                       fresh: list[str], talk: list[dict], local: datetime, zone) -> Moment:

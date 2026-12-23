@@ -181,10 +181,18 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
+def _call_open(report: awareness_service.SenseReport) -> bool:
+    """A live voice call on this socket, muted or not: her voice still reaches them while their mic is closed."""
+    return (get_settings().voice_enabled and report.call_on
+            and report.voice_state in ("idle", "listening", "thinking", "speaking"))
+
+
 def _text_job_payload(content: str, image_ids: list[str], asset_ids: list[str], state) -> dict:
-    """What the chat worker is given for a typed turn."""
+    """What the chat worker is given for a typed turn. ``speak``: typed during a live call (typing mutes the mic,
+    the call stays on), so the reply is said aloud there too; it stays a typed turn otherwise (``voice`` False)."""
     return {
         "content": content, "image_ids": image_ids, "asset_ids": asset_ids, "voice": False,
+        "speak": _call_open(state.senses),
         "spoke_at": time.time(), "awareness": state.describe(),
         "zone": state.zone_name, "vision_enabled": state.senses.vision_enabled,
         "screen_image_id": state.senses.screen_image_id,
@@ -746,11 +754,11 @@ async def chat_ws(websocket: WebSocket) -> None:
             # meant it could not hide model/endpointing latency at all.
             # Unprompted speech has nobody waiting on it: no filler, and its
             # audio is marked so a listening client knows to play it.
-            audio_start = {"type": "audio_start", "sample_rate": settings.tts_sample_rate}
+            audio_start = {"type": "audio_start", "sample_rate": tts_service.sample_rate()}
             if unprompted:
                 audio_start["unprompted"] = True
             filler = None if started or unprompted else tts_service.pick_filler()
-            if filler is not None and filler[1] == settings.tts_sample_rate:
+            if filler is not None and filler[1] == tts_service.sample_rate():
                 await send_json(audio_start)
                 started = True
                 await send_bytes(filler[0])
@@ -813,7 +821,7 @@ async def chat_ws(websocket: WebSocket) -> None:
         """
         speak_aloud = (
             settings.voice_enabled
-            and state.senses.hearing_enabled
+            and state.senses.call_on
             and state.senses.voice_state == "idle"
         )
 
@@ -998,7 +1006,7 @@ async def chat_ws(websocket: WebSocket) -> None:
                 # idle, or listening with the mic open (the client skips
                 # playback if the user is talking).
                 speak_aloud = (
-                    settings.voice_enabled and senses.hearing_enabled
+                    settings.voice_enabled and senses.call_on
                     and (interrupt or senses.voice_state in ("idle", "listening"))
                 )
                 await send_json({"type": "nudge_start", "conversation_id": data["conversation_id"],
@@ -1330,6 +1338,29 @@ async def chat_ws(websocket: WebSocket) -> None:
         the whole request: there is nothing to answer, and persisting it
         would make the next turn respond to the word "stop".
         """
+        try:
+            await _run_voice_turn(conversation_id, pcm, sample_rate, stop_event, turn_id,
+                                  interruption, transcript)
+        except asyncio.CancelledError:
+            # Stopped before the worker said so (its job still queued behind another, or a
+            # provider between yields): the client waits on this turn and must hear it ended,
+            # or its next utterance is refused as "already in progress".
+            with contextlib.suppress(Exception):
+                await send_turn_ended(turn_id)
+            raise
+
+    async def send_turn_ended(turn_id: uuid.UUID) -> None:
+        await send_json({"type": "stopped", "turn_id": str(turn_id), "status": "cancelled"})
+
+    async def _run_voice_turn(
+        conversation_id: uuid.UUID | None,
+        pcm: bytes,
+        sample_rate: int,
+        stop_event: asyncio.Event,
+        turn_id: uuid.UUID,
+        interruption: bool,
+        transcript: str | None,
+    ) -> None:
         nonlocal voice_conversation_id
         # When the user started speaking (what they were looking at): the end
         # of the recording minus its length, measured here, not by the browser.
@@ -1378,7 +1409,8 @@ async def chat_ws(websocket: WebSocket) -> None:
                              "conversation_id": str(conversation.id)})
         finally:
             db.close()
-        await subscribe_turn(turn_id, voice=True, stop_event=stop_event)
+        if not await subscribe_turn(turn_id, voice=True, stop_event=stop_event) and connected:
+            await send_turn_ended(turn_id)
 
     async def transcribe_utterance(
         pcm: bytes, sample_rate: int, turn_id: uuid.UUID,
@@ -1545,8 +1577,7 @@ async def chat_ws(websocket: WebSocket) -> None:
     phone_live_fields: set[str] = set()
 
     def voice_open() -> bool:
-        return (settings.voice_enabled and session.report.hearing_enabled
-                and session.report.voice_state in ("idle", "listening", "thinking", "speaking"))
+        return _call_open(session.report)
 
     def report_presence() -> None:
         """This socket's presence (blocking): on screen, last input, live voice. When it makes the user
@@ -1631,8 +1662,8 @@ async def chat_ws(websocket: WebSocket) -> None:
         refresh_history: bool = False,
         voice: bool = False,
         stop_event: asyncio.Event | None = None,
-    ) -> None:
-        """Replay and follow the worker's Redis Stream for this turn.
+    ) -> bool:
+        """Replay and follow the worker's Redis Stream for this turn; True once its end was sent.
 
         A reconnect has no client-side pending promise for the recovered turn.
         Refresh its authoritative history after the terminal event so the
@@ -1642,7 +1673,7 @@ async def chat_ws(websocket: WebSocket) -> None:
         settings = get_settings()
         if not settings.redis_url:
             await send_json({"type": "error", "detail": "Chat worker event bus is unavailable."})
-            return
+            return True
 
         def read_events(last_id: str):
             client = chat_worker._redis()
@@ -1685,11 +1716,12 @@ async def chat_ws(websocket: WebSocket) -> None:
                             if refresh_history and event.get("type") != "error":
                                 with contextlib.suppress(Exception):
                                     await send_json(await asyncio.to_thread(read_history))
-                            return
+                            return True
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Turn event subscription failed for %s", turn_id)
+        return False
 
     # Push an initial reading immediately (the client has told us nothing yet,
     # so this is UTC and senses-off) and keep it ticking for the clock.

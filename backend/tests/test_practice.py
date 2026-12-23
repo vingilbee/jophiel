@@ -10,6 +10,7 @@ import time
 import uuid
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from app.ai import practice as P
 from app.ai import practice_look as L
@@ -500,8 +501,8 @@ def test_reviewer_has_its_own_model_and_output_limit_and_so_does_the_look_at_eac
             return self
 
     monkeypatch.setattr(agent, "get_chat_model", lambda *a: calls.append(a) or Model())
-    monkeypatch.setattr(agent, "invoke_private", lambda runnable, messages: {
-        "raw": None, "parsed": L.Review(summary="review"), "parsing_error": None})
+    monkeypatch.setattr(agent, "invoke_private", lambda runnable, messages: AIMessage("", tool_calls=[
+        {"name": "write_review", "args": L.Review(summary="review").model_dump(), "id": "w"}]))
     nothing = _stretch(steps=[P.Step(at=0, turn="t", tool="read_phone_screen", did="read")])  # no action to judge
     assert practice_look.investigate(nothing, [], [], []).review.summary == "review"
     settings = practice.get_settings()

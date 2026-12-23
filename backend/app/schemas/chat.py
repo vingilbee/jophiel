@@ -152,8 +152,10 @@ class SenseUpdateRequest(BaseModel):
     # permission, unlike the other two senses.
     route: str | None = Field(default=None, max_length=120)
     activity: Literal["idle", "reading", "typing", "speaking"] = "idle"
-    # Hearing.
+    # Hearing: the mic is open. ``call_live``: a voice call is on, muted or not (her voice reaches them while
+    # their mic is closed). Unreported (an older client) = the call is on exactly when the mic is.
     hearing_enabled: bool = False
+    call_live: bool | None = None
     wake_armed: bool = False
     voice_state: (
         Literal["off", "idle", "listening", "thinking", "speaking"] | None

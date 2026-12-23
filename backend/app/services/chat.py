@@ -279,6 +279,8 @@ def get_history(
     phone_done = (_with_steps(conversation.user_id, _phone_lines(db, conversation.id, stopped_turns), stopped_turns,
                               carry_on=carry_on)
                   if records else {})
+    # What her tools did on each of her replies here, from its evaluation's record (never her words about it).
+    used = _tool_lines(db, [m.turn_id for m in rows if m.role == "assistant" and m.turn_id]) if records else {}
     # Recent photos are pictures on their messages (her mind only: other readers of a history want its text).
     pictured = photos.in_view(rows, step=HISTORY_STEP, current=current_message_id) if records else set()
     history: list[ChatTurn] = []
@@ -288,7 +290,8 @@ def get_history(
         # Durable cancellation metadata is not useful model context.
         if message.role == "assistant" and message.status == "cancelled" and not message.content:
             if records:  # her mind still knows she was stopped, and what she had done on their phone by then
-                turn = {"role": "record", "content": _stopped_record(message, zone, now, phone_done.get(message.turn_id))}
+                turn = {"role": "record", "content": _stopped_record(message, zone, now, phone_done.get(message.turn_id),
+                                                                     used.get(message.turn_id))}
                 history.append(turn)
                 kept.append((_aware(message.created_at), turn, message.id))
             continue
@@ -309,7 +312,7 @@ def get_history(
             turn["photos"] = shown
         if records:
             turn["marker"] = _marker(message, zone, now, current=message.id == current_message_id,
-                                     phone=phone_done.get(message.turn_id))
+                                     phone=phone_done.get(message.turn_id), tools=used.get(message.turn_id))
         history.append(turn)
         kept.append((_aware(message.created_at), turn, message.id))
 
@@ -401,11 +404,28 @@ def _with_steps(user_id: uuid.UUID, lines: dict[uuid.UUID, str], turn_ids: list[
     return out
 
 
-def _stopped_record(message: ChatMessage, zone: str | None, now: datetime, phone: str | None) -> str:
+def _tool_lines(db: Session, turn_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
+    """Each turn's tool calls as one line (app/ai/tool_record.line), from its evaluation's record."""
+    if not turn_ids:
+        return {}
+    from app.ai import tool_record
+    from app.db.models import MindEvaluation
+
+    return {turn: line for turn, actions in db.execute(select(MindEvaluation.turn_id, MindEvaluation.actions).where(
+        MindEvaluation.turn_id.in_(list(dict.fromkeys(turn_ids)))))
+        if (line := tool_record.line(actions))}
+
+
+def _tools_note(line: str | None) -> str:
+    return f"; your tools: {line}" if line else ""
+
+
+def _stopped_record(message: ChatMessage, zone: str | None, now: datetime, phone: str | None,
+                    tools: str | None = None) -> str:
     turn = f" (turn {str(message.turn_id)[:8]})" if message.turn_id else ""
     done = f"; on their phone you had already done this: {phone}" if phone else ""
     return (f"{_RECORD} {_clock(_aware(message.created_at), zone, now)}: your reply was stopped before any words "
-            f"were delivered{done}{turn}.")
+            f"were delivered{done}{turn}{_tools_note(tools)}.")
 
 
 def _phone_note(line: str | None) -> str:
@@ -413,7 +433,7 @@ def _phone_note(line: str | None) -> str:
 
 
 def _marker(message: ChatMessage, zone: str | None, now: datetime, *, current: bool,
-            phone: str | None = None) -> str:
+            phone: str | None = None, tools: str | None = None) -> str:
     at = _clock(_aware(message.created_at), zone, now)
     turn = f" (turn {str(message.turn_id)[:8]})" if message.turn_id else ""
     if message.role == "user":
@@ -425,6 +445,7 @@ def _marker(message: ChatMessage, zone: str | None, now: datetime, *, current: b
         if message.heard_chars is not None:
             what += "; they heard only up to where it was cut off"
         what += _phone_note(phone)
+        turn += _tools_note(tools)
     return f"{_RECORD} {at}: {what}{turn}."
 
 
@@ -483,8 +504,10 @@ def _record(row, zone: str | None, now: datetime, phone: dict[uuid.UUID, str] | 
     note = f' ("{row.silence_reason}")' if row.outcome == "silent" and row.silence_reason else ""
     line = (phone or {}).get(row.turn_id)
     done = f"; on their phone you had already done this: {line}" if line else ""
+    from app.ai import tool_record
+    tools = _tools_note(tool_record.line(getattr(row, "actions", None)))
     return {"role": "record", "content": f"{_RECORD} {_clock(_aware(row.finished_at), zone, now)}: "
-                                         f"your evaluation of {woke}: {_OUTCOME_WORDS[row.outcome]}{note}{done}."}
+                                         f"your evaluation of {woke}: {_OUTCOME_WORDS[row.outcome]}{note}{done}{tools}."}
 
 
 def delete_conversation(
@@ -535,7 +558,16 @@ def active_jobs(db: Session, *, user_id: uuid.UUID) -> list[ChatJob]:
     ).order_by(ChatJob.created_at)))
 
 
-def claim_next_job(db: Session, *, lease_seconds: int) -> ChatJob | None:
+def _claimable(job, now: datetime):
+    return or_(job.status == "pending",
+               (job.status == "processing") & (job.lease_expires_at.is_(None) | (job.lease_expires_at <= now)))
+
+
+def claim_next_job(db: Session, *, lease_seconds: int, messages_only: bool = False) -> ChatJob | None:
+    """The next job to run. Someone's message comes before any wake of hers, a spoken one first (PLAN_VOICE_OUTSIDE
+    step 6: on the 2026-12-22 trip, 30 s trip checks made six voice turns wait 6–73 s behind them); otherwise oldest
+    first. One job at a time per conversation, and a conversation's messages in the order they came.
+    ``messages_only``: the worker's reply slot (``workers/chat.run_reply``), which never takes a wake."""
     now = datetime.now(timezone.utc)
     other = aliased(ChatJob)
     live_other = exists(select(other.id).where(
@@ -544,17 +576,27 @@ def claim_next_job(db: Session, *, lease_seconds: int) -> ChatJob | None:
         other.status == "processing",
         other.lease_expires_at > now,
     ))
+    earlier = aliased(ChatJob)
+    earlier_message = exists(select(earlier.id).where(
+        earlier.conversation_id == ChatJob.conversation_id,
+        earlier.id != ChatJob.id,
+        earlier.user_message_id.is_not(None),
+        _claimable(earlier, now),
+        (earlier.created_at < ChatJob.created_at)
+        | ((earlier.created_at == ChatJob.created_at) & (earlier.id < ChatJob.id)),
+    ))
+    message = ChatJob.user_message_id.is_not(None)
+    spoken = message & (ChatJob.payload["voice"].astext == "true")
+    rank = case((spoken, 0), (message, 1), else_=2)
     job = db.scalar(
         select(ChatJob)
         .where(
-            or_(
-                ChatJob.status == "pending",
-                (ChatJob.status == "processing")
-                & (ChatJob.lease_expires_at.is_(None) | (ChatJob.lease_expires_at <= now)),
-            ),
+            _claimable(ChatJob, now),
             ~live_other,
+            ~earlier_message,
+            *((message,) if messages_only else ()),
         )
-        .order_by(ChatJob.created_at, ChatJob.id)
+        .order_by(rank, ChatJob.created_at, ChatJob.id)
         .with_for_update(skip_locked=True)
         .limit(1)
     )

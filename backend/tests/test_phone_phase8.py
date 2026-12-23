@@ -533,7 +533,7 @@ def test_a_notification_moment_carries_what_she_promised_to_watch_for(channel):
     phone_state.report(channel.user, {"screen": "off"})
     _, _, quiet = moment_for(channel)
     # Her own moment (nobody else's words in it) lists the promise by id, so a thought can find it due
-    # (services/follow_through.py).
+    # (services/promise_conditions.py).
     assert "WHAT YOU'RE WAITING FOR (your open promises and intentions)\n- [" in quiet.text
     assert "You promised: Tell them when a WhatsApp message arrives" in quiet.text
 

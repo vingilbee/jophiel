@@ -40,6 +40,8 @@ class MediaState(BaseModel):
     # Kept beside what's playing, never part of it: a position moving is not a change (services/phone_state.py).
     position_ms: int | None = Field(default=None, ge=0, le=86_400_000)
     duration_ms: int | None = Field(default=None, ge=0, le=86_400_000)
+    # What's queued after it ("title — artist"), when the player shares its queue: what a media key is read against.
+    next: str | None = Field(default=None, max_length=300)
 
 
 class NavigationState(BaseModel):
@@ -99,6 +101,11 @@ class PhoneActionData(BaseModel):
     lng: float = Field(ge=-180, le=180, strict=True, repr=False)
     accuracy_m: float | None = Field(default=None, ge=0, repr=False)
     fix_at: datetime | None = Field(default=None, repr=False)
+    # ``get_position`` only (PLAN_HEADING.md): where the phone points, true north, from its direction of travel
+    # (``course``) or its compass; sealed with the point, never stored. Older phones send none.
+    heading_deg: float | None = Field(default=None, ge=0, le=360, repr=False)
+    heading_source: Literal["course", "compass"] | None = Field(default=None, repr=False)
+    heading_accuracy: Literal["ok", "unreliable"] | None = Field(default=None, repr=False)
 
 
 class PhoneActionOpened(BaseModel):

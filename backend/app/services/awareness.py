@@ -120,8 +120,10 @@ class SenseReport:
     # agent respond to context without any capture permission at all.
     route: str | None = None
     activity: str = "idle"  # idle | reading | typing | speaking
-    # Hearing.
+    # Hearing: the mic is open. ``call_live``: a voice call is on, muted or not; None (an older client) = the
+    # call is on exactly when the mic is.
     hearing_enabled: bool = False
+    call_live: bool | None = None
     wake_armed: bool = False
     voice_state: str | None = None
     # Eyes: whether the user is sharing their screen, and the newest frame.
@@ -137,6 +139,11 @@ class SenseReport:
     visible: bool | None = None
     last_active_at: datetime | None = None
     reported_at: datetime = field(default_factory=_utcnow)
+
+    @property
+    def call_on(self) -> bool:
+        """A voice call is on (muted or not): what she says there is spoken."""
+        return self.hearing_enabled if self.call_live is None else self.call_live
 
 
 class AwarenessSession:
@@ -292,6 +299,8 @@ class AwarenessState:
 
     def _hearing_line(self) -> str:
         if not self.senses.hearing_enabled:
+            if self.senses.call_on:
+                return "call on, their microphone muted: you can talk, you can't hear them."
             return "closed. The microphone is off; this is a typed conversation."
         state = self.senses.voice_state or "idle"
         armed = ", wake word armed" if self.senses.wake_armed else ""
@@ -317,6 +326,7 @@ class AwarenessState:
                 "route": self.senses.route,
                 "activity": self.senses.activity,
                 "hearing_enabled": self.senses.hearing_enabled,
+                "call_live": self.senses.call_on,
                 "wake_armed": self.senses.wake_armed,
                 "voice_state": self.senses.voice_state,
                 "vision_enabled": self.senses.vision_enabled,

@@ -32,6 +32,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
+from app.ai import tool_record
 from app.core.config import get_settings
 from app.db.models import ChatJob, ChatMessage, Conversation, CoordinatorWork, MindEvaluation, WorkingItem
 from app.db.session import SessionLocal
@@ -279,7 +280,7 @@ _REASON_WORDS = {"user_message": "their message", "work_result": "thinking you s
                  "conflict": "memory noticing a disagreement", "finding": "a security finding",
                  "question": "an open question of yours you hadn't asked",
                  "due": "something you scheduled coming due",
-                 "follow_through": "something you promised or meant to do coming due"}
+                 "condition": "what a promise of yours waited for happening"}
 _DID_WORDS = {"said": "you spoke", "partial": "you spoke, but were stopped part way",
               "silent": "you chose silence; no words were delivered",
               "no_words": "you wrote nothing; no words were delivered",
@@ -675,8 +676,6 @@ def finish(ev: Evaluation | None, *, outcome: str, reply: str, assistant_message
     _safely(lambda: _record(ev, outcome=outcome, reply=reply, assistant_message_id=assistant_message_id,
                             error=error), None)
     _safely(lambda: _keep(ev, outcome=outcome, spoke=spoke, assistant_message_id=assistant_message_id), None)
-    from app.services import follow_through
-    follow_through.after(ev)  # a check that left its attempt pending: the next check, or unresolved
     try:
         turn = ev.recall_turn
         record = {
@@ -691,7 +690,9 @@ def finish(ev: Evaluation | None, *, outcome: str, reply: str, assistant_message
                                                  .encode()).hexdigest()[:16],
                        "tool_calls": turn.tool_calls if turn is not None else 0},
             "tools": [a.get("tool") for a in ev.actions],
-            # Her tool calls that didn't do what she asked: what she asked (never typed text) and the answer.
+            # Every call as her record keeps it (app/ai/tool_record.py: never typed text, a message or a screen).
+            "actions": tool_record.kept(ev.actions),
+            # Her tool calls that didn't do what she asked: what she asked and the answer.
             "refused": [{"tool": a.get("tool"), "args": a.get("args"), "result": a.get("result")}
                         for a in ev.actions if _refused(a)],
             "did": {"silent": ev.silent is not None, "spoke": spoke,
@@ -753,6 +754,7 @@ def _keep(ev: Evaluation, *, outcome: str, spoke: bool, assistant_message_id: uu
             work_id=uuid.UUID(ev.wake["work_id"]) if ev.wake and ev.wake.get("work_id") else None,
             outcome=did, delivery=delivery, assistant_message_id=assistant_message_id,
             silence_reason=ev.silent, tools=[a.get("tool") for a in ev.actions][:60],
+            actions=tool_record.kept(ev.actions),
             phone_conversation_id=ev.phone_scope, ended=ev.ended if ended is not None else None,
             ended_through=ended,
             started_at=ev.started_at, finished_at=datetime.now(timezone.utc),

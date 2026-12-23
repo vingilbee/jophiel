@@ -251,7 +251,7 @@ def test_standing_prompt_first_and_the_moment_right_before_the_message():
     messages = _build_inputs(history, context, [])["messages"]
     assert [type(m).__name__ for m in messages] == ["SystemMessage", "HumanMessage", "AIMessage",
                                                     "SystemMessage", "HumanMessage"]
-    standing, moment = messages[0].content, messages[3].content
+    standing, moment = messages[0].text, messages[3].content
     assert "You are Jophiel" in standing and "You're speaking with Sam." in standing
     for volatile in ("Tuesday 14:02", "Eyes: closed", "a goal"):
         assert volatile not in standing and volatile in moment
@@ -262,8 +262,27 @@ def test_standing_prompt_first_and_the_moment_right_before_the_message():
                                 awareness="- Eyes: open", working_memory="- another goal")
     again = _build_inputs([*history, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "third"}],
                           later, [])["messages"]
-    assert again[0].content == standing and again[1:3] == messages[1:3]
+    assert again[0].text == standing and [m.text for m in again[1:3]] == [m.text for m in messages[1:3]]
     assert isinstance(again[-2], SystemMessage) and "Tuesday 14:09" in again[-2].content
+
+
+def test_cache_points_on_the_standing_prompt_and_the_last_earlier_user_message():
+    """OpenAI's prompt cache reuses a prefix only where a breakpoint ends it (app/ai/chat._cache_point): the standing
+    prompt and the history's last user message carry one; the moment, her replies and the message answered don't."""
+    from app.ai.chat import CACHE_POINT, _build_inputs
+    from app.ai.context import AgentRuntimeContext
+
+    def points(message):
+        return [b for b in message.content if isinstance(b, dict) and b.get("prompt_cache_breakpoint") == CACHE_POINT] \
+            if isinstance(message.content, list) else []
+
+    context = AgentRuntimeContext(user_id=uuid.uuid4(), user_name="Sam", now="Tuesday 14:02")
+    history = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "reply"},
+               {"role": "user", "content": "second"}, {"role": "assistant", "content": "ok"},
+               {"role": "user", "content": "third"}]
+    messages = _build_inputs(history, context, [])["messages"]
+    assert [bool(points(m)) for m in messages] == [True, False, False, True, False, False, False]
+    assert messages[3].text == "second" and messages[-1].content == "third"
 
 
 def test_history_window_start_holds_for_several_turns():
@@ -286,3 +305,31 @@ def test_history_window_start_holds_for_several_turns():
     assert _held_window(rows(10), keep) == rows(10)  # a short conversation: everything
     gappy = [SimpleNamespace(conversation_sequence=seq) for seq in (1, 2, 3, 100)]
     assert _held_window(gappy, 3) == gappy[-3:]
+
+
+def test_shown_only_tools_are_listed_but_never_callable():
+    """A wake lists the tools a reply turn has (OpenAI's cache reads tools first) and lets her call only its own."""
+    from langchain_core.tools import tool
+
+    from app.ai import agent
+
+    @tool
+    def mine(x: str) -> str:
+        """Hers this evaluation."""
+        return x
+
+    @tool
+    def read_person(name: str) -> str:
+        """A reply turn's."""
+        return name
+
+    built = agent.build_agent([mine, read_person], model="gpt-6.1-terra", reasoning="low",
+                              shown_only=frozenset({"read_person"}))
+    runner = built.nodes["tools"].bound
+    assert set(runner.tools_by_name) == {"mine"}
+    responses = agent.get_chat_model("gpt-6.1-terra", "low")
+    assert agent.allowed_tools(responses, ["mine"]) == {
+        "type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "mine"}]}
+    completions = agent.get_chat_model("gpt-6-luna")
+    assert agent.allowed_tools(completions, ["mine"])["allowed_tools"]["tools"] == [
+        {"type": "function", "function": {"name": "mine"}}]

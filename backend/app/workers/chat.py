@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import json
 import logging
 import threading
@@ -209,7 +210,7 @@ async def _generate(job: ChatJob) -> None:
         asyncio.to_thread(desktop_game.turn_picture, job.user_id, spoke_at) if spoke_at else _none(),
         asyncio.to_thread(_personality),
         asyncio.to_thread(_phone_line, job.user_id),
-        asyncio.to_thread(_phone_recent, job.user_id, job.turn_id),
+        asyncio.to_thread(_phone_recent, job.user_id, job.turn_id, payload.get("zone")),
         asyncio.to_thread(_places, job.user_id),
         asyncio.to_thread(_talk_learning, job.user_id),
         asyncio.to_thread(her_life.lately, job.user_id, zone=payload.get("zone")),
@@ -258,6 +259,8 @@ async def _generate(job: ChatJob) -> None:
         gmail_token = drive_token = None
 
     settings = get_settings()
+    # A come-back of hers about the owner's own request has the reply turn's phone tools (services/phone_look.py).
+    hands = bool(follow_up and info and not mind.third_party and mind.phone_scope is None and phone_look.hands(info))
     context = AgentRuntimeContext(
         user_id=job.user_id,
         channel=payload.get("channel", "web"),
@@ -286,8 +289,8 @@ async def _generate(job: ChatJob) -> None:
         mind=mind,
         wake=wake_text,
         third_party=mind.third_party,
-        phone_look=(phone_look.screen_for(info) if follow_up and info and not mind.third_party
-                    and mind.phone_scope is None else None),
+        phone_hands=hands,
+        phone_look=phone_look.asked_for(info) if hands else None,
         memory_tools=True,
         source_message_id=job.user_message_id,
         vision_enabled=bool(payload.get("vision_enabled", False)),
@@ -318,6 +321,8 @@ async def _generate(job: ChatJob) -> None:
     mark("context_ready", model=settings.voice_chat_model or settings.chat_model)
     turn_id = job.turn_id
     reply = ""
+    # Said aloud: a voice turn, or one typed during a live call (the mic muted, the call still on).
+    spoken = context.voice or bool(payload.get("speak"))
     feed, flush = tts_service.clause_chunker()
     audio_started = False
     clauses_spoken = 0
@@ -378,7 +383,7 @@ async def _generate(job: ChatJob) -> None:
                     audio_started = True
                     mark("tts_first_byte", first_clause=first)
                     publish(turn_id, {"type": "audio_start", "turn_id": str(turn_id),
-                                      "sample_rate": settings.tts_sample_rate})
+                                      "sample_rate": tts_service.sample_rate()})
                 if not announced:
                     # Binary frames carry no ids: everything until the next
                     # segment speaks this span, which is how the browser can
@@ -449,7 +454,7 @@ async def _generate(job: ChatJob) -> None:
                 reply += event["content"]
                 if follow_up:
                     continue  # a wake's words go out only once it's known she chose to say them (stored below)
-                if context.voice:
+                if spoken:
                     frames, sticker_buffer = stickers.consume_text(sticker_buffer, event["content"])
                     for clause in feed(stickers.spoken_text(frames)):
                         await speak(clause)
@@ -463,7 +468,7 @@ async def _generate(job: ChatJob) -> None:
         if lost_claim.is_set():
             raise RuntimeError("chat job lease ownership was lost")
         stopped = _cancelled(turn_id)
-        if context.voice and not stopped:
+        if spoken and not stopped:
             frames, sticker_buffer = stickers.consume_text(sticker_buffer, "", final=True)
             for clause in [*feed(stickers.spoken_text(frames)), *flush()]:
                 await speak(clause)
@@ -523,7 +528,7 @@ async def _generate(job: ChatJob) -> None:
                 receipt_id = recall_references.save_receipt(
                     db, recall_turn, assistant_message_id=assistant.id, conversation_id=job.conversation_id,
                     reply=reply)
-                if context.voice and audio_started and not speech_failed and not speech_incomplete:
+                if spoken and audio_started and not speech_failed and not speech_incomplete:
                     # Said aloud on the live voice session that asked: not pushed to the phone.
                     assistant.spoken_at = datetime.now(timezone.utc)
                 if outcome == "completed" and context.channel != "whatsapp":
@@ -668,11 +673,15 @@ def _sent_photos(user_id: uuid.UUID) -> bool:
         return False
 
 
-def _phone_recent(user_id: uuid.UUID, turn_id: uuid.UUID | None) -> str | None:
-    """What her hands did on their phone lately (this worker's memory); never fails a turn."""
+def _phone_recent(user_id: uuid.UUID, turn_id: uuid.UUID | None, zone: str | None = None) -> str | None:
+    """What her hands did on their phone lately (this worker's memory), and where she left it when nothing is
+    scheduled to bring her back (a fact, no wake: services/phone_look.left_line); never fails a turn."""
     try:
         from app.services import phone_control
         lines = phone_control.recent_steps(user_id, skip=turn_id)
+        left = phone_look.left_line(user_id, zone)
+        if left:
+            lines = [*lines, left]
     except Exception:  # noqa: BLE001
         logger.exception("Reading what her hands did lately failed")
         return None
@@ -910,14 +919,21 @@ def start() -> None:
     loop.call_soon_threadsafe(lambda: loop.create_task(_warm(), name=_WARM_TASK))
 
 
+_JOB = contextvars.ContextVar("chat_job", default=None)
+
+
 async def _run_job(job: ChatJob) -> None:
+    # Two jobs can run side by side on this loop (a reply and a wake): each cleans up only the tasks it started,
+    # which inherit its context.
+    _JOB.set(job.id)
     before = asyncio.all_tasks()
     try:
         await _generate(job)
     finally:
         mine = asyncio.current_task()
         left = [t for t in asyncio.all_tasks() - before
-                if t is not mine and not t.done() and not t.get_name().startswith(_WARM_TASK)]
+                if t is not mine and not t.done() and not t.get_name().startswith(_WARM_TASK)
+                and t.get_context().get(_JOB) == job.id]
         for task in left:
             task.cancel()
         if left:
@@ -936,6 +952,10 @@ async def _ping() -> None:
     work = [*(get_chat_model(None if m == settings.chat_model else m).root_async_client.models.list()
               for m in models),
             asyncio.to_thread(lambda: memory_service._embedding_client().models.list())]
+    if settings.tts_engine == "openai" and settings.openai_api_key:
+        # Her voice from the speech API: its own pool, kept warm too (a cold one cost ~1.9 s to first sound).
+        work.append(tts_service._openai_client().get(
+            "https://api.openai.com/v1/models", headers={"Authorization": f"Bearer {settings.openai_api_key}"}))
     async def done(w):
         return await w
 
@@ -967,11 +987,13 @@ async def _warm() -> None:
                 logger.debug("chat worker: keep-warm ping failed", exc_info=True)
 
 
-def run_once() -> bool:
+def run_once(*, messages_only: bool = False) -> bool:
+    """One job: someone's message first, else a wake of hers (``services/chat.claim_next_job``)."""
     global _last_turn
     settings = get_settings()
     with SessionLocal() as db:
-        job = chat_service.claim_next_job(db, lease_seconds=settings.chat_worker_lease_seconds)
+        job = chat_service.claim_next_job(db, lease_seconds=settings.chat_worker_lease_seconds,
+                                          messages_only=messages_only)
     if job is None:
         return False
     try:
@@ -979,6 +1001,12 @@ def run_once() -> bool:
     finally:
         _last_turn = time.monotonic()
     return True
+
+
+def run_reply() -> bool:
+    """The worker's second slot (``workers/runner.py``): messages only, so a wake running in the first never makes
+    someone wait for her answer. Both share the turn loop; one job at a time per conversation either way."""
+    return run_once(messages_only=True)
 
 
 if __name__ == "__main__":

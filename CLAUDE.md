@@ -24,7 +24,7 @@ commit of the words that keep it (`workers/chat.py` `_carried_out`), after a che
 (`services/promise_check.py`, fails closed); on WhatsApp it waits for the channel's delivered status (migration
 `f2a6d9c3b8e1`, `working_items.keeping`). An undelivered attempt re-arms its wake (`coordinator.rearm_promise`).
 Questions: `services/open_questions.py`.
-Follow-through (2026-11-23): migration `a3f8c1e6d9b4` (`follow_through_attempts`). A quick thought that finds a promise
+Follow-through (2026-11-23, history: removed 2026-12-21, "Reliable hands" below): migration `a3f8c1e6d9b4` (`follow_through_attempts`). A quick thought that finds a promise
 or intention of hers due now (`act`) wakes her mind with her tools even with nothing to say, once per item and observed
 change; each device action there is a recorded, fenced attempt, achieved only on the device's own answer or a fresh
 report (check wakes, bounded); `services/follow_through.py`.
@@ -41,7 +41,7 @@ keeps a long command running as `cmd:…` (`check_command` / `stop_command`); it
 and goes on her hands' trail (`desktop_control.command_finished`), so her background mind can wake her to follow up.
 `come_back_to(..., on="desktop"|"phone")`: if she uses that device again before it's due, it moves to the same
 delay after her last use (`coordinator._reset`). No migration; update the VM's controller to use background commands.
-Looking again (2026-11-25): a reply turn whose hands acted on the phone screen (not taken over) schedules a wake
+Looking again (2026-11-25, history: code's look removed 2026-12-21, "Reliable hands" below): a reply turn whose hands acted on the phone screen (not taken over) schedules a wake
 10 s after it ends (`services/phone_look.py`, origin `phone_look:<turn>`); that wake has the screen tools for what the
 user's message asked, within 10 min of it, dropped by any newer message of theirs; a look that acts schedules the next.
 The one exception to phase 9's "reply turns only". No migration.
@@ -303,7 +303,7 @@ Her practice review investigates (2026-12-21; the one-call reviewer is gone): `s
 (`practice_review_model`, terra too) then sees every picture small, opens, zooms or compares the ones it wants, and gives a verdict per
 action (worked / failed only with a picture after it, else can't tell); counts are code's, from the verdicts, and a note is
 known only on a judged action. The trace keeps verdicts without what was on her screen. The strategy review takes its pictures
-from the same set. `scripts/practice_review_eval.py` runs it on a saved stretch. No migration.
+from the same set. `scripts/practice_review_eval.py` runs it on a saved stretch. No migration. Every reviewer call is shown the same tools and only told which it may call (`agent.allowed_tools`, mode `required` to force one), and the review itself is written through `write_review` (strict), never a structured output: a different tool list misses OpenAI's prompt cache (measured 2026-12-21 on the Hay Day stretch: 44% → 80% cached, fresh input 137k → 80k).
 Photos (2026-12-21, `services/photos.py`): migration `b7d3e9a1f5c2` (`chat_messages.photo_notes`, `search_tsv` over
 both). She sees the photos the user attaches: the picture itself is on its message for at least `SHOWN_FOR` (10)
 messages (the boundary moves every `HISTORY_STEP`, for the prompt cache), then its description stands in and
@@ -311,6 +311,90 @@ messages (the boundary moves every `HISTORY_STEP`, for the prompt cache), then i
 worker, `ai/vision.describe_photo`: only what's visible, never codes or card numbers); looking back waits for it and
 reads it beside the message, marked as what the photo shows, never the user's words; transcript search finds the photo by
 it; deleting a photo deletes it. A photo with no words is a message. Photos from before the migration aren't described.
+Reliable hands (2026-12-21, `PLAN_RELIABLE_HANDS.md`; the owner's session of that day: she redid finished requests on
+the phone and pressed Next in a loop). Migrations `c4a9e2f6d8b3` (`mind_evaluations.actions`) and `d5b1f7a3c9e2`
+(`follow_through_attempts` dropped, its and code's looks' waiting wakes cancelled; not reversible). She remembers what
+she did: every tool call of an evaluation is kept short (`app/ai/tool_record.py`: tool, main arguments, first line of
+the answer; never what she types, a message's words, a screen or other people's messages read back) on its record and
+in `var/mind_turns.jsonl`, and her history shows them on the reply they belong to ("your tools: get_route (…)"), from
+the record, never in her words. One way to come back: code's 10 s look is gone; only her own `come_back_to` wakes her,
+and the wake shows her note of what's left first, their message only as where it started, and what she already did
+(`services/phone_look.py`). A turn whose hands acted and scheduled nothing leaves a fact in her next moments ("you left
+their phone at … in Spotify; nothing is scheduled…", `phone_control.left`), no wake. Promises are plain notes:
+follow-through, its attempts, fences, checks, sweep and `settle_attempt` are gone; a promise's condition met wakes her
+once (`services/promise_conditions.py`: `trigger_met_at`, wake `condition`), never for a change her own device action
+caused (a field reported within `OWN_SECONDS` of her action on it, `mark_own` in `phone_actions.act`); after that only
+her `come_back_to`. The promise check model stays. One set of phone powers: a come-back about the owner's own request
+(she chose it and they asked, or it's tied to her promise, or a look, or a condition met; `phone_look.hands`) has the
+reply turn's phone tools, hands included; never on `third_party` wakes or phone follow-ups, and on any wake nothing
+(taps, presses, `phone_action`) while the Jophiel app is in front. A media key answers with what plays now (waiting
+briefly for a report after the press) and what's queued next when the phone reports `media.next`. Tests: a fake
+Spotify phone (`tests/fake_phone.py`) and the session's scenarios (`tests/test_hands_session.py`); with real models
+`scripts/hands_eval.py` (`HANDS_EVAL_DATABASE_URL` / `HANDS_EVAL_REDIS_URL`, throwaway; report in `var/hands_eval/`).
+Her mind on terra (2026-12-21, the owner's choice after `hands_eval.py`: luna pressed at once, played songs early
+and missed repeat; terra waited, kept the promise and used the screen): `mind_model` (`gpt-6.1-terra`) for typed
+messages and every wake; voice stays on `voice_chat_model` (luna), games on `game_mind_model`, specialists on
+`chat_model`. About 9× luna per turn, mostly the first call missing the prompt cache: `PLAN_COST.md`. No migration.
+Reading online (2026-12-21, the owner's decisions; `PLAN_NOTES_AND_WEB.md` step 2, her before the strategy reviewer):
+`search_web(question)` (`app/ai/tools/web`) on every evaluation of her mind but nudges (voice and wakes with someone on
+the phone included). Only her question goes to a separate reader (`services/web_read.py`, contract `app/ai/web_read.py`):
+one `web_read_model` (luna) call with OpenAI's built-in web search and no other tool, answering with short claims each
+with its link; a claim whose link isn't a page the search returned is dropped (code's one check). Page text never
+reaches her loop (her hands and accounts): the separation is the protection against pages, no word lists. 4 reads an
+evaluation (`web_reads_per_turn`). Each read is an observation `conversation.web_read` (question, claims, links) and a
+`reported` memory event her recall finds ("You read online for …, what pages said, not checked"); never a page line
+about anyone (looking back keeps from her own words only opinions). Numbers only in `var/web_reads.jsonl` (tokens,
+searches, claims kept / dropped, seconds; never the question). The reader is told the date and time in the user's zone
+(and the search their zone, `user_location`): pages say "today" / "tomorrow" for their own day. A link matches a page
+the search returned or opened by host and path, its own query parameters included. `scripts/web_eval.py` (reader:
+questions × runs; mind: her real turns, throwaway DB). Measured 2026-12-21 on luna: reader 57/57 answered, none wrong,
+1 of 83 claims dropped, ~9k input tokens and ~3 s a read; her mind on luna searched in 16/16 turns that needed it,
+never on small talk, 5–8 s a searching turn. No migration.
+Which way they face (2026-12-22, `PLAN_HEADING.md`): `get_position` also answers a heading (phone
+`modules/jophiel-senses` `Heading.kt`: the fix's course while they move, else the rotation-vector compass for
+600 ms, true north; upright = the back camera's way), sealed with the point and never stored (`Outcome.heading`).
+Code turns it into facts (`app/ai/bearing.py`: 8 sectors + a clock hour, "may be off" when the compass says so):
+`where_am_i` says which way they face, `search_places(nearby)` gives each place a `direction`, and `get_route` from
+their position says which way the route leaves and its first two steps (`google_maps.route(steps=True)`). An older
+phone sends no heading: compass names only. No migration.
+The transcriber stops inventing words (2026-12-22, `PLAN_VOICE_OUTSIDE.md` step 1; on a bus every "Jofy" was
+invented): `services/stt.py` prompts carry no names (`fix_name` still spells a real mention); an echo is also a whole
+transcript that is a piece of the prompt, or a label and a colon ("context:"); gpt-4o models are asked for token
+logprobs and each transcript's mean / lowest probability goes to `var/stt.jsonl` (numbers and outcome, never text).
+`MIN_MEAN_PROBABILITY` stays `None` (record only) until a week outside sets it. No migration.
+Hearing in noise (2026-12-22, step 2, phone repo `fix/voice-outside`): Silero VAD v5 (MIT, `modules/jophiel-audio`
+`assets/silero_vad.onnx`, onnxruntime-android) runs on the capture thread (`SpeechDetector.kt`, 512-sample steps) and
+each frame carries `speech` (0–1, absent until loaded); `src/voice/vad.ts` decides by it (start 0.5, keep 0.35) and
+falls back to loudness without it; any utterance ends at `maxUtteranceMs` (15 s). All on the Developer screen (Speech
+model switch to compare). Hold to talk dropped (the owner, 2026-12-22: hands-free on the road comes first). No migration.
+A call stays spoken while muted (2026-12-22, step 3): the phone reports `call_live` beside `hearing_enabled` (the call
+on, muted or not, not paused for a phone call; an older phone's unreported = the mic's state, `SenseReport.call_on`).
+`chat._call_open` speaks her messages and nudges on a live call muted or not, and a message typed during one is answered
+aloud (job `speak`, still a typed turn: `voice` False); her Ears line says "call on, their microphone muted: you can
+talk, you can't hear them". Phone: a reply's audio arriving while idle settles like her own (`beginUnpromptedSpeech`).
+No migration.
+Every voice turn ends (2026-12-22, step 4): a voice turn stopped before the worker said so (its job queued behind a
+wake, a transcript not in yet) gets the route's own `stopped` (`run_voice_turn`), so the phone never waits forever and
+refuses the next utterance; the phone settles a pending turn on a new utterance or another voice turn's transcript.
+Phone: sense fields cross to Kotlin as JSON text (a nested null crashed `noteSent`); `open_app` finds an app by a
+label inside the name whose other words are in its package ("Google Maps" → "Maps"). No migration.
+Maps that tell the truth (2026-12-22, step 5): `navigate_to` answers with what Maps reports after it (it waits up to
+`NAVIGATION_WAIT_SECONDS` (6) for the phone's next `navigation` report: the trip it shows now, with the one before, or
+that nothing changed and the old trip is still its last word; `phone.py` `_trip_after`), so a drive trip that stayed
+over a transit request is seen. Phone: transit opens Maps' directions without `dir_action=navigate` (the trip starts on
+Start). `get_route` transit asks for `transitDetails` (`google_maps.TRANSIT_FIELDS`) and lists each ride (line, towards,
+board stop and time, stops, get-off stop) and the walks between (`Route.transit`). No migration.
+Her wakes don't hold up their voice (2026-12-22, step 6): `chat.claim_next_job` takes someone's message before any
+wake job, a spoken one first (a conversation's messages still in order, one job per conversation); a second worker
+slot `chat-reply` (`workers/chat.run_reply`) takes messages only, beside `chat`, on the same turn loop (each job
+cancels only the tasks it started, `_JOB`). `come_back_to(on="navigation")`: the wake keeps the trip's next step
+when set and comes as soon as a Maps report differs (a new step, the trip ending or starting; distance and time left
+never), else at her time (`services/navigation_wakes.py`, from `phone_state.report`); `navigate_to` marks the trip as
+her own change (`promise_conditions.OWN_FIELDS`). No migration.
+Her voice from the API (2026-12-22, temporary, the owner's choice for a trip without the GPU): `TTS_ENGINE=openai`
+(`tts_openai_model` gpt-4o-mini-tts, deprecated, off 2027-01-06; `tts_openai_voice` coral) streams 24 kHz PCM from
+OpenAI's speech API (`services/tts.py`); `audio_start` announces `tts.sample_rate()`; the worker keeps its connection
+warm. Measured from the Mac: ~1.9 s cold, 0.4–1.3 s warm to first sound. `local` = the sidecar, her own voice. No migration.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -435,8 +519,10 @@ Jophiel is a general conversational agent with a persistent identity, personalit
         /screen         # look_at_screen — NOT MCP; one tool on the orchestrator itself
         /attachments    # read_attachment: her own reading of attached files (overview / pages / find, bounded
                         #   per call and per reply) — NOT MCP; on the orchestrator when the user has readable files
+        /web            # search_web: her reading online through a separate reader (claims + links, never pages)
+                        #   — NOT MCP; on the orchestrator on every evaluation but nudges
         /mind           # her mind's own tools (stay_silent, think_it_over, stop_thinking, come_back_to,
-                        #   drop_come_back, settle_attempt) — NOT MCP; on every evaluation
+                        #   drop_come_back) — NOT MCP; on every evaluation
         /memory         # her working-memory tools (set_goal, update_item, note_commitment, note_intention,
                         #   note_question, switch_context) — NOT MCP; on the orchestrator for every evaluation;
                         #   recall.py: her read tools (search_memories incl. "said", read_memory, read_timeline, what_i_know), recall_history
@@ -547,7 +633,8 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   mind_phone.py (the phone as a source of her background mind: a tick on each change and a
                        #   heartbeat), push.py (push
                        #   outbox: her messages the user hasn't seen anywhere, re-checked when due), fcm.py (FCM HTTP v1);
-                       #   follow_through.py: promises a change made due: her wake to act, attempts, checks;
+                       #   promise_conditions.py: a promise's condition met wakes her once (never her own change);
+                       #   phone_look.py: her come-backs to the phone (her own looks, which wakes get her hands);
                        #   strategy.py: her plans (plan_ahead's model call, the sitting's plan) and her strategy review;
                        #   coordinator.py: background thinking she started and the durable wake events that bring her
                        #   back (finished thinking, her thoughts and proposals, reconsiderations she scheduled), outputs

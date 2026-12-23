@@ -61,22 +61,18 @@ class _Model:
         self.answers = [
             [("compare_pictures", {"first": 0, "second": 1, "x": 5, "y": 5})],
             [("judge_actions", {"verdicts": [_verdict(1).model_dump()]})],
-            [("judge_actions", {"verdicts": [_verdict(2, "failed", [2]).model_dump()]})]]
+            [("judge_actions", {"verdicts": [_verdict(2, "failed", [2]).model_dump()]})],
+            [("write_review", L.Review(summary="s", tallies=[P.Tally(what="x", tried=9, worked=9)]).model_dump())]]
         self.seen = []
+        self.bound = []
 
-    def bind_tools(self, tools, **_):
-        return self
-
-    def with_structured_output(self, schema, **_):
-        self.answers = [None]
+    def bind_tools(self, tools, **kwargs):
+        self.bound.append(([getattr(t, "name", None) or t["function"]["name"] for t in tools], kwargs["tool_choice"]))
         return self
 
     def invoke(self, messages, config=None):
         self.seen = list(messages)
         calls = self.answers.pop(0)
-        if calls is None:
-            return {"raw": AIMessage(""), "parsed": L.Review(summary="s", tallies=[P.Tally(what="x", tried=9, worked=9)]),
-                    "parsing_error": None}
         return AIMessage("", tool_calls=[{"name": n, "args": a, "id": f"{n}{len(self.answers)}"} for n, a in calls])
 
 
@@ -95,3 +91,6 @@ def test_it_looks_is_asked_for_what_it_left_out_and_its_counts_are_codes():
     assert len(got.looks) == 1 and got.calls == 4
     assert [(t.tried, t.worked) for t in got.review.tallies] == [(2, 1)]
     assert "1 of 2" in str(model.seen[-1].content)
+    # One tool list for every call, the review written through it too: the prompt cache reads the tools first.
+    assert len({tuple(names) for names, _ in model.bound}) == 1
+    assert {c["allowed_tools"]["mode"] for _, c in model.bound} == {"auto", "required"}

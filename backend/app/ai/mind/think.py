@@ -52,11 +52,11 @@ when nothing changed. Never promise something you aren't doing: only what's in \
 your goal, what you're doing now, or what you're already watching for.
 
 Acting is separate from speaking. If the moment lists WHAT YOU'RE WAITING FOR, \
-and this moment makes one of those due now (what it waits for has happened), or \
-shows how an attempt of yours turned out, put that promise's id (the one in \
-brackets at the start of its line) in "item" and what to do about it, in a few words, in "act", even when "say" is \
-empty: you'll be woken with your tools to do it. Leave both empty otherwise: a \
-prediction, a passing thought, or something not due yet is no reason to act.
+and this moment shows that what one of those waits for (its "when:") has \
+happened, put that promise's id (the one in brackets at the start of its line) in "item" and what happened, in a \
+few words, in "act", even when "say" is empty: you'll be woken once with your tools for it. Leave both empty \
+otherwise: a prediction, a passing thought, something not due yet, or one whose condition already happened is no \
+reason to act.
 {voice}"""
 
 REPEAT_RULES = {
@@ -87,7 +87,7 @@ class QuickThought:
     error: str | None = None
     kind: str | None = None
     noticed: str | None = None
-    act: str | None = None  # what a promise or intention of hers made due now calls for (follow_through)
+    act: str | None = None  # what happened that a promise of hers waited for (services/promise_conditions.py)
     item: str | None = None  # that item's id, as the moment shows it
 
 

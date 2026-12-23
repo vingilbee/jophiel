@@ -89,6 +89,8 @@ def run(stop: threading.Event | None = None) -> None:
     try:
         worker_specs = [
             ("chat", chat.run_once, getattr(settings, "chat_queue_name", "macrovision:chat:jobs"), None),
+            # A second slot for messages only: a wake running in the first never holds up her answer.
+            ("chat-reply", chat.run_reply, getattr(settings, "chat_queue_name", "macrovision:chat:jobs"), None),
             ("memory", memory.run_once, settings.memory_queue_name, None),
             ("file-deletion", file_deletion.run_once, settings.file_deletion_queue_name, None),
         ]

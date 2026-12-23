@@ -88,9 +88,19 @@ def invoke_private(runnable, messages):
     return runnable.invoke(messages, config=dict(PRIVATE_RUN))
 
 
+def allowed_tools(chat_model: ChatOpenAI, names: Sequence[str], mode: str = "auto") -> dict:
+    """OpenAI's ``tool_choice`` that lets the model call only ``names`` of the tools it's shown (either API);
+    ``mode`` "required": it must call one of them."""
+    if getattr(chat_model, "use_responses_api", False):
+        return {"type": "allowed_tools", "mode": mode, "tools": [{"type": "function", "name": n} for n in names]}
+    return {"type": "allowed_tools", "allowed_tools": {
+        "mode": mode, "tools": [{"type": "function", "function": {"name": n}} for n in names]}}
+
+
 def build_agent(extra_tools: Sequence[BaseTool] = (), model: str | None = None, pre_model_hook=None,
                 reasoning: str | None = None, hands: frozenset[str] = frozenset(),
-                hands_reasoning: str | None = None, hands_model: str | None = None):
+                hands_reasoning: str | None = None, hands_model: str | None = None,
+                shown_only: frozenset[str] = frozenset()):
     """Compile a ReAct agent over the base tools plus any per-request ones.
 
     ``extra_tools`` is normally the set of sub-agent delegation tools built for
@@ -101,12 +111,27 @@ def build_agent(extra_tools: Sequence[BaseTool] = (), model: str | None = None, 
     hands on the phone screen), every later model call runs on ``hands_model`` (None: the turn's own) and thinks at
     ``hands_reasoning`` first; before that, a turn that only talks stays on the turn's model. ``reasoning`` already
     set for the whole turn wins over ``hands_reasoning``, never over ``hands_model``.
+
+    ``shown_only``: names among ``extra_tools`` she sees listed, in their place, but can't call (OpenAI's
+    ``allowed_tools``): a wake lists what a reply turn has, so OpenAI's prompt cache, which reads the tools first,
+    carries over between them. They never reach the tool runner.
     """
-    tools = [*BASE_TOOLS, *extra_tools]
+    shown = [*BASE_TOOLS, *extra_tools]
+    tools = [t for t in shown if t.name not in shown_only]
+    callable_ = [t.name for t in tools]
+
+    def bound(chat_model: ChatOpenAI):
+        if not shown_only:
+            return chat_model.bind_tools(shown)
+        return chat_model.bind_tools(shown, tool_choice=allowed_tools(chat_model, callable_))
+
     if not hands or not (hands_model or (hands_reasoning and not reasoning)):
-        return create_react_agent(get_chat_model(model, reasoning), tools=tools, pre_model_hook=pre_model_hook)
-    quick = get_chat_model(model, reasoning).bind_tools(tools)
-    thinking = get_chat_model(hands_model or model, reasoning or hands_reasoning).bind_tools(tools)
+        if not shown_only:
+            return create_react_agent(get_chat_model(model, reasoning), tools=tools, pre_model_hook=pre_model_hook)
+        only = bound(get_chat_model(model, reasoning))
+        return create_react_agent(lambda state, runtime: only, tools=tools, pre_model_hook=pre_model_hook)
+    quick = bound(get_chat_model(model, reasoning))
+    thinking = bound(get_chat_model(hands_model or model, reasoning or hands_reasoning))
 
     def choose(state, runtime):
         used = any(isinstance(m, ToolMessage) and m.name in hands for m in state["messages"])

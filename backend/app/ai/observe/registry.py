@@ -98,6 +98,21 @@ class FileRead(_Payload):
     total: int = Field(default=0, ge=0)
 
 
+class WebClaim(_Payload):
+    claim: str = Field(max_length=300)
+    url: str = Field(max_length=500)
+
+
+class WebRead(_Payload):
+    """One read online by her (``search_web``): her question, and what pages said with their links
+    (``app/ai/web_read.py``). The claims are what pages said, quoted: never a fact about anyone."""
+
+    question: str = Field(max_length=300)
+    status: Literal["read", "nothing"]
+    claims: list[WebClaim] = Field(default_factory=list, max_length=8)
+    unanswered: str | None = Field(default=None, max_length=300)
+
+
 class DeliveryStatus(_Payload):
     delivery_id: str
     message_id: str
@@ -363,6 +378,26 @@ def _file_read_memory(p: FileRead, _instance: str) -> Decision:
                    coalesce_key=key[:240])
 
 
+WEB_MEMORY_CHARS = 900
+
+
+def _web_read_summary(p: WebRead) -> str:
+    found = f"{_plural(len(p.claims), 'claim')}" if p.claims else "nothing that answers it"
+    return f'Jophiel read online for "{quote(p.question)}": {found}'
+
+
+def _web_read_memory(p: WebRead, _instance: str) -> Decision:
+    """What she read and where is kept (the links stay on the observation); a page's words are what it said."""
+    if not p.claims:
+        return Promote("web_read", f'You looked online for "{quote(p.question)}" and found nothing that answers it',
+                       "reported")
+    from urllib.parse import urlsplit
+
+    head = f'You read online for "{quote(p.question)}" (what pages said, not checked): '
+    parts = [f"{c.claim} ({urlsplit(c.url).netloc.removeprefix('www.')})" for c in p.claims]
+    return Promote("web_read", quote(head + "; ".join(parts), WEB_MEMORY_CHARS), "reported")
+
+
 def _delivery_summary(p: DeliveryStatus) -> str:
     return f"{p.channel.capitalize()} reply part {p.part_index + 1}: {p.status}"
 
@@ -519,6 +554,8 @@ _SPECS = [
              _file_shared_summary, _file_shared_memory),
     KindSpec("conversation", "file_read", 1, FileRead, "columbina", "observed", "system", _fixed("routine"),
              _file_read_summary, _file_read_memory),
+    KindSpec("conversation", "web_read", 1, WebRead, "columbina", "reported", "external", _fixed("routine"),
+             _web_read_summary, _web_read_memory),
     KindSpec("conversation", "delivery_status", 1, DeliveryStatus, "system", "reported", "external",
              lambda p: "notable" if p.status == "failed" else "routine", _delivery_summary, _delivery_memory,
              consumers=("memory",)),

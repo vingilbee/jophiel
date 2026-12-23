@@ -104,7 +104,7 @@ def submit(db, *, user_id, activity_id, source, event_id, text, reasons, comment
                         ChatMessage.role == "user").order_by(ChatMessage.conversation_sequence.desc()).limit(1))
     request = uuid.uuid5(user_id, f"autonomous:{source}:{activity_id}:{event}")
     from app.services import system_signals
-    if wake != "follow_through":  # a follow-through is her acting, not a line for her mouth
+    if wake != "condition":  # a condition met is her acting, not a line for her mouth
         system_signals.emit(user_id, "mind", "mouth", "question" if question else "line", event)
     db.execute(select(func.pg_advisory_xact_lock(func.hashtext("coordinator:request-admission"))))
     if db.get(CoordinatorWork, request) is None:
@@ -231,9 +231,9 @@ def _words(work) -> list[str]:
 
 
 def _key(work) -> str | None:
-    if work.input.get("wake") == "follow_through":
-        # Acting on a change, not a thing to say: each change is its own (services/follow_through.py dedupes them).
-        return f"follow:{work.id}"
+    if work.input.get("wake") == "condition":
+        # Acting on what happened, not a thing to say: each is its own (services/promise_conditions.py: once).
+        return f"condition:{work.id}"
     premise = work.input.get("premise") or {}
     if premise.get("investigation"):
         return f"security:{premise['investigation']}:{premise.get('revision')}"
@@ -270,7 +270,7 @@ def why_not(db, work) -> str | None:
         return why
     if memory_let_go.let_go_since(db, work.user_id, work.created_at):
         return "they asked her to let something go since it was thought, and it may rest on it"
-    if work.input.get("wake") != "follow_through" and _said_already(db, work):
+    if work.input.get("wake") != "condition" and _said_already(db, work):
         return "already said in this quiet stretch"
     return None
 

@@ -515,15 +515,3 @@ def test_the_report_schema_takes_where_in_the_track():
     assert "position_ms" not in PhoneStateReport(media=SONG).fields()["media"]  # older phones: unchanged
     with pytest.raises(ValidationError):
         PhoneStateReport(media={**SONG, "position_ms": -1})
-
-
-def test_a_follow_through_reading_shows_where_the_track_is_only_from_a_report_after_the_attempt(redis):
-    from app.services import follow_through
-
-    phone_state.report(USER, {"media": {**SONG, "position_ms": 4_000}}, now=NOW)
-    attempt = SimpleNamespace(observe="media", status="pending",
-                              issued_at=datetime.fromtimestamp(NOW + 5, timezone.utc))
-    assert follow_through.fresh(USER, attempt) == (False, "no report of media from the phone since the attempt")
-    phone_state.report(USER, {"media": {**SONG, "position_ms": 1_000}}, now=NOW + 7)  # a restart, not a new song
-    seen, shown = follow_through.fresh(USER, attempt)
-    assert seen and 'playing "bye X"' in shown and "at 0:01" in shown

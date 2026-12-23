@@ -12,6 +12,13 @@ from app.services import stt
 PCM = b"\x01\x00" * 16000  # 1s at 16 kHz
 
 
+@pytest.fixture(autouse=True)
+def _trace(tmp_path, monkeypatch):
+    path = tmp_path / "stt.jsonl"
+    monkeypatch.setattr(stt, "TRACE", path)
+    return path
+
+
 @pytest.mark.parametrize(("text", "wrong"), [
     ("喂", True), ("웨이", True), ("待って", True), ("Wait.", False),
     ("How much protein is in 豆腐?", False), ("", False), ("...", False),
@@ -20,12 +27,14 @@ def test_is_wrong_script(text: str, wrong: bool) -> None:
     assert stt.is_wrong_script(text) is wrong
 
 
-def _fake_client(monkeypatch, replies: dict[str, str]):
+def _fake_client(monkeypatch, replies: dict[str, str], logprobs: list[float] | None = None):
     calls: list[dict] = []
 
     async def create(**kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(text=replies[kwargs["model"]])
+        tokens = [SimpleNamespace(token="x", logprob=lp) for lp in logprobs or []]
+        return SimpleNamespace(text=replies[kwargs["model"]],
+                               logprobs=tokens if "include" in kwargs else None)
 
     client = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create)))
     monkeypatch.setattr(stt, "_client", lambda api_key: client)
@@ -72,6 +81,16 @@ def test_minecraft_turns_get_the_game_word_prompt(monkeypatch) -> None:
     ("The speaker is talking in English while playing Minecraft, so they may mention sheep, wool, bed.", True),
     ("context: ###\nThe speaker is talking in English while playing", True),
     ("The speaker is talking in English.", True),
+    # A short piece of the prompt is an echo only when it is the whole transcript.
+    ("In English.", True),
+    ("the speaker", True),
+    ("I'm playing Minecraft.", False),
+    ("Talk to me in English please.", False),
+    ("He speaker", False),  # not a whole-word piece of the prompt
+    # A label and a colon is the request read back, a time is not.
+    ("context: something", True),
+    ("Prompt: hi", True),
+    ("Wake me at 10:30.", False),
     ("Is it in the cave?", False),
     ("Can you mention the sheep to the speaker later?", False),
 ])
@@ -104,8 +123,50 @@ def test_fix_name(text: str, fixed: str) -> None:
     assert stt.fix_name(text) == fixed
 
 
-def test_prompt_names_her(monkeypatch) -> None:
+def test_prompt_has_no_names(monkeypatch) -> None:
+    # In noise the model falls back on its prompt: a name there was put in the user's mouth.
     calls = _fake_client(monkeypatch, {"gpt-4o-mini-transcribe": "Jophy, hi."})
     monkeypatch.setattr(stt.get_settings(), "stt_model", "gpt-4o-mini-transcribe")
-    assert asyncio.run(stt.transcribe(PCM, 16000)) == "Jofy, hi."
-    assert "Jophiel" in calls[0]["prompt"] and "Jofy" in calls[0]["prompt"]
+    assert asyncio.run(stt.transcribe(PCM, 16000)) == "Jofy, hi."  # a real mention is still spelled
+    asyncio.run(stt.transcribe(PCM, 16000, minecraft=True))
+    for call in calls:
+        assert "jophiel" not in call["prompt"].lower() and "jofy" not in call["prompt"].lower()
+
+
+def test_logprobs_asked_of_gpt4o_only(monkeypatch) -> None:
+    calls = _fake_client(monkeypatch, {"gpt-4o-transcribe": "喂", "whisper-1": "Wait."}, logprobs=[-0.1])
+    monkeypatch.setattr(stt.get_settings(), "stt_model", "gpt-4o-transcribe")
+    asyncio.run(stt.transcribe(PCM, 16000))
+    assert calls[0]["include"] == ["logprobs"] and "include" not in calls[1]
+
+
+def test_trace_is_numbers_only(monkeypatch, _trace) -> None:
+    import json
+    import math
+
+    _fake_client(monkeypatch, {"gpt-4o-transcribe": "Navigate to the boardroom."},
+                 logprobs=[math.log(0.9), math.log(0.5)])
+    monkeypatch.setattr(stt.get_settings(), "stt_model", "gpt-4o-transcribe")
+    assert asyncio.run(stt.transcribe(PCM, 16000)) == "Navigate to the boardroom."
+    row = json.loads(_trace.read_text().strip())
+    assert row["outcome"] == "kept" and row["tokens"] == 2
+    assert row["mean_p"] == 0.7 and row["min_p"] == 0.5
+    assert "boardroom" not in _trace.read_text().lower()
+
+
+def test_unsure_transcript_dropped_only_with_a_threshold(monkeypatch, _trace) -> None:
+    import math
+
+    _fake_client(monkeypatch, {"gpt-4o-transcribe": "Car."}, logprobs=[math.log(0.2)])
+    monkeypatch.setattr(stt.get_settings(), "stt_model", "gpt-4o-transcribe")
+    assert asyncio.run(stt.transcribe(PCM, 16000)) == "Car."  # no threshold yet: recorded, kept
+    monkeypatch.setattr(stt, "MIN_MEAN_PROBABILITY", 0.5)
+    assert asyncio.run(stt.transcribe(PCM, 16000)) == ""
+    assert _trace.read_text().strip().splitlines()[-1].count('"unsure"') == 1
+
+
+def test_whisper_without_probabilities_is_kept(monkeypatch) -> None:
+    _fake_client(monkeypatch, {"whisper-1": "Okay."})
+    monkeypatch.setattr(stt.get_settings(), "stt_model", "whisper-1")
+    monkeypatch.setattr(stt, "MIN_MEAN_PROBABILITY", 0.5)
+    assert asyncio.run(stt.transcribe(PCM, 16000)) == "Okay."

@@ -34,6 +34,7 @@ router = APIRouter(prefix="/images", tags=["images"])
 @limiter.limit("30/minute")
 async def upload_image(
     request: Request,
+    response: Response,  # the rate limiter writes its headers here; without it the upload fails after saving
     file: UploadFile = File(..., description="Image to store"),
     kind: Literal["upload", "screen"] = Query(
         default="upload",

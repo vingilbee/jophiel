@@ -9,8 +9,8 @@ and then:
 
 - ``react``/``light``: a quick thought on a small pool thread (a fast model),
   saved, and its proposed line (if any) handed to her mind as a wake (autonomous_speech), which decides whether it's said;
-  a thought that finds a promise or intention of hers due now (``act``) wakes her mind with her tools even when it
-  has nothing to say (services/follow_through.py), once per item and observed change;
+  a thought that finds a promise's condition has happened (``act``) wakes her mind with her tools even when it
+  has nothing to say (services/promise_conditions.py), only the first time, never for a change she caused;
 - ``hard``: slow thinking about a problem (services/mind_hard.py), with attention shared per
   user across her activities. The gate's ``hard`` level is only one of its triggers (a
   surprise); here it becomes a light thought.
@@ -374,9 +374,9 @@ def _start_quick(mind: ActivityMind, source: Source, scope: Scope, level: str, m
     data = moment.data if isinstance(moment.data, dict) else {}
     cause = {"third_party": bool(data.get("third_party")), "arrived": list(data.get("arrived") or []),
              "reply_targets": list(data.get("reply_targets") or []),
-             # What was observed, as a stable key: two observations of one change share it (follow_through).
-             # None: the source has none (only her phone's moments show what she's waiting for), so nothing is acted on.
-             "transition": str(data["transition"]) if data.get("transition") else None}
+             # Whether the moment shows what she's waiting for (only her phone's do), and whether what changed in it
+             # was her own action's (services/promise_conditions.py: never meets a condition).
+             "waiting": bool(data.get("waiting")), "own": bool(data.get("own"))}
     _pool.submit(_think_quick, source, scope, level, moment.text, at, thinker, cause)
 
 
@@ -428,18 +428,17 @@ def _think_quick(source: Source, scope: Scope, level: str, text: str, at: float,
                 # A source whose own work her tools can pick up (her hands on her desktop): it checks the act.
                 act_outcome = source.act(db, scope, item=thought.item, act=thought.act, thought=thought.text,
                                          level=level)
-            elif thought.act and status == "done" and not cause.get("third_party") and cause.get("transition"):
-                # Something she promised or meant to do is due (or an attempt of hers shows its result): her mind is
-                # woken with her tools to do it, whether or not there's anything to say. Someone else's words never
-                # make a moment that shows her promises, so never lead here.
-                from app.services import follow_through
-                act_outcome = follow_through.request(
+            elif thought.act and status == "done" and not cause.get("third_party") and cause.get("waiting"):
+                # What a promise of hers waited for happened: her mind is woken once with her tools, whether or not
+                # there's anything to say. Someone else's words never lead here (no device action on their wakes).
+                from app.services import promise_conditions
+                act_outcome = promise_conditions.request(
                     db, user_id=scope.user_id, source=scope.source, activity_id=scope.activity, item=thought.item,
-                    act=thought.act, transition=cause["transition"],
+                    act=thought.act, own=bool(cause.get("own")),
                     reasons=[f"{level}: {thought.text or thought.act}"], speaking=source.speaking(db, scope), say=thought.say,
                     ttl=source.say_ttl() if hasattr(source, "say_ttl") else STALE_AFTER[level])
             if thought.say and status == "done" and not (act_outcome or "").startswith(("Proposed", "Already")):
-                # (A follow-through wake already carries this moment: she can say it there.)
+                # (A condition wake already carries this moment: she can say it there.)
                 from app.services import autonomous_speech
                 outcome = autonomous_speech.submit(
                     db, user_id=scope.user_id, activity_id=scope.activity, source=scope.source,

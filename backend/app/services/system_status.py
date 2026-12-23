@@ -42,7 +42,7 @@ class Part:
 # is the push worker; the rest of the phone (its reports, her replies there and their check) runs in the request
 # handlers and her mind's evaluations.
 PARTS: tuple[Part, ...] = (
-    Part("mouth", "Mouth", ("chat",), desktop_only=("agent-events",), configured=(("whatsapp", "whatsapp_enabled"),)),
+    Part("mouth", "Mouth", ("chat", "chat-reply"), desktop_only=("agent-events",), configured=(("whatsapp", "whatsapp_enabled"),)),
     Part("mind", "Mind", ("coordinator", "mind")),
     Part("hands", "Hands", (), desktop_only=("desktop-driver", "game-practice")),
     Part("memory", "Memory", ("memory", "look-back", "recall-embeddings", "photos", "file-deletion")),

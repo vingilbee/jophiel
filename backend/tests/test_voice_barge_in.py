@@ -534,3 +534,27 @@ def test_a_stop_ends_a_turn_waiting_on_the_model(voice_turn, monkeypatch) -> Non
     result = voice_turn()
     assert time.monotonic() - started < 5
     assert result["events"][-1]["type"] == "stopped"
+
+
+def test_a_voice_turn_stopped_before_its_end_still_tells_the_client(socket_client, monkeypatch) -> None:
+    """Seen on 2026-12-22's trip: a voice turn stopped while its job waited behind a wake, or
+    before its transcript was in, sent nothing once its teardown ran out of time. The phone kept
+    waiting on it and refused every next utterance as "already in progress"."""
+    client, chat, headers, _heard = _voice_socket(socket_client, monkeypatch, transcript="")
+
+    async def stuck_transcribe(pcm: bytes, sample_rate: int, *, minecraft: bool = False) -> str:
+        await asyncio.sleep(30)  # never answers within the teardown's bound
+        return ""
+
+    monkeypatch.setattr(chat.stt_service, "transcribe", stuck_transcribe)
+    first, second = str(uuid.uuid4()), str(uuid.uuid4())
+    with client.websocket_connect("/api/chat/ws", headers=headers) as ws:
+        assert ws.receive_json()["type"] == "state"
+        ws.send_json({"type": "voice_start", "turn_id": first, "sample_rate": 16000})
+        ws.send_bytes(b"\x01\x00" * 1600)
+        ws.send_json({"type": "voice_end", "turn_id": first})
+        # The next utterance tears the first turn down (bounded at 2 s, then cancelled).
+        ws.send_json({"type": "voice_start", "turn_id": second, "sample_rate": 16000})
+        ended = _receive_until(ws, lambda f: f["type"] in {"stopped", "done", "error"})
+
+    assert ended == {"type": "stopped", "turn_id": first, "status": "cancelled"}
