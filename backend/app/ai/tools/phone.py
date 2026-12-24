@@ -38,7 +38,9 @@ from pydantic import BaseModel, Field, create_model
 
 from app.ai import bearing
 from app.core.config import get_settings
-from app.services import google_maps, guidance, phone_actions, phone_notifications, phone_people, phone_state
+from app.services import (
+    google_maps, guidance, phone_actions, phone_notifications, phone_people, phone_state, trip_route,
+)
 from app.services.google_maps import Mode, Waypoint
 
 # Quiet things she may do on her own; everything else needs the user talking with her.
@@ -388,9 +390,13 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
         before = state.get("navigation") if state is not None else None
         opened_at = time.time()
         await asyncio.to_thread(guidance.rerouting, user_id, opened_at)  # a trip she's guiding moves to the new one
+        was = await asyncio.to_thread(
+            trip_route.going, user_id, name=args["name"], mode=mode, at=opened_at, over=isinstance(before, dict),
+            place_id=args.get("place_id"), point=point, address=args["query"])
         outcome = await ask("navigate_to", args, target)
         if outcome.status in ("failed", "refused", "expired"):
             await asyncio.to_thread(guidance.rerouting, user_id, None)
+            await asyncio.to_thread(trip_route.restore, user_id, was)
         text = outcome.text
         if outcome.status == "done":  # what Maps shows after it is the fact, not that it was opened
             text += "\n" + await asyncio.to_thread(_trip_after, user_id, before if isinstance(before, dict) else None,

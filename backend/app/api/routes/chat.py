@@ -230,6 +230,8 @@ class _ActiveTurn:
     stop: asyncio.Event
     conversation_id: uuid.UUID | None
     turn_id: uuid.UUID
+    # Answers something said aloud. A typed one goes on while the mic opens; only words (or a new message) end it.
+    voice: bool = False
 
 
 # Strong references let generation survive a transport disconnect and let a
@@ -1338,6 +1340,7 @@ async def chat_ws(websocket: WebSocket) -> None:
         turn_id: uuid.UUID,
         interruption: bool = False,
         transcript: str | None = None,
+        mic: dict | None = None,
     ) -> None:
         """Transcribe a captured utterance, then run it as a normal turn.
 
@@ -1348,7 +1351,7 @@ async def chat_ws(websocket: WebSocket) -> None:
         """
         try:
             await _run_voice_turn(conversation_id, pcm, sample_rate, stop_event, turn_id,
-                                  interruption, transcript)
+                                  interruption, transcript, mic)
         except asyncio.CancelledError:
             # Stopped before the worker said so (its job still queued behind another, or a
             # provider between yields): the client waits on this turn and must hear it ended,
@@ -1356,6 +1359,11 @@ async def chat_ws(websocket: WebSocket) -> None:
             with contextlib.suppress(Exception):
                 await send_turn_ended(turn_id)
             raise
+
+    async def send_no_words(turn_id: uuid.UUID) -> None:
+        """Silence, noise or a stray VAD trigger: end the turn quietly rather than making the user dismiss an
+        error. Tagged, so it settles only this one (a typed reply may still be running)."""
+        await send_json({"type": "done", "turn_id": str(turn_id), "no_words": True})
 
     async def send_turn_ended(turn_id: uuid.UUID) -> None:
         await send_json({"type": "stopped", "turn_id": str(turn_id), "status": "cancelled"})
@@ -1368,6 +1376,7 @@ async def chat_ws(websocket: WebSocket) -> None:
         turn_id: uuid.UUID,
         interruption: bool,
         transcript: str | None,
+        mic: dict | None = None,
     ) -> None:
         nonlocal voice_conversation_id
         # When the user started speaking (what they were looking at): the end
@@ -1375,14 +1384,12 @@ async def chat_ws(websocket: WebSocket) -> None:
         spoke_at = time.time() - len(pcm) / 2 / max(sample_rate, 1)
         if transcript is None:
             try:
-                transcript = await transcribe_utterance(pcm, sample_rate, turn_id)
+                transcript = await transcribe_utterance(pcm, sample_rate, turn_id, mic)
             except stt_service.STTError:
                 await send_json({"type": "error", "detail": "Couldn't transcribe that."})
                 return
         if not transcript:
-            # Silence or a stray VAD trigger: end the turn quietly rather than
-            # making the user dismiss an error.
-            await send_json({"type": "done"})
+            await send_no_words(turn_id)
             return
         if interruption and _is_stop_only(transcript):
             voice_latency.mark("barge_stop_only", turn_id, source="api")
@@ -1421,7 +1428,7 @@ async def chat_ws(websocket: WebSocket) -> None:
             await send_turn_ended(turn_id)
 
     async def transcribe_utterance(
-        pcm: bytes, sample_rate: int, turn_id: uuid.UUID,
+        pcm: bytes, sample_rate: int, turn_id: uuid.UUID, mic: dict | None = None,
     ) -> str:
         stt_started_at = time.perf_counter()
         def playing_minecraft() -> bool:
@@ -1437,7 +1444,8 @@ async def chat_ws(websocket: WebSocket) -> None:
 
         minecraft = await asyncio.to_thread(playing_minecraft)
         try:
-            transcript = await stt_service.transcribe(pcm, sample_rate, minecraft=minecraft)
+            transcript = await stt_service.transcribe(
+                pcm, sample_rate, minecraft=minecraft, **({"mic": mic} if mic else {}))
         except stt_service.STTError:
             voice_latency.mark("stt_failed", turn_id, source="api")
             raise
@@ -1457,6 +1465,7 @@ async def chat_ws(websocket: WebSocket) -> None:
         pcm: bytes,
         sample_rate: int,
         turn_id: uuid.UUID,
+        mic: dict | None = None,
     ) -> None:
         """Decide a held interruption once its utterance is complete.
 
@@ -1466,7 +1475,7 @@ async def chat_ws(websocket: WebSocket) -> None:
         resume or go quiet.
         """
         try:
-            transcript = await transcribe_utterance(pcm, sample_rate, turn_id)
+            transcript = await transcribe_utterance(pcm, sample_rate, turn_id, mic)
         except stt_service.STTError:
             transcript = ""  # couldn't tell: carrying on beats losing the reply
         action = _classify_hold(transcript)
@@ -1474,17 +1483,62 @@ async def chat_ws(websocket: WebSocket) -> None:
         await send_json({"type": "barge_resolved", "turn_id": str(turn_id), "action": action})
         if action == "resume":
             return
+        drop_overheard()
         await _stop_active_turn(user_id)
         if action == "stop":
             return
         next_stop = asyncio.Event()
         task = asyncio.current_task()
         assert task is not None
-        register_turn(task, next_stop, conversation_id, turn_id)
+        register_turn(task, next_stop, conversation_id, turn_id, voice=True)
         await run_voice_turn(
             conversation_id, pcm, sample_rate, next_stop, turn_id,
             interruption=True, transcript=transcript,
         )
+
+    async def voice_over_typed(
+        typed: _ActiveTurn,
+        conversation_id: uuid.UUID | None,
+        pcm: bytes,
+        sample_rate: int,
+        turn_id: uuid.UUID,
+        interruption: bool,
+        mic: dict | None = None,
+    ) -> None:
+        """Something was recorded while she answers a typed message: only words end that answer.
+
+        Noise with no words in it must not (outside, more than half the clips are that).
+        """
+        try:
+            try:
+                transcript = await transcribe_utterance(pcm, sample_rate, turn_id, mic)
+            except stt_service.STTError:
+                await send_json({"type": "error", "detail": "Couldn't transcribe that."})
+                return
+            if not transcript:
+                await send_no_words(turn_id)
+                return
+            if _active_turns.get(user_id) is typed:
+                await _stop_active_turn(user_id)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await send_turn_ended(turn_id)
+            raise
+        next_stop = asyncio.Event()
+        task = asyncio.current_task()
+        assert task is not None
+        register_turn(task, next_stop, conversation_id, turn_id, voice=True)
+        await run_voice_turn(conversation_id, pcm, sample_rate, next_stop, turn_id,
+                             interruption=interruption, transcript=transcript)
+
+    def cancel_own_turn(turn_id: uuid.UUID) -> None:
+        """Stop a turn of this user's that isn't the running one (blocking); someone else's id does nothing."""
+        db = SessionLocal()
+        try:
+            if chat_service.user_turn(db, user_id=user_id, turn_id=turn_id) is not None:
+                chat_worker.request_cancel(turn_id)
+        finally:
+            db.close()
 
     async def record_heard(turn_id: uuid.UUID, heard_chars: int) -> None:
         """Save a heard report once the interrupted reply has been persisted."""
@@ -1515,6 +1569,7 @@ async def chat_ws(websocket: WebSocket) -> None:
 
     def fence_in_background() -> None:
         """Stop the active turn now; finish its teardown off the receive loop."""
+        drop_overheard()
         active = _fence_active_turn(user_id)
         if active is not None:
             teardown = asyncio.create_task(_await_teardown(active))
@@ -1645,17 +1700,32 @@ async def chat_ws(websocket: WebSocket) -> None:
     # Barge-in teardowns and hold decisions run detached from the receive
     # loop; strong refs so they aren't garbage-collected mid-flight.
     background_tasks: set[asyncio.Task] = set()
+    # An utterance being transcribed while the reply to a typed message goes on (`voice_over_typed`).
+    overheard: tuple[uuid.UUID, asyncio.Task] | None = None
+
+    def drop_overheard() -> None:
+        """Give up on an utterance still being transcribed; once it's the running turn, that turn's own
+        stopping applies."""
+        nonlocal overheard
+        waiting, overheard = overheard, None
+        if waiting is None or waiting[1].done():
+            return
+        active = _active_turns.get(user_id)
+        if active is None or active.task is not waiting[1]:
+            waiting[1].cancel()
 
     def register_turn(
         task: asyncio.Task,
         event: asyncio.Event,
         conversation_id: uuid.UUID | None,
         turn_id: uuid.UUID,
+        *,
+        voice: bool = False,
     ) -> None:
         """Publish a detached turn and remove only that exact task when done."""
         nonlocal current_task, stop_event
         current_task, stop_event = task, event
-        active = _ActiveTurn(task, event, conversation_id, turn_id)
+        active = _ActiveTurn(task, event, conversation_id, turn_id, voice)
         _active_turns[user_id] = active
 
         def discard(_finished: asyncio.Task) -> None:
@@ -1753,7 +1823,8 @@ async def chat_ws(websocket: WebSocket) -> None:
             name=f"chat-turn:{active_job.turn_id}",
         )
         subscription_tasks.append(task)
-        register_turn(task, resumed_stop, active_job.conversation_id, active_job.turn_id)
+        register_turn(task, resumed_stop, active_job.conversation_id, active_job.turn_id,
+                      voice=bool((active_job.payload or {}).get("voice")))
 
     # The handshake just authenticated this session.
     last_session_check = time.monotonic()
@@ -1827,6 +1898,15 @@ async def chat_ws(websocket: WebSocket) -> None:
             # --- stop / barge-in ---
             if isinstance(message, ChatStopRequest):
                 active = _active_turns.get(user_id)
+                if message.turn_id is not None and (active is None or active.turn_id != message.turn_id):
+                    # A turn that isn't the one running: a late stop must not end a newer one.
+                    if overheard is not None and overheard[0] == message.turn_id:
+                        drop_overheard()  # it tells the client itself
+                        continue
+                    await asyncio.to_thread(cancel_own_turn, message.turn_id)
+                    await send_json({"type": "stopped", "status": "cancelled", "turn_id": str(message.turn_id)})
+                    continue
+                drop_overheard()
                 stopped_turn_id = active.turn_id if active is not None else message.turn_id
                 # Use the same bounded path as barge-in/follow-up. Merely
                 # setting the flag can hang forever while a provider or tool
@@ -1913,8 +1993,13 @@ async def chat_ws(websocket: WebSocket) -> None:
                     await send_json({"type": "error", "detail": "Voice is disabled."})
                     continue
                 # Barge-in arrives as stop-then-voice_start; make sure the old
-                # turn is fully torn down before buffering the new one.
-                await _stop_active_turn(user_id)
+                # turn is fully torn down before buffering the new one. A reply
+                # to something typed goes on: opening the mic (unmuting) says
+                # nothing yet, and what's said is weighed at `voice_end`.
+                drop_overheard()
+                active = _active_turns.get(user_id)
+                if active is None or active.voice:
+                    await _stop_active_turn(user_id)
                 utterance = bytearray()
                 utterance_rate = message.sample_rate
                 utterance_conversation = message.conversation_id
@@ -1973,6 +2058,8 @@ async def chat_ws(websocket: WebSocket) -> None:
                 continue
 
             if isinstance(message, VoiceCancelRequest):
+                if message.mic is not None:
+                    await asyncio.to_thread(stt_service.note_no_clip, message.mic.model_dump(exclude_none=True))
                 utterance = None
                 utterance_turn_id = None
                 utterance_interruption = False
@@ -1990,6 +2077,7 @@ async def chat_ws(websocket: WebSocket) -> None:
                 interruption = utterance_interruption
                 tentative = utterance_tentative
                 turn_id = message.turn_id or utterance_turn_id or uuid.uuid4()
+                mic = message.mic.model_dump(exclude_none=True) if message.mic else None
                 voice_latency.mark(
                     "voice_end_received", turn_id, source="api",
                     audio_ms=round(len(pcm) / 2 / max(rate, 1) * 1000),
@@ -2002,19 +2090,31 @@ async def chat_ws(websocket: WebSocket) -> None:
                 if tentative:
                     # The held reply stays the active turn while we decide.
                     hold = asyncio.create_task(
-                        resolve_hold(conversation_id, pcm, rate, turn_id),
+                        resolve_hold(conversation_id, pcm, rate, turn_id, mic),
                         name=f"chat-hold:{turn_id}",
                     )
                     background_tasks.add(hold)
                     hold.add_done_callback(background_tasks.discard)
                     continue
+                drop_overheard()
+                active = _active_turns.get(user_id)
+                if (active is not None and not active.voice and not active.task.done()
+                        and not active.stop.is_set()):
+                    task = asyncio.create_task(
+                        voice_over_typed(active, conversation_id, pcm, rate, turn_id, interruption, mic),
+                        name=f"chat-overheard:{turn_id}",
+                    )
+                    overheard = (turn_id, task)
+                    background_tasks.add(task)
+                    task.add_done_callback(background_tasks.discard)
+                    continue
                 await _stop_active_turn(user_id)
                 voice_latency.mark("prior_turn_stopped", turn_id, source="api")
                 next_stop = asyncio.Event()
                 task = asyncio.create_task(
-                    run_voice_turn(conversation_id, pcm, rate, next_stop, turn_id, interruption)
+                    run_voice_turn(conversation_id, pcm, rate, next_stop, turn_id, interruption, mic=mic)
                 )
-                register_turn(task, next_stop, conversation_id, turn_id)
+                register_turn(task, next_stop, conversation_id, turn_id, voice=True)
                 continue
 
             # --- text turn ---
@@ -2025,6 +2125,7 @@ async def chat_ws(websocket: WebSocket) -> None:
                     continue
                 # A message sent while thinking is an interruption followed by
                 # a new turn, never a competing generation against stale history.
+                drop_overheard()
                 await _stop_active_turn(user_id)
                 # Local development/test fallback. Production deployments must
                 # configure Redis and run the external chat worker; without an

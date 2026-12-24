@@ -40,7 +40,8 @@ def build_guidance_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, zone
         """Keep a line for a step of the trip you're guiding, to be said when they get there: their phone follows
         the distance Maps shows and says it, in your voice, once, at the distance you give. You aren't there at that
         moment, so it has to be right then, whatever you two are talking about by that time. If they're already
-        closer than that, it's said as soon as its audio is made, a second or two from now. When no call is on, it
+        closer than that, it's said as soon as its audio is made, a second or two from now. They hear it and may not be
+        looking at Maps. When no call is on, it
         reaches them as a notification with a buzz instead.
 
         text: what you say, as it should be heard.

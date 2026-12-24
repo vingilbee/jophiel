@@ -422,6 +422,17 @@ step, its lines as they were (`_step_back`).
 Live guidance in the chat (2026-12-23): one entry per trip where it began (`guidance.entries`, message kind `trip`, phone
 only like `phone_activity`; frame `trip`, whole each time), opening to the lines that reached them, Maps' words marked as
 Maps'. Her history has an ended trip as one app record where it ended (`guidance.records`); "Now" only the one that's on.
+Real directions (2026-12-23, `services/trip_route.py`, the spec): the destination and travel mode from her `navigate_to`
+and Google's route from where they stand (every step, with its turn), in Redis 2 h, wiped with the trip; never a position.
+Read at the start, on a new destination and once a step settles after a reroute; the writing waits at most 2 s for it.
+"Now" shows Google's step beside Maps' only when the words match one coming step, else both, said to differ; a trip they
+started themselves has no known destination and says so. A line she wrote for the step in front of her ("Rerouting") is
+never kept for a later one. The phone says Maps' own words only for a step on show 2 s without a break. No migration.
+Typing during a call (2026-12-23): `stop` ends only the turn it names (none named: the running one); opening the mic
+(`voice_start`) doesn't end a typed reply (`_ActiveTurn.voice`), and something recorded meanwhile ends it only if it has
+words (`voice_over_typed`). A clip without words answers `done` with its `turn_id` and `no_words`. `voice_end` and
+`voice_cancel` may carry `mic` (`schemas/chat.MicReport`, numbers only; nonsense is dropped, never the clip), written on
+the clip's row in `var/stt.jsonl`, or as a row `no_clip`. Phone: audio only from 1.5 s before you start talking. No migration.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -664,6 +675,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   outbox: her messages the user hasn't seen anywhere, re-checked when due), fcm.py (FCM HTTP v1);
                        #   promise_conditions.py: a promise's condition met wakes her once (never her own change);
                        #   guidance.py: a Maps trip she guides, its lines written and made ahead (worker `guidance`);
+                       #   trip_route.py: that trip's destination and Google's directions for it, as facts;
                        #   phone_look.py: her come-backs to the phone (her own looks, which wakes get her hands);
                        #   strategy.py: her plans (plan_ahead's model call, the sitting's plan) and her strategy review;
                        #   coordinator.py: background thinking she started and the durable wake events that bring her

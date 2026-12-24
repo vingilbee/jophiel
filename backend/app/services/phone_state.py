@@ -201,7 +201,8 @@ def report(user_id: uuid.UUID | str, fields: dict, *, conversation_id: uuid.UUID
             from app.services import navigation_wakes
             navigation_wakes.changed(user_id, fields.get("navigation"), since=at, client=client)
             # A trip she's guiding: its worker reads this state at once (services/guidance.py).
-            from app.services import guidance
+            from app.services import guidance, trip_route
+            trip_route.reported(user_id, fields.get("navigation"), at, client)
             guidance.wake(client)
         if changed:
             client.rpush(MIND_WAKEUPS, "phone")

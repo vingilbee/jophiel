@@ -17,6 +17,8 @@ Code keeps the facts:
 - Each step starts with Maps' own instruction as its line (``source`` ``maps``, ``BACKUP_M`` before the point), served
   until hers is ready and always recorded as Maps' words. One line per step and moment is ever served, and none once the
   phone has settled one: a turn is said once.
+- Maps' words are often a bare street name. Google's directions for the same trip, with each turn, are read beside
+  them (services/trip_route.py).
 - A line is said only when the phone says so. One whose step passed is ``passed``, never "said".
 - In the chat a trip is one entry where it began, updated there and opening to the lines that reached them
   (``entries``), not a message per line; in her history it's one record where it ended (``records``), and while it's
@@ -46,7 +48,7 @@ from app.core.config import get_settings
 from app.db.models import ChatJob, GuidedTrip, GuidedTripLine
 from app.db.session import SessionLocal
 from app.schemas.chat import ChatMessageOut, TripLineOut, TripOut
-from app.services import navigation_wakes, phone_state, presence
+from app.services import navigation_wakes, phone_state, presence, trip_route
 
 log = logging.getLogger(__name__)
 BACKEND = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -183,17 +185,17 @@ def _new_step(db, trip: GuidedTrip, step: str, repeat: int, seen: datetime, *, n
 
 def _step_back(db, trip: GuidedTrip, was: dict, at: datetime) -> None:
     """Maps flickered: the step it showed a moment ago is the one again, as it was."""
-    lines, flicker = _lines(db, trip), trip.step_seq
+    lines, flicker, shown_at = _lines(db, trip), trip.step_seq, trip.step_at
     _leave(trip, at)
     trip.step_seq, trip.step_text, trip.step_repeat = was["seq"], was["text"], was["repeat"]
     trip.step_at = datetime.fromisoformat(was["step_at"])
     trip.revision += 1
     for line in lines:
         if line.step_seq == flicker and line.status in UNSAID:
-            if line.source == "her":
-                line.step_seq = None  # still right when that step really comes
+            if line.source == "her" and line.created_at < shown_at:
+                line.step_seq = None  # written ahead: still right when that step really comes
             else:
-                line.status = "passed"
+                line.status = "passed"  # for the step in front of her then ("Rerouting"), not for a later one
         elif line.step_seq == trip.step_seq and line.status == "passed":
             line.status = "ready" if line.audio else "failed" if line.ready_at is not None else "making"
             line.claimed_at = None  # audio made while it was passed wasn't kept
@@ -210,27 +212,31 @@ def end(db, trip: GuidedTrip, reason: str, now: datetime | None = None) -> None:
     trip.revision += 1
     db.execute(update(GuidedTripLine).where(GuidedTripLine.trip_id == trip.id, GuidedTripLine.status.in_(UNSAID))
                .values(status="passed"))
+    trip_route.wipe(trip.user_id, trip_over=reason != "stopped")
     note({"op": "end", "trip": str(trip.id), "reason": reason, "steps": trip.step_seq})
 
 
-def sync_all() -> None:
-    """Every trip she's guiding, against its phone's last report; the phones whose trip changed are told."""
+def sync_all() -> list[tuple[uuid.UUID, uuid.UUID]]:
+    """Every trip she's guiding, against its phone's last report; the phones whose trip changed are told. Returns the
+    ones at a step: ``(trip, user)``."""
     changed = []
     with SessionLocal() as db:
         trips = list(db.scalars(select(GuidedTrip).where(GuidedTrip.status == "on")
                                 .with_for_update(skip_locked=True)))
         if not trips:
-            return
+            return []
         now = _now()
         for trip in trips:
             if sync(db, trip, phone_state.read(trip.user_id), now):
                 changed.append((trip.user_id, trip.id, trip.revision))
         over = {trip.id for trip in trips if trip.status != "on"}
+        under_way = [(trip.id, trip.user_id) for trip in trips if trip.status == "on" and trip.step_text]
         db.commit()
     for told in changed:
         tell_phone(*told)
         if told[1] in over:
             _show(*told[:2])
+    return under_way
 
 
 def claim_steps() -> list[tuple[uuid.UUID, int]]:
@@ -331,7 +337,11 @@ def say_at(user_id: uuid.UUID, *, words: str, cutting_in: str | None, metres: in
         named = " ".join((step or "").split()) or None
         if named is None and trip.step_text is None:
             return "Not kept: no step has been reported yet; name the one it's for."
-        if named is None and seen is not None and seen != trip.step_seq:
+        moved = seen is not None and seen != trip.step_seq
+        # The step she had in front of her, by its name: a line for that moment, not for when Maps next says those words.
+        front = moved and named is not None and any(
+            r.step_seq == seen and _same(r.step_text, named) for r in _lines(db, trip))
+        if moved and (named is None or front):
             return (f"Not kept: their trip has moved on since; it's now at {_step_words(trip)}, and lines for that "
                     "step are being written.")
         here = named is None or _same(named, trip.step_text)
@@ -444,6 +454,7 @@ def describe(db, user_id: uuid.UUID, now: datetime) -> tuple[list[str], int | No
     else:
         left = f"; {trip.eta_text}" if trip.eta_text else ""
         out.append(f"- Now at step {trip.step_seq}: {_step_words(trip)}, since {_clock(trip.step_at, zone)}{left}.")
+    out += trip_route.facts(trip, lambda at: _clock(at, zone))
     if trip.missing_since is not None:
         out.append(f"- Maps has shown no trip since {_clock(trip.missing_since, zone)}.")
     out += [f"  - {_line_words(r, zone)}" for r in lines if r.step_seq == trip.step_seq]

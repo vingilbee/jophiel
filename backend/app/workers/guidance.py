@@ -22,7 +22,7 @@ from app.ai import AgentRuntimeContext, prompts, stream_chat
 from app.db.models import ChatJob, Conversation, GuidedTrip, User
 from app.db.session import SessionLocal
 from app.services import chat as chat_service
-from app.services import guidance, memory_manager, mind_turn
+from app.services import guidance, memory_manager, mind_turn, trip_route
 from app.services import tts as tts_service
 from app.workers import chat as chat_worker
 
@@ -30,12 +30,16 @@ logger = logging.getLogger(__name__)
 
 WRITE_SECONDS = 60.0  # an evaluation still going after this is stopped: Maps' own line stands in
 AUDIO_SECONDS = 30.0
+ROUTE_WAIT_SECONDS = 2.0  # how long a step's lines wait for its directions: slower ones are there for the next read
 
 _writing: dict[uuid.UUID, concurrent.futures.Future] = {}  # the line-writing under way, per trip
+_routes: dict[uuid.UUID, asyncio.Task] = {}  # the directions being read, per trip (touched on the turn loop only)
 
 
 def run_once() -> bool:
-    guidance.sync_all()
+    for trip_id, user_id in guidance.sync_all():
+        if trip_route.wanted(user_id):
+            _start(read_route(trip_id, wait=0))  # a new destination: not when its step has stayed
     for line_id, wordings in guidance.claim_audio():
         _start(make_audio(line_id, wordings))
     for trip_id, step in guidance.claim_steps():
@@ -95,7 +99,8 @@ def _prepare(trip_id: uuid.UUID, step: int):
 
 def _why(replying: uuid.UUID | None) -> str:
     """Why she's awake, as facts: what this evaluation is, and the reply she's giving beside it."""
-    lines = ["The trip you're guiding is at a new step (under Now, with the lines waiting and what was said so far). "
+    lines = ["The trip you're guiding is at a new step (under Now, with its directions, the lines waiting and "
+             "what was said so far). "
              "This evaluation is only for its lines: it runs beside your replies, so it answers none of their "
              "messages, and only what you keep with say_at reaches them. Anything you write here as a reply is seen "
              "by nobody."]
@@ -106,8 +111,22 @@ def _why(replying: uuid.UUID | None) -> str:
     return "\n\n".join(lines)
 
 
+async def read_route(trip_id: uuid.UUID, wait: float) -> None:
+    """The trip's directions brought up to its step (services/trip_route.py), waited for this long at most: it goes
+    on in the background, one at a time per trip."""
+    running = _routes.get(trip_id)
+    if running is None:
+        running = _routes[trip_id] = asyncio.create_task(asyncio.to_thread(trip_route.keep, trip_id))
+        running.add_done_callback(lambda done: (_routes.pop(trip_id, None), done.cancelled() or done.exception() and
+                                                logger.error("guidance: directions failed", exc_info=done.exception())))
+    if wait:
+        await asyncio.wait({running}, timeout=wait)
+
+
 async def write_lines(trip_id: uuid.UUID, step: int) -> None:
     began = time.time()
+    await read_route(trip_id, ROUTE_WAIT_SECONDS)
+    routed = time.time()
     prepared = await asyncio.to_thread(_prepare, trip_id, step)
     if prepared is None:
         return
@@ -144,7 +163,8 @@ async def write_lines(trip_id: uuid.UUID, step: int) -> None:
                 "kept": sum(1 for a in ev.actions if a.get("tool") == "say_at"
                             and str(a.get("result") or "").startswith("Kept")),
                 "started_after_step_ms": round((began - came) * 1000),
-                "prepare_ms": round((prepared_at - began) * 1000),
+                "route_wait_ms": round((routed - began) * 1000),
+                "prepare_ms": round((prepared_at - routed) * 1000),
                 "first_line_after_step_ms": round((marks["first_line"] - came) * 1000) if marks else None,
                 "took_ms": round((time.time() - began) * 1000), **spent})
         await asyncio.shield(asyncio.to_thread(record))

@@ -104,12 +104,15 @@ def pcm_to_wav(pcm: bytes, sample_rate: int, channels: int = 1) -> bytes:
     return buf.getvalue()
 
 
-async def transcribe(pcm: bytes, sample_rate: int, *, minecraft: bool = False) -> str:
+async def transcribe(
+    pcm: bytes, sample_rate: int, *, minecraft: bool = False, mic: dict | None = None,
+) -> str:
     """Transcribe one complete utterance of 16-bit mono PCM.
 
     Returns "" for audio too short to be speech, so a stray VAD trigger is a
     no-op turn rather than an error the user has to see. ``minecraft``: the
-    user is playing, so game words are expected.
+    user is playing, so game words are expected. ``mic``: what the phone measured
+    while recording it (numbers only), written on the clip's trace row.
     """
     settings = get_settings()
 
@@ -137,6 +140,7 @@ async def transcribe(pcm: bytes, sample_rate: int, *, minecraft: bool = False) -
     _trace({
         "at": time.time(), "model": model, "seconds": round(seconds, 2), "minecraft": minecraft,
         "tokens": len(probs), **confidence(probs), "outcome": outcome,
+        **({"mic": mic} if mic else {}),
     })
     if outcome == "echo":
         logger.warning("STT echoed its prompt; treating it as silence")
@@ -164,6 +168,11 @@ def confidence(probs: list[float]) -> dict:
     if not probs:
         return {}
     return {"mean_p": round(sum(probs) / len(probs), 4), "min_p": round(min(probs), 4)}
+
+
+def note_no_clip(mic: dict) -> None:
+    """The mic was open a while and was closed with no clip: what it heard."""
+    _trace({"at": time.time(), "outcome": "no_clip", "mic": mic})
 
 
 def _trace(row: dict) -> None:
