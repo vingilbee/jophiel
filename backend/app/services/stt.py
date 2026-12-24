@@ -76,6 +76,13 @@ _NICKNAME_VARIANTS = re.compile(r"\bjo(?:ph|f|ff)(?:y|ie|ey|ee)\b", re.IGNORECAS
 # whisper-1 enforces `language` strictly, so it is the retry when the primary
 # model still returns another script. Slower, but only paid in that rare case.
 FALLBACK_MODEL = "whisper-1"
+# The retry for a clip whose transcript was only the request read back: what was said is
+# still in the audio. Asked without a prompt, so there is nothing to read back (also when
+# it is the primary model itself that read it back). Measured
+# 2026-12-24 on 90 recorded sentences and 45 clips of room noise: this model never read
+# the request back and answered nothing to the noise. gpt-4o-transcribe without its
+# prompt, instead, invented words in other languages for both.
+ECHO_RETRY_MODEL = "gpt-transcribe"
 # Han, kana, and Hangul. A transcript mostly in these scripts is a language
 # mis-detection for this English-only assistant, not something the user said.
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
@@ -137,13 +144,22 @@ async def transcribe(
         model = FALLBACK_MODEL
         text, probs = await _create(client, model, audio, prompt=prompt)
     outcome = _judge(text, probs)
+    retried = outcome == "echo"
+    if retried:
+        logger.warning("STT echoed its prompt; retrying with %s", ECHO_RETRY_MODEL)
+        try:
+            text, probs = await _create(client, ECHO_RETRY_MODEL, audio, prompt=None)
+        except STTError:
+            pass  # as before the retry existed: an echo is silence
+        else:
+            model = ECHO_RETRY_MODEL
+            outcome = _judge(text, probs)
     _trace({
         "at": time.time(), "model": model, "seconds": round(seconds, 2), "minecraft": minecraft,
         "tokens": len(probs), **confidence(probs), "outcome": outcome,
+        **({"retried": "echo"} if retried else {}),
         **({"mic": mic} if mic else {}),
     })
-    if outcome == "echo":
-        logger.warning("STT echoed its prompt; treating it as silence")
     if outcome != "kept":
         return ""
     return fix_name(text)
@@ -202,9 +218,10 @@ _PROMPT_RUNS = set().union(*(_runs(p.split(), _ECHO_RUN) for p in _PROMPT_TEXTS)
 def is_prompt_echo(text: str) -> bool:
     """True when a transcript is the model reading its prompt back on
     near-silent audio: several game-prompt words and nothing else, a stretch of
-    the prompt's own sentence, the whole transcript a piece of it, or a label
-    and a colon. One word ("Sheep.") is a real answer and is kept."""
-    if _LABEL.match(text):
+    the prompt's own sentence, the whole transcript a piece of it, a label and
+    a colon, or no word or number at all ("###"). One word ("Sheep.") is a real
+    answer and is kept."""
+    if _LABEL.match(text) or not any(c.isalnum() for c in text):
         return True
     words = re.findall(r"[a-z]+", text.lower())
     if len(words) >= 3 and all(w in _PROMPT_WORDS for w in words):
@@ -222,9 +239,11 @@ def is_wrong_script(text: str) -> bool:
     return sum(1 for c in letters if _CJK.match(c)) * 2 > len(letters)
 
 
-async def _create(client, model: str, audio: bytes, *, prompt: str) -> tuple[str, list[float]]:
-    """The transcript and, from the gpt-4o models, each token's probability (whisper-1 gives none)."""
-    extra: dict = {"include": ["logprobs"]} if model.startswith("gpt-4o") else {}
+async def _create(client, model: str, audio: bytes, *, prompt: str | None) -> tuple[str, list[float]]:
+    """The transcript and, from the gpt models, each token's probability (whisper-1 gives none)."""
+    extra: dict = {"include": ["logprobs"]} if model != FALLBACK_MODEL else {}
+    if prompt:
+        extra["prompt"] = prompt
     try:
         result = await client.audio.transcriptions.create(
             model=model,
@@ -232,7 +251,6 @@ async def _create(client, model: str, audio: bytes, *, prompt: str) -> tuple[str
             # The assistant is English-only; see TRANSCRIBE_PROMPT for why
             # this alone isn't enough.
             language="en",
-            prompt=prompt,
             **extra,
         )
     except Exception as e:  # openai raises a family of errors; treat alike

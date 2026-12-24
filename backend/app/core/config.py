@@ -264,8 +264,10 @@ class Settings(BaseSettings):
     # Speech-to-text via the OpenAI audio API; reuses `openai_api_key`.
     # gpt-4o-transcribe (2026-11-25): the mini model misheard short phone-voice
     # turns over game and music audio ("Go ahead" as "Don't go ahead", "base" as
-    # "bed"). STT_MODEL=gpt-4o-mini-transcribe rolls back to the faster one.
-    stt_model: str = "gpt-4o-transcribe"
+    # "bed"). gpt-transcribe (2026-12-24): 64 of 90 of the owner's recorded sentences
+    # exactly right against 51-54, and it hardly ever reads its prompt back; OpenAI marks
+    # gpt-4o-transcribe deprecated. STT_MODEL=gpt-4o-transcribe rolls back.
+    stt_model: str = "gpt-transcribe"
     # Voice turns use a faster model than typed chat: opus-4-8's time-to-first
     # -token is fine when you're reading and bad when you're waiting to hear a
     # reply. Set to None to use `chat_model` for voice too.

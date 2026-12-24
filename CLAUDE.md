@@ -433,6 +433,12 @@ Typing during a call (2026-12-23): `stop` ends only the turn it names (none name
 words (`voice_over_typed`). A clip without words answers `done` with its `turn_id` and `no_words`. `voice_end` and
 `voice_cancel` may carry `mic` (`schemas/chat.MicReport`, numbers only; nonsense is dropped, never the clip), written on
 the clip's row in `var/stt.jsonl`, or as a row `no_clip`. Phone: audio only from 1.5 s before you start talking. No migration.
+Words lost to the transcriber's echo (2026-12-24): a clip whose transcript is only the request read back ("context:",
+"###", the prompt's own words) is asked again on `gpt-transcribe` with no prompt (`stt.ECHO_RETRY_MODEL`; `retried` in
+`var/stt.jsonl`); still nothing = silence as before. `gpt-4o-transcribe` without its prompt invents words in noise: don't. `stt_model` is `gpt-transcribe`
+since then (the owner's choice: 64 of 90 of their recorded sentences exactly right against 51-54).
+Phone: two sounds tell you without the screen (`src/voice/cues.ts`): up = the server saved it (`ack`), down = lost, say it
+again; none = the mic never took it for speech. No migration.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
