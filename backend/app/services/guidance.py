@@ -132,6 +132,9 @@ def _new_step(db, trip: GuidedTrip, step: str, at: datetime, *, new_route: bool)
     ahead = 0
     for line in _lines(db, trip):
         if line.status not in UNSAID:
+            # Written ahead and already said: the phone sees a step before its report gets here.
+            if line.status in SETTLED and line.step_seq is None and not new_route and _same(line.step_text, step):
+                line.step_seq = trip.step_seq
             continue
         if line.step_seq is None and not new_route:
             if _same(line.step_text, step):  # written ahead, for this step

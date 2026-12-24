@@ -409,6 +409,10 @@ ends when she stops it, after 60 s without a Maps trip, 15 min with none startin
 `navigate_to` carries it to the new destination and drops the old lines. Phone contract: a `guidance` frame or push says
 "read again", `GET /api/phone/guidance`, `…/lines/{id}/audio/{plain|cut_in}` (PCM, `X-Sample-Rate`), `POST …/outcome`;
 `guide_trip` refuses until the phone reports `says_lines`. Audio in Redis 3 h; numbers only in `var/guidance.jsonl`.
+Live guidance, phone (2026-12-23; phone repo README, "Live guidance"): a native follower beside the notification
+listener decides when each line is due, app closed or not; said on a call, else a notification with a buzz. Seen on an
+emulator walk: Maps shows no distance for the last 35-50 m before a turn (worked out from its progress bar's metres, else
+walking pace), and at a trip's start its step changes several times in seconds, each one a line-writing evaluation.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

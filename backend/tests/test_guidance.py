@@ -229,6 +229,24 @@ def test_a_step_passing_stops_the_writing_for_it_and_keeps_what_she_kept(trip):
 # --- her lines and Maps' --------------------------------------------------------------------------------------------
 
 
+def test_a_line_said_before_the_step_was_reported_belongs_to_that_step(trip):
+    async def ahead(use):
+        await _turn(use, text="Then right on Oak", step=RIGHT["next_step"])
+    trip.scripts.append(ahead)
+    begin(trip)
+    trip.run()
+    [line] = rows(trip, source="her")
+    assert line.step_seq is None
+    guidance.settle(trip.user, line.id, status="played", version="plain", heard_chars=None, cut_in_on=None,
+                    distance_m=18, at=None)
+    trip.report(RIGHT)
+    trip.run()
+    [line] = rows(trip, source="her")
+    assert (line.step_seq, line.status) == (2, "played")
+    # The turn is said: Maps' own words for it aren't served on top.
+    assert not [r for r in guidance.for_phone(trip.user)["trip"]["lines"] if r["step"] == 2 and r["when"] == "now"]
+
+
 def test_her_line_takes_the_place_of_maps_words_once_its_audio_is_there(trip):
     trip.scripts.append(_turn)
     begin(trip)
