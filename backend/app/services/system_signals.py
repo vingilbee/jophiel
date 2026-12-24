@@ -30,8 +30,7 @@ BACKOFF_SECONDS = 10.0
 WIRES = frozenset({
     ("mind", "mouth"), ("mind", "memory"), ("learning", "mind"),
     ("mind", "hands"), ("mouth", "memory"), ("mouth", "observation"), ("hands", "observation"),
-    ("observation", "memory"), ("observation", "learning"), ("hands", "learning"), ("learning", "memory"),
-    ("memory", "hands"), ("memory", "mind"),
+    ("observation", "memory"), ("hands", "learning"), ("memory", "mind"),
     ("phone", "mind"), ("mind", "phone"), ("mouth", "phone"), ("phone", "learning"),
     ("hands", "mind"),
 })

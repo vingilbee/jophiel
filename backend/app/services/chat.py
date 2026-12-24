@@ -493,10 +493,23 @@ def _with_outcomes(db: Session, conversation_id: uuid.UUID, kept: list[tuple[dat
         after.setdefault(at, []).append(row)
     phone = _phone_lines(db, conversation_id, [r.turn_id for r in rows])
     out: list[ChatTurn] = [_record(r, zone, now, phone) for r in after.get(-1, [])]
+    trips = _trip_records(db, conversation_id, since, zone, now)
     for i, (_, turn, _) in enumerate(kept):
         out.append(turn)
         out.extend(_record(r, zone, now, phone) for r in after.get(i, []))
+        # A trip she guided, once, after the last message from before it ended.
+        while trips and (i + 1 == len(kept) or kept[i + 1][0] > trips[0][0]):
+            out.append({"role": "record", "content": trips.pop(0)[1]})
     return out
+
+
+def _trip_records(db: Session, conversation_id: uuid.UUID, since: datetime, zone: str | None,
+                  now: datetime) -> list[tuple[datetime, str]]:
+    """The Maps trips she guided that ended in this stretch (services/guidance.py), each as one app record."""
+    from app.services import guidance
+
+    return [(at, f"{_RECORD} {_clock(at, zone, now)}: {text}.")
+            for at, text in guidance.records(db, conversation_id, since, now, zone)]
 
 
 def _record(row, zone: str | None, now: datetime, phone: dict[uuid.UUID, str] | None = None) -> ChatTurn:

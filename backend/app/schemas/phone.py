@@ -45,13 +45,16 @@ class MediaState(BaseModel):
 
 
 class NavigationState(BaseModel):
-    """A Maps trip under way, read off Google Maps' navigation notification."""
+    """A Maps trip under way, read off Google Maps' navigation notification. ``step_repeat``: how many steps in a row
+    in these same words came just before this one (left out: none, or an older app): the only thing that tells two
+    identical steps apart, from the distance the phone follows."""
 
     model_config = ConfigDict(extra="forbid")
 
     next_step: str | None = Field(default=None, max_length=200)
     distance_text: str | None = Field(default=None, max_length=40)
     eta_text: str | None = Field(default=None, max_length=80)
+    step_repeat: int | None = Field(default=None, ge=0, le=1000)
 
 
 class PhoneStateReport(BaseModel):
@@ -83,6 +86,9 @@ class PhoneStateReport(BaseModel):
     # Phase 9: the master switch and Phone control together (false = she can't use the screen; her short-term
     # screen memory is wiped at once, services/phone_control.py).
     control_on: bool | None = None
+    # Live guidance: this phone app can say the lines she writes for a trip (services/guidance.py). Unreported (an
+    # older app) = it can't, and she can't start guiding.
+    says_lines: bool | None = None
     observed_at: datetime | None = None
 
     def fields(self) -> dict:
@@ -193,6 +199,54 @@ class PhoneActionResult(BaseModel):
 class PhoneActionResultFrame(PhoneActionResult):
     type: Literal["phone_action_result"]
     action_id: uuid.UUID
+
+
+class GuidanceLine(BaseModel):
+    """One line she wrote for a trip (or Maps' own instruction, ``source`` "maps"). ``when``: "soon" waits for a pause,
+    "now" cuts in, in ``cut_in_text``'s wording when someone is talking. ``step`` is null while it's for a step still to
+    come: it belongs to the one Maps words as ``step_text``. ``audio``: the wordings that can be fetched."""
+
+    id: uuid.UUID
+    step: int | None
+    step_text: str
+    source: Literal["her", "maps"]
+    when: Literal["soon", "now"]
+    distance_m: int
+    text: str
+    cut_in_text: str | None
+    audio: list[Literal["plain", "cut_in"]]
+    sample_rate: int | None
+
+
+class GuidanceTrip(BaseModel):
+    id: uuid.UUID
+    revision: int
+    step: int
+    step_text: str | None
+    # Which of the steps in a row in those same words it is (``NavigationState.step_repeat``): lines with a ``step``
+    # belong to that one only.
+    step_repeat: int = 0
+    lines: list[GuidanceLine]
+
+
+class GuidanceOut(BaseModel):
+    """The trip she's guiding, whole (null: none, so nothing is said)."""
+
+    trip: GuidanceTrip | None
+
+
+class GuidanceOutcome(BaseModel):
+    """What became of a line on the phone: said whole, cut off, never said (its moment passed), or shown as a
+    notification because no call was on. ``distance_m``: how far from the point they were then."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    status: Literal["played", "cut", "dropped", "notified"]
+    version: Literal["plain", "cut_in"] | None = None
+    heard_chars: int | None = Field(default=None, ge=0, le=2000)
+    cut_in_on: Literal["user", "her"] | None = None
+    distance_m: float | None = Field(default=None, ge=0, le=1_000_000)
+    at: datetime | None = None
 
 
 class PhonePlaceOut(BaseModel):

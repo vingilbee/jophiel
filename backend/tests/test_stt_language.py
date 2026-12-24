@@ -90,6 +90,8 @@ def test_minecraft_turns_get_the_game_word_prompt(monkeypatch) -> None:
     # A label and a colon is the request read back, a time is not.
     ("context: something", True),
     ("Prompt: hi", True),
+    ("###", True),
+    ("10", False),
     ("Wake me at 10:30.", False),
     ("Is it in the cave?", False),
     ("Can you mention the sheep to the speaker later?", False),
@@ -99,7 +101,8 @@ def test_prompt_echo(text: str, echo: bool) -> None:
 
 
 def test_echoed_game_prompt_becomes_silence(monkeypatch) -> None:
-    _fake_client(monkeypatch, {"gpt-4o-mini-transcribe": "Sheep, wool, bed, creeper, zombie, skeleton."})
+    _fake_client(monkeypatch, {"gpt-4o-mini-transcribe": "Sheep, wool, bed, creeper, zombie, skeleton.",
+                               stt.ECHO_RETRY_MODEL: ""})
     monkeypatch.setattr(stt.get_settings(), "stt_model", "gpt-4o-mini-transcribe")
     assert asyncio.run(stt.transcribe(PCM, 16000, minecraft=True)) == ""
 
@@ -133,7 +136,7 @@ def test_prompt_has_no_names(monkeypatch) -> None:
         assert "jophiel" not in call["prompt"].lower() and "jofy" not in call["prompt"].lower()
 
 
-def test_logprobs_asked_of_gpt4o_only(monkeypatch) -> None:
+def test_logprobs_not_asked_of_whisper(monkeypatch) -> None:
     calls = _fake_client(monkeypatch, {"gpt-4o-transcribe": "喂", "whisper-1": "Wait."}, logprobs=[-0.1])
     monkeypatch.setattr(stt.get_settings(), "stt_model", "gpt-4o-transcribe")
     asyncio.run(stt.transcribe(PCM, 16000))
@@ -170,3 +173,45 @@ def test_whisper_without_probabilities_is_kept(monkeypatch) -> None:
     monkeypatch.setattr(stt.get_settings(), "stt_model", "whisper-1")
     monkeypatch.setattr(stt, "MIN_MEAN_PROBABILITY", 0.5)
     assert asyncio.run(stt.transcribe(PCM, 16000)) == "Okay."
+
+
+@pytest.mark.parametrize("echo", ["context:", "The speaker is talking in English.", "###"])
+def test_echoed_clip_is_asked_again_without_a_prompt(monkeypatch, _trace, echo) -> None:
+    import json
+
+    calls = _fake_client(monkeypatch, {"gpt-4o-transcribe": echo, stt.ECHO_RETRY_MODEL: "Good morning."})
+    monkeypatch.setattr(stt.get_settings(), "stt_model", "gpt-4o-transcribe")
+    assert asyncio.run(stt.transcribe(PCM, 16000)) == "Good morning."
+    assert [c["model"] for c in calls] == ["gpt-4o-transcribe", stt.ECHO_RETRY_MODEL]
+    assert "prompt" in calls[0] and "prompt" not in calls[1]
+    (row,) = [json.loads(line) for line in _trace.read_text().splitlines()]
+    assert row["outcome"] == "kept" and row["retried"] == "echo" and row["model"] == stt.ECHO_RETRY_MODEL
+
+
+def test_the_primary_model_reading_its_prompt_back_is_asked_again_without_it(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    async def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(text="context:" if "prompt" in kwargs else "Good morning.", logprobs=None)
+
+    client = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(stt, "_client", lambda api_key: client)
+    monkeypatch.setattr(stt.get_settings(), "stt_model", stt.ECHO_RETRY_MODEL)
+    assert asyncio.run(stt.transcribe(PCM, 16000)) == "Good morning."
+    assert [c["model"] for c in calls] == [stt.ECHO_RETRY_MODEL] * 2
+
+
+@pytest.mark.parametrize("again", ["", "context:", "웨이"])
+def test_echo_retry_without_words_stays_silence(monkeypatch, again) -> None:
+    calls = _fake_client(monkeypatch, {"gpt-4o-transcribe": "context:", stt.ECHO_RETRY_MODEL: again})
+    monkeypatch.setattr(stt.get_settings(), "stt_model", "gpt-4o-transcribe")
+    assert asyncio.run(stt.transcribe(PCM, 16000)) == ""
+    assert len(calls) == 2
+
+
+def test_failed_echo_retry_is_silence_not_an_error(monkeypatch) -> None:
+    # The fake has no answer for the retry model: the call raises, as a provider error would.
+    _fake_client(monkeypatch, {"gpt-4o-transcribe": "context:"})
+    monkeypatch.setattr(stt.get_settings(), "stt_model", "gpt-4o-transcribe")
+    assert asyncio.run(stt.transcribe(PCM, 16000)) == ""

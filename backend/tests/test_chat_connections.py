@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from types import SimpleNamespace
 
 import httpx
@@ -157,7 +158,7 @@ def test_a_job_on_the_long_lived_loop_leaves_nothing_running_but_the_keep_warm(m
             late_warm = asyncio.create_task(asyncio.sleep(60), name=chat_worker._WARM_TASK)
 
         monkeypatch.setattr(chat_worker, "_generate", generate_with_ping)
-        await chat_worker._run_job(object())
+        await chat_worker._run_job(SimpleNamespace(id=uuid.uuid4()))
         result = (seen["straggler"].cancelled(), warm.done(), late_warm.done())
         warm.cancel()
         late_warm.cancel()

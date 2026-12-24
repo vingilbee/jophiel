@@ -383,7 +383,7 @@ def test_maps_tools_are_registered_only_on_direct_replies(monkeypatch):
             return names
 
     assert asyncio.run(registered(reply)) == {"phone_action", "get_route", "search_places", "where_am_i",
-                                              "check_notifications", "read_person", "search_web"}
+                                              "check_notifications", "read_person", "search_web", "guide_trip"}
     # Her own turns get the quiet actions (tests/test_phone_phase8.py checks which); a turn someone else's words
     # caused gets none, nor do nudges. Reading online is on every turn but a nudge (app/ai/tools/web).
     own = replace(reply, source_message_id=None, wake="late result")

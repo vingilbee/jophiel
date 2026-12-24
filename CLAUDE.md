@@ -395,6 +395,50 @@ Her voice from the API (2026-12-22, temporary, the owner's choice for a trip wit
 (`tts_openai_model` gpt-4o-mini-tts, deprecated, off 2027-01-06; `tts_openai_voice` coral) streams 24 kHz PCM from
 OpenAI's speech API (`services/tts.py`); `audio_start` announces `tts.sample_rate()`; the worker keeps its connection
 warm. Measured from the Mac: ~1.9 s cold, 0.4–1.3 s warm to first sound. `local` = the sidecar, her own voice. No migration.
+Live guidance, backend (2026-12-23): migration `b3e7c1a9d5f2` (`guided_trips`, `guided_trip_lines`). She guides a Maps
+trip in her own words (`services/guidance.py`, the spec; tools `app/ai/tools/guidance.py`): `guide_trip` on / off, and
+`say_at` (the words, metres before the step's point, heads-up or turn, the turn also worded for cutting in, for the
+current step or a later one named in Maps' words). The `guidance` worker follows each trip from `phone_state` (own-change
+filter not applied: the first step of a trip she started counts) and each new step runs one evaluation that only writes
+lines (`Evaluation.reason` `guidance`, terra, those two tools alone), beside a reply under way: the one thing that runs
+alongside. A new step cancels the writing for the last one; lines already kept stay. Both sides read the trip in "Now"
+(`guidance.describe`), the writing also the reply so far (`chat.said_so_far`); it leaves no `mind_evaluations` row. Maps'
+own instruction in her voice at 15 m stands in until her turn line has audio, always recorded as Maps' words; one line
+per step and moment is served, none after the phone settled one; only the phone's outcome makes a line said. The trip
+ends when she stops it, after 60 s without a Maps trip, 15 min with none starting or 45 min without the phone;
+`navigate_to` carries it to the new destination and drops the old lines. Phone contract: a `guidance` frame or push says
+"read again", `GET /api/phone/guidance`, `…/lines/{id}/audio/{plain|cut_in}` (PCM, `X-Sample-Rate`), `POST …/outcome`;
+`guide_trip` refuses until the phone reports `says_lines`. Audio in Redis 3 h; numbers only in `var/guidance.jsonl`.
+Live guidance, phone (2026-12-23; phone repo README, "Live guidance"): a native follower beside the notification
+listener decides when each line is due, app closed or not; said on a call, else a notification with a buzz. Seen on an
+emulator walk: Maps shows no distance for the last 35-50 m before a turn (worked out from its progress bar's metres, else
+walking pace), and at a trip's start its step changes several times in seconds.
+Live guidance, steps (2026-12-23): migration `c7d2a9e4f1b6` (`guided_trips.step_repeat` / `before` / `write_at`). Two
+steps in a row in the same words are told apart by the phone, which sees the distance (`GuideFollow.past`: suddenly
+further than a point they were close to, or Maps' metre count past it, held 2 s); it reports `navigation.step_repeat`
+(only when there were any; `come_back_to(on="navigation")` wakes on it too), and lines are served with the count they
+belong to. Her writing starts for a step Maps stayed on 2 s (`guidance.HOLD_SECONDS`); a step back within 5 s is the same
+step, its lines as they were (`_step_back`).
+Live guidance in the chat (2026-12-23): one entry per trip where it began (`guidance.entries`, message kind `trip`, phone
+only like `phone_activity`; frame `trip`, whole each time), opening to the lines that reached them, Maps' words marked as
+Maps'. Her history has an ended trip as one app record where it ended (`guidance.records`); "Now" only the one that's on.
+Real directions (2026-12-23, `services/trip_route.py`, the spec): the destination and travel mode from her `navigate_to`
+and Google's route from where they stand (every step, with its turn), in Redis 2 h, wiped with the trip; never a position.
+Read at the start, on a new destination and once a step settles after a reroute; the writing waits at most 2 s for it.
+"Now" shows Google's step beside Maps' only when the words match one coming step, else both, said to differ; a trip they
+started themselves has no known destination and says so. A line she wrote for the step in front of her ("Rerouting") is
+never kept for a later one. The phone says Maps' own words only for a step on show 2 s without a break. No migration.
+Typing during a call (2026-12-23): `stop` ends only the turn it names (none named: the running one); opening the mic
+(`voice_start`) doesn't end a typed reply (`_ActiveTurn.voice`), and something recorded meanwhile ends it only if it has
+words (`voice_over_typed`). A clip without words answers `done` with its `turn_id` and `no_words`. `voice_end` and
+`voice_cancel` may carry `mic` (`schemas/chat.MicReport`, numbers only; nonsense is dropped, never the clip), written on
+the clip's row in `var/stt.jsonl`, or as a row `no_clip`. Phone: audio only from 1.5 s before you start talking. No migration.
+Words lost to the transcriber's echo (2026-12-24): a clip whose transcript is only the request read back ("context:",
+"###", the prompt's own words) is asked again on `gpt-transcribe` with no prompt (`stt.ECHO_RETRY_MODEL`; `retried` in
+`var/stt.jsonl`); still nothing = silence as before. `gpt-4o-transcribe` without its prompt invents words in noise: don't. `stt_model` is `gpt-transcribe`
+since then (the owner's choice: 64 of 90 of their recorded sentences exactly right against 51-54).
+Phone: two sounds tell you without the screen (`src/voice/cues.ts`): up = the server saved it (`ack`), down = lost, say it
+again; none = the mic never took it for speech. No migration.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -529,6 +573,8 @@ Jophiel is a general conversational agent with a persistent identity, personalit
         /desktop        # game tools (start/replan/pause/...) — NOT MCP; on the orchestrator, only with her Minecraft pack
         /security       # get_security_activity: her desktop's security records, read only, with coverage — NOT MCP;
                         #   on the orchestrator whenever the user has a paired desktop (not on game-event turns)
+        guidance.py      # guide_trip / say_at: guiding a Maps trip aloud — NOT MCP; on the orchestrator, and alone on
+                        #   the line-writing evaluations
         phone_control.py # her hands on the user's phone screen (phase 9): read_phone_screen, phone_tap/... — NOT MCP;
                         #   on the orchestrator on the user's reply turns when they have a phone; pictures via screenshot_hook;
                         #   phone_grounding.py: phone_tap_on's pointing model (UI-TARS-1.5 on OpenRouter, only with
@@ -634,6 +680,8 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   heartbeat), push.py (push
                        #   outbox: her messages the user hasn't seen anywhere, re-checked when due), fcm.py (FCM HTTP v1);
                        #   promise_conditions.py: a promise's condition met wakes her once (never her own change);
+                       #   guidance.py: a Maps trip she guides, its lines written and made ahead (worker `guidance`);
+                       #   trip_route.py: that trip's destination and Google's directions for it, as facts;
                        #   phone_look.py: her come-backs to the phone (her own looks, which wakes get her hands);
                        #   strategy.py: her plans (plan_ahead's model call, the sitting's plan) and her strategy review;
                        #   coordinator.py: background thinking she started and the durable wake events that bring her

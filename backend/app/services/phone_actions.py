@@ -386,8 +386,8 @@ def dispatch_line_id(action_id: uuid.UUID) -> uuid.UUID:
 
 
 def _record_late(client: redis.Redis, user_id: uuid.UUID, conversation_id: uuid.UUID, action_id: uuid.UUID,
-                 action: str, reply: dict) -> None:
-    if action in CONTROL_ACTIONS:
+                 action: str, reply: dict, quiet: bool = False) -> None:
+    if quiet or action in CONTROL_ACTIONS:
         return  # no line per control action (the turn writes one); a late screen is simply dropped
     text = reply["text"]
     if action == "reply_notification" and phone_people.settle_outbound(action_id, reply["status"]):
@@ -400,7 +400,7 @@ def _record_late(client: redis.Redis, user_id: uuid.UUID, conversation_id: uuid.
 
 
 def _close_waiter(client: redis.Redis, user_id: uuid.UUID, conversation_id: uuid.UUID,
-                  action_id: uuid.UUID, action: str) -> None:
+                  action_id: uuid.UUID, action: str, quiet: bool = False) -> None:
     key = _pending_key(action_id)
     # Pair this transaction with the receiver's write of :answered and check of :closed. Whichever
     # runs second sees both markers. The saved reply contains only its status and human-readable text.
@@ -409,19 +409,20 @@ def _close_waiter(client: redis.Redis, user_id: uuid.UUID, conversation_id: uuid
         transaction.get(f"{key}:answered")
         _, raw = transaction.execute()
     if raw and raw != b"1":
-        _record_late(client, user_id, conversation_id, action_id, action, json.loads(raw))
+        _record_late(client, user_id, conversation_id, action_id, action, json.loads(raw), quiet)
 
 
 def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict, *,
         target: tuple[str, str | None] | None = None, view: dict | None = None, asked_by: str = "user",
-        action_id: uuid.UUID | None = None, claimed: bool = False) -> Outcome:
+        action_id: uuid.UUID | None = None, claimed: bool = False, quiet: bool = False) -> Outcome:
     """Send one action to the user's phone and wait for its answer. ``view``: what the chat line says about it
     (defaults to ``args``; a reply's line names who it went to). The wait is the action's own, longer once it went
     by push (the app has to wake first). A ``reply_notification`` is recorded as what she said to whom
     (services/phone_people.py: ``sending`` before dispatch, settled by its answer, ``unknown`` without one);
     ``asked_by``: ``user`` (they asked for it) or ``her``. ``action_id`` + ``claimed``: a reply of hers already
     claimed as its ``sending`` row (``phone_people.claim_outbound``, affinity B3): settled here, never recorded
-    again."""
+    again. ``quiet``: no chat line of its own whatever comes of it (a trip's position, services/trip_route.py: said
+    once per trip there)."""
     action_id = action_id or uuid.uuid4()
     recorded = claimed and action == "reply_notification"
     client = _client()
@@ -440,7 +441,7 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
         receipt_id = dispatch_line_id(action_id) if status == "unconfirmed" else action_id
         if recorded:
             phone_people.settle_outbound(action_id, status)
-        if not control:
+        if not control and not quiet:
             _try_record(client, user_id, conversation_id, receipt_id, text)
         return Outcome(status, action_id, text)
 
@@ -470,7 +471,7 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
                 "action": action, "deadline": deadline, "view": view,
                 "name": args.get("name") or "destination",
                 "public_key": _public_key(private) if private else None,
-                "waiter_records_activity": True,
+                "waiter_records_activity": True, "quiet": quiet,
             }
             client.set(_pending_key(action_id), json.dumps(pending), ex=ACTION_TTL)
             # What this can change is hers for a few seconds: it meets none of her promises' conditions.
@@ -518,7 +519,7 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
                 if private is not None and "screen" in result:
                     screen = json.loads(_cipher(private, result["key"], action_id).decrypt(result["screen"].encode()))
                 first_sent = recorded and phone_people.settle_outbound(action_id, result["status"])
-                if not control and (action != "get_position" or result["status"] != "done"):
+                if not control and not quiet and (action != "get_position" or result["status"] != "done"):
                     _try_record(client, user_id, conversation_id, action_id, result["text"])
                 return Outcome(result["status"], action_id, result["text"], point, reason=result.get("reason"),
                                screen=screen, first_sent=first_sent, heading=heading)
@@ -528,7 +529,7 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
         return failed("failed", f"{target_label} unavailable")
     if delivery == "superseded":
         try:
-            _close_waiter(client, user_id, conversation_id, action_id, action)
+            _close_waiter(client, user_id, conversation_id, action_id, action, quiet)
         except (redis.RedisError, SQLAlchemyError):
             log.warning("Phone action waiter closure could not be recorded")
         return Outcome("refused", action_id, "Not done (taken_over)", reason="taken_over")
@@ -537,7 +538,7 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
     state = "sent" if delivery in ("socket", "push") else "delivery unconfirmed"
     outcome = failed("unconfirmed", f"{target_label} {state}, no answer yet. It may or may not have happened.")
     try:
-        _close_waiter(client, user_id, conversation_id, action_id, action)
+        _close_waiter(client, user_id, conversation_id, action_id, action, quiet)
     except (redis.RedisError, SQLAlchemyError):
         log.warning("Phone action waiter closure could not be recorded")
     return outcome
@@ -589,7 +590,7 @@ def accept_result(
         pending = json.loads(raw)
         if pending["user"] != str(user_id) or pending["session"] != session_hash:
             return False
-        action = pending["action"]
+        action, quiet = pending["action"], bool(pending.get("quiet"))
         conversation_id = uuid.UUID(pending["conversation"])
         if not _valid_result(action, result):
             raise InvalidResult
@@ -598,7 +599,7 @@ def accept_result(
         with client.lock(f"{key}:lock", timeout=10, blocking_timeout=2):
             if raw := client.get(f"{key}:answered"):
                 if raw != b"1" and client.exists(f"{key}:closed"):
-                    _record_late(client, user_id, conversation_id, action_id, action, json.loads(raw))
+                    _record_late(client, user_id, conversation_id, action_id, action, json.loads(raw), quiet)
                 return True
             view = pending.get("view") or {"name": pending["name"]}
             data = (result.data.model_dump() if result.data is not None and not (needs_point or needs_screen)
@@ -613,7 +614,7 @@ def accept_result(
                     transaction.set(f"{key}:closed", "1", ex=ACTION_TTL)
                     transaction.set(f"{key}:answered", summary, ex=ACTION_TTL)
                     transaction.execute()
-                _record_late(client, user_id, conversation_id, action_id, action, reply)
+                _record_late(client, user_id, conversation_id, action_id, action, reply, quiet)
                 return True
             # An action already in flight during rollout may still have an older reply worker.
             if (not pending.get("waiter_records_activity") and action not in CONTROL_ACTIONS
@@ -638,7 +639,7 @@ def accept_result(
                 transaction.publish(_reply_channel(action_id), json.dumps(reply))
                 _, closed, listeners = transaction.execute()
             if closed or not listeners:
-                _close_waiter(client, user_id, conversation_id, action_id, action)
+                _close_waiter(client, user_id, conversation_id, action_id, action, quiet)
             return True
     except (redis.RedisError, SQLAlchemyError):
         raise ResultUnavailable from None

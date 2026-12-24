@@ -16,7 +16,7 @@ import json
 from typing import Any
 
 ARGS_NOT_KEPT = frozenset({"phone_type"})  # what she types on their phone is never stored, refused or not
-TEXT_ARGS = frozenset({"text", "body", "message", "content", "reply", "draft", "html"})
+TEXT_ARGS = frozenset({"text", "body", "message", "content", "reply", "draft", "html", "cutting_in"})
 RESULT_NOT_KEPT = frozenset({"check_notifications", "read_phone_conversation"})  # someone else's words
 
 ARG_CHARS = 60

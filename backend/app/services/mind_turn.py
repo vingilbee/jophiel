@@ -41,6 +41,7 @@ from app.services import coordinator, learning_capture, recall, recall_reference
 logger = logging.getLogger(__name__)
 BACKEND = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCHEMA_VERSION = 1
+GUIDANCE = "guidance"  # an evaluation that only writes a trip's lines (workers/guidance.py)
 
 
 @dataclass
@@ -85,6 +86,7 @@ class Evaluation:
     promises: list[uuid.UUID] = field(default_factory=list)  # promises of hers she noted in this evaluation
     asking: list[uuid.UUID] = field(default_factory=list)  # questions of hers she asks in what she says now
     ended: str | None = None  # she marked that a talk ended (talk_ended): "over" or "new_subject"
+    trip_step: int | None = None  # the step of a trip she's guiding, as "Now" shows it (services/guidance.py)
     not_kept: dict[uuid.UUID, str] = field(default_factory=dict)  # candidates her delivered words didn't carry out
 
     # --- what the prompt reads -------------------------------------------------------------- #
@@ -338,6 +340,9 @@ def _situation(db, ev: Evaluation, now: datetime) -> str:
     phone = _phone(ev, now)
     if phone:
         lines += ["", "THEIR PHONE (what it reports about itself)", *phone]
+    trip = _guiding(db, ev, now)
+    if trip:
+        lines += ["", *trip]
     notifications = _notifications(ev, now)
     if notifications:
         lines += ["", *notifications]
@@ -354,6 +359,9 @@ def _situation(db, ev: Evaluation, now: datetime) -> str:
                          "message, the last one in the conversation: this evaluation answers it.")
         else:
             lines.append("- Their message (the last one in the conversation) woke you.")
+        return "\n".join(lines)
+    if ev.reason == GUIDANCE:
+        lines.append("- Their Maps trip came to a new step (under the trip you're guiding).")
         return "\n".join(lines)
     info = ev.wake or {}
     work = db.get(CoordinatorWork, uuid.UUID(info["work_id"])) if info.get("work_id") else None
@@ -379,6 +387,22 @@ def _phone(ev: Evaluation, now: datetime) -> list[str]:
         return phone_state.describe(phone_state.read(ev.user_id, now=now.timestamp()), now.timestamp())
     except Exception:  # noqa: BLE001 - unknown is left out, never guessed
         logger.exception("mind_turn: reading their phone failed")
+        return []
+
+
+def _guiding(db, ev: Evaluation, now: datetime) -> list[str]:
+    """The trip she's guiding, with its lines (services/guidance.py): the same words in her replies and in the
+    line-writing beside them. Not on turns someone else's words caused."""
+    from app.services import guidance
+
+    if ev.third_party:
+        return []
+    try:
+        with db.begin_nested():
+            lines, ev.trip_step = guidance.describe(db, ev.user_id, now)
+        return lines
+    except Exception:  # noqa: BLE001 - unknown is left out, never guessed
+        logger.exception("mind_turn: reading the trip she's guiding failed")
         return []
 
 
@@ -614,6 +638,20 @@ def prepare_wake(*, job: ChatJob, info: dict[str, Any], user_name: str | None = 
     return ev
 
 
+def prepare_guidance(*, user_id: uuid.UUID, conversation_id: uuid.UUID, turn_id: uuid.UUID, zone: str | None,
+                     user_name: str | None) -> Evaluation:
+    """A new step of a trip she's guiding wakes her to write its lines, beside any reply under way. Memory isn't
+    searched for it (she's told so): its lines have a moment to meet. Blocking."""
+    with SessionLocal() as db:
+        latest = db.scalar(select(ChatMessage.id).where(
+            ChatMessage.conversation_id == conversation_id, ChatMessage.role == "user")
+            .order_by(ChatMessage.conversation_sequence.desc()).limit(1))
+    ev = Evaluation(user_id=user_id, conversation_id=conversation_id, request_id=turn_id, reason=GUIDANCE,
+                    trigger_message_id=latest, zone=zone, user_name=user_name)
+    _capture(ev, None)
+    return ev
+
+
 def _lap(ev: Evaluation, name: str, since: float) -> float:
     now = time.monotonic()
     ev.timings[name] = round((now - since) * 1000)
@@ -675,7 +713,8 @@ def finish(ev: Evaluation | None, *, outcome: str, reply: str, assistant_message
             assistant_message_id=assistant_message_id if spoke else None)
     _safely(lambda: _record(ev, outcome=outcome, reply=reply, assistant_message_id=assistant_message_id,
                             error=error), None)
-    _safely(lambda: _keep(ev, outcome=outcome, spoke=spoke, assistant_message_id=assistant_message_id), None)
+    if ev.reason != GUIDANCE:  # its record is the trip's lines: one per step here would fill her history
+        _safely(lambda: _keep(ev, outcome=outcome, spoke=spoke, assistant_message_id=assistant_message_id), None)
     try:
         turn = ev.recall_turn
         record = {

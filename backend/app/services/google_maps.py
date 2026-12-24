@@ -33,12 +33,14 @@ HOURS_FIELDS = ",places.currentOpeningHours.openNow,places.regularOpeningHours.w
 TIMEOUT = 5.0
 ROUTE_FIELDS = "routes.distanceMeters,routes.duration,fallbackInfo.routingMode"
 STEP_FIELDS = (",routes.legs.steps.distanceMeters,routes.legs.steps.polyline.encodedPolyline,"
-               "routes.legs.steps.navigationInstruction.instructions")
+               "routes.legs.steps.navigationInstruction.instructions,"
+               "routes.legs.steps.navigationInstruction.maneuver")
 # A transit route's rides and the walks between them (PLAN_VOICE_OUTSIDE.md step 5): asked for every transit route.
 TRANSIT_FIELDS = (",routes.legs.steps.travelMode,routes.legs.steps.staticDuration,routes.legs.steps.distanceMeters,"
                   "routes.legs.steps.transitDetails")
 START_METRES = 25
 FIRST_STEPS = 2
+MOST_STEPS = 60  # a whole route's steps (services/trip_route.py)
 MOST_PARTS = 12
 
 
@@ -75,6 +77,8 @@ class Waypoint:
 class Step:
     instruction: str
     distance_m: int
+    maneuver: str | None = None  # Google's own name for the turn (TURN_LEFT), whatever language the words are in
+    main: str | None = None  # the instruction without its notes ("Destination will be on the right"), when it has any
 
 
 @dataclass(frozen=True)
@@ -110,6 +114,7 @@ class Route:
     start_bearing: float | None = None
     # A transit route only: its rides and the walks between, in order (empty when Maps gave none).
     transit: tuple[Ride | Walk, ...] = ()
+    steps: tuple[Step, ...] = ()  # every step with words, when steps were asked for
 
 
 def _lat_lng(point: Point) -> dict[str, float]:
@@ -226,9 +231,9 @@ def route(origin: Waypoint, destination: Waypoint, mode: Mode, *, steps: bool = 
     parts = _transit(row) if mode == "transit" else ()
     if not steps:
         return Route(found.distance_m, found.duration_s, mode, found.traffic_aware, fell_back, transit=parts)
-    listed, way_out = _first_steps(row)
-    return Route(found.distance_m, found.duration_s, mode, found.traffic_aware, fell_back, listed,
-                 _start_bearing(way_out), parts)
+    listed, way_out = _steps(row)
+    return Route(found.distance_m, found.duration_s, mode, found.traffic_aware, fell_back,
+                 listed[:FIRST_STEPS], _start_bearing(way_out), parts, listed)
 
 
 def _words(value, limit: int = 120) -> str | None:
@@ -287,13 +292,13 @@ def _transit(row: dict) -> tuple[Ride | Walk, ...]:
     return tuple(parts[:MOST_PARTS])
 
 
-def _first_steps(row: dict) -> tuple[tuple[Step, ...], list[Point]]:
-    """The first steps with words, and the line of the way out (the first steps' points, in order). Anything
-    malformed is left out: the route's time and distance still stand."""
+def _steps(row: dict) -> tuple[tuple[Step, ...], list[Point]]:
+    """Every step with words, and the line of the way out (the first steps' points, in order). Anything malformed is
+    left out: the route's time and distance still stand."""
     listed: list[Step] = []
     line: list[Point] = []
     legs = row.get("legs") if isinstance(row.get("legs"), list) else []
-    for step in (legs[0].get("steps") or []) if legs and isinstance(legs[0], dict) else []:
+    for step in [s for leg in legs if isinstance(leg, dict) for s in leg.get("steps") or []]:
         if not isinstance(step, dict):
             continue
         encoded = (step.get("polyline") or {}).get("encodedPolyline")
@@ -302,10 +307,13 @@ def _first_steps(row: dict) -> tuple[tuple[Step, ...], list[Point]]:
                 line.extend(decode_polyline(encoded))
             except (IndexError, ValueError):
                 pass
-        words = (step.get("navigationInstruction") or {}).get("instructions")
-        if isinstance(words, str) and words.strip() and len(listed) < FIRST_STEPS:
-            listed.append(Step(" ".join(words.split())[:200], int(step.get("distanceMeters") or 0)))
-        if len(listed) >= FIRST_STEPS and len(line) >= 2:
+        said = step.get("navigationInstruction") or {}
+        words = said.get("instructions")
+        if isinstance(words, str) and words.strip():
+            whole, main = " ".join(words.split())[:200], " ".join(words.strip().splitlines()[0].split())[:200]
+            listed.append(Step(whole, int(step.get("distanceMeters") or 0), _words(said.get("maneuver"), 40),
+                               main if main != whole else None))
+        if len(listed) >= MOST_STEPS:
             break
     return tuple(listed), line
 

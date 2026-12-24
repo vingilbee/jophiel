@@ -446,6 +446,13 @@ If a conclusion is marked uncertain, it's your best guess; if the thinking faile
 found nothing, don't invent an answer. Staying silent loses nothing you've noted or scheduled."""
 
 
+_GUIDANCE_PROMPT = """\
+
+## Why you're awake
+
+{guidance}"""
+
+
 _WORKING_MEMORY_PROMPT = """\
 
 ## What we're doing (your working memory)
@@ -914,6 +921,8 @@ def build_prompt_parts(
         prompt += f"\n{_TURN_BOUNDARY_PROMPT.format(boundary=context.turn_boundary)}"
     if context.wake:
         prompt += f"\n{_WAKE_PROMPT.format(wake=context.wake)}"
+    if context.guidance:
+        prompt += f"\n{_GUIDANCE_PROMPT.format(guidance=context.guidance)}"
     if context.desktop is not None and context.game_event is None and context.nudge is None:
         if context.desktop_usable:
             prompt += "\n" + _DESKTOP_PROMPT.format(

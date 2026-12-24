@@ -30,7 +30,7 @@ from app.services import presence
 log = logging.getLogger(__name__)
 
 FIELDS = ("screen", "locked", "battery", "charging", "headphones", "network", "wifi_name", "dnd", "ringer",
-          "motion", "place", "media", "navigation", "messages_on", "control_on")
+          "motion", "place", "media", "navigation", "messages_on", "control_on", "says_lines")
 USERS_KEY = "phone_state:users"
 MIND_WAKEUPS = "macrovision:mind:wakeups"  # the mind worker's queue (workers/runner.py): a change ticks at once
 WRITE_TRIES = 5  # a report's compare-and-write, retried when another report changed the hash under it
@@ -200,6 +200,10 @@ def report(user_id: uuid.UUID | str, fields: dict, *, conversation_id: uuid.UUID
             # Her wakes on the trip (come_back_to on="navigation") come when it moves on, not on a clock.
             from app.services import navigation_wakes
             navigation_wakes.changed(user_id, fields.get("navigation"), since=at, client=client)
+            # A trip she's guiding: its worker reads this state at once (services/guidance.py).
+            from app.services import guidance, trip_route
+            trip_route.reported(user_id, fields.get("navigation"), at, client)
+            guidance.wake(client)
         if changed:
             client.rpush(MIND_WAKEUPS, "phone")
             client.ltrim(MIND_WAKEUPS, -100, -1)

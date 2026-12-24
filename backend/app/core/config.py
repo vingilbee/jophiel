@@ -264,8 +264,10 @@ class Settings(BaseSettings):
     # Speech-to-text via the OpenAI audio API; reuses `openai_api_key`.
     # gpt-4o-transcribe (2026-11-25): the mini model misheard short phone-voice
     # turns over game and music audio ("Go ahead" as "Don't go ahead", "base" as
-    # "bed"). STT_MODEL=gpt-4o-mini-transcribe rolls back to the faster one.
-    stt_model: str = "gpt-4o-transcribe"
+    # "bed"). gpt-transcribe (2026-12-24): 64 of 90 of the owner's recorded sentences
+    # exactly right against 51-54, and it hardly ever reads its prompt back; OpenAI marks
+    # gpt-4o-transcribe deprecated. STT_MODEL=gpt-4o-transcribe rolls back.
+    stt_model: str = "gpt-transcribe"
     # Voice turns use a faster model than typed chat: opus-4-8's time-to-first
     # -token is fine when you're reading and bad when you're waiting to hear a
     # reply. Set to None to use `chat_model` for voice too.
@@ -335,6 +337,8 @@ class Settings(BaseSettings):
     # One evaluation of her mind per wake (services/mind_turn.py): one trace line each (ids, labels, counts,
     # timings; no message or memory text), with the coordinator's lifecycle lines.
     mind_turn_log_path: str = "var/mind_turns.jsonl"
+    # Live guidance (services/guidance.py): when steps came, lines were written, made and said (numbers only).
+    guidance_log_path: str = "var/guidance.jsonl"
     # The phone's check (services/phone_reply_check.py): each outgoing-message verdict, one line each (diagnostic
     # only, never shown to the user).
     phone_check_log_path: str = "var/phone_checks.jsonl"

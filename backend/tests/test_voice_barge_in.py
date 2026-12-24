@@ -246,7 +246,7 @@ def test_audio_after_voice_interrupt_reaches_the_new_utterance(socket_client, mo
         ws.send_bytes(pre_roll)
         ws.send_bytes(live)
         ws.send_json({"type": "voice_end", "turn_id": new_turn})
-        _receive_until(ws, lambda f: f["type"] == "done" and f.get("turn_id") is None)
+        _receive_until(ws, lambda f: f["type"] == "done" and f.get("no_words"))
 
     assert cancelled == [uuid.UUID(old_turn)]
     # Exactly the bytes sent after the interrupt frame, in order, at its rate.

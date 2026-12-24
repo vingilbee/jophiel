@@ -145,12 +145,12 @@ def test_desktop_turns_think_before_each_step_and_others_dont(monkeypatch):
 @pytest.mark.parametrize("tool", ["run_command", "keyboard"])
 def test_observation_accepts_her_desktop_tools(tool):
     payload = {"action_id": "a" * 32, "tool": tool, "status": "done", "summary": "ran a command (exit code 1)"}
-    assert registry.normalize("desktop", "desktop_action", payload).spec.consumers == ("memory", "learning")
+    assert registry.normalize("desktop", "desktop_action", payload).spec.consumers == ("memory",)
 
 
 @pytest.mark.parametrize("desktop, override, expected", [
     ("Your desktop ...", None, ("gpt-6-luna", "low")),  # her mind on her desktop: luna, thinking low
-    (None, None, (None, None)),  # an ordinary turn stays on the quick model, no reasoning
+    (None, None, (None, "low")),  # an ordinary typed turn stays on the usual model, thinking a little
     ("Your desktop ...", "gpt-4o-mini", ("gpt-4o-mini", "low")),  # an explicit override (a nudge) wins
 ])
 def test_her_desktop_turns_run_on_a_reasoning_model(monkeypatch, desktop, override, expected):
@@ -158,7 +158,7 @@ def test_her_desktop_turns_run_on_a_reasoning_model(monkeypatch, desktop, overri
     from app.ai import chat
 
     built = []
-    monkeypatch.setattr(chat, "build_agent", lambda tools, model=None, pre_model_hook=None, reasoning=None:
+    monkeypatch.setattr(chat, "build_agent", lambda tools, model=None, reasoning=None, **options:
                         built.append((model, reasoning)) or "agent")
     monkeypatch.setattr(chat, "_resolve_connections", lambda context: {})
     monkeypatch.setattr(chat, "get_agent", lambda model=None: built.append((model, None)) or "agent")
@@ -175,7 +175,7 @@ def test_her_desktop_turns_run_on_a_reasoning_model(monkeypatch, desktop, overri
 
 @pytest.mark.parametrize("game, idle, event, override, expected", [
     ("You are playing Minecraft ...", False, None, None, ("gpt-6-luna", "low")),  # in a game: luna, thinking low
-    ("You are not playing right now.", True, None, None, (None, None)),  # a paired game, not playing: quick model
+    ("You are not playing right now.", True, None, None, (None, "low")),  # a paired game, not playing: an ordinary typed turn
     (None, False, "event", None, ("gpt-6-luna", "low")),  # a game event woke her
     ("You are playing Minecraft ...", False, None, "gpt-4o-mini", ("gpt-4o-mini", None)),  # an override wins
 ])
@@ -185,7 +185,7 @@ def test_her_game_turns_run_on_a_reasoning_model(monkeypatch, game, idle, event,
     from app.ai.context import GameEvent
 
     built = []
-    monkeypatch.setattr(chat, "build_agent", lambda tools, model=None, pre_model_hook=None, reasoning=None:
+    monkeypatch.setattr(chat, "build_agent", lambda tools, model=None, reasoning=None, **options:
                         built.append((model, reasoning)) or "agent")
     monkeypatch.setattr(chat, "build_desktop_tools", lambda *a, **k: [])
     monkeypatch.setattr(chat, "_resolve_connections", lambda context: {})

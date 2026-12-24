@@ -25,11 +25,13 @@ ON = "navigation"
 
 
 def snapshot(navigation) -> dict:
-    """What of a trip counts: its next step, or no trip."""
+    """What of a trip counts: its next step, or no trip. ``repeat``: how many steps in the same words came right
+    before it (the phone's count), only when there were."""
     if not isinstance(navigation, dict):
         return {"step": None}
     step = " ".join(str(navigation.get("next_step") or "").split()) or None
-    return {"step": step}
+    repeat = navigation.get("step_repeat") or 0
+    return {"step": step, "repeat": repeat} if step and repeat else {"step": step}
 
 
 def now_trip(user_id: uuid.UUID | str) -> dict:
@@ -81,14 +83,20 @@ def changed(user_id: uuid.UUID | str, navigation, *, since: float | None = None,
     return moved
 
 
-def snapshot_equal(a: dict, b: dict) -> bool:
-    return (a or {}).get("step") == (b or {}).get("step")
+def snapshot_equal(was: dict, now: dict) -> bool:
+    """The same step still. The same words with a higher count are the next one (a lower count only means the
+    phone's reader started over)."""
+    was, now = was or {}, now or {}
+    return was.get("step") == now.get("step") and (now.get("repeat") or 0) <= (was.get("repeat") or 0)
 
 
 def woke_line(inp: dict) -> str:
     """Why a trip wake came, as she reads it (facts only)."""
     change = inp.get("trip_changed")
     if change:
+        was, now = change.get("was") or {}, change.get("now") or {}
+        if now.get("step") and was.get("step") == now["step"]:
+            return f"Their Maps trip moved on: past {describe(was)}, to another one in the same words."
         return (f"Their Maps trip moved on: it was {describe(change.get('was'))} when you set this, "
                 f"now {describe(change.get('now'))}.")
     return (f"No change to their Maps trip was reported before this time (when you set it: "

@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from app.schemas.phone import PhoneActionResultFrame, PhoneNotificationsFrame, PhoneStateReport
 
@@ -58,6 +58,7 @@ class ChatStopRequest(BaseModel):
     # The conversation whose in-flight reply should be stopped (advisory —
     # the server only ever has one active turn per socket).
     conversation_id: uuid.UUID | None = None
+    # Only this turn is stopped: one that isn't running any more never costs a newer one. None = the running one.
     turn_id: uuid.UUID | None = None
 
 
@@ -77,6 +78,35 @@ class VoiceStartRequest(BaseModel):
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
 
 
+class MicReport(BaseModel):
+    """What the phone's mic heard while an utterance was open: numbers only, for ``var/stt.jsonl``. Levels are RMS,
+    0-1. ``device``: the input Android really used; ``choice``: the setting ("Microphone on calls")."""
+
+    device: str | None = Field(default=None, max_length=24, pattern="^[a-z0-9_]+$")
+    route: str | None = Field(default=None, max_length=24, pattern="^[a-z0-9_]+$")
+    choice: Literal["auto", "phone", "headset"] | None = None
+    # What decided there was speech: the speech model, or loudness.
+    detector: Literal["model", "loudness"] | None = None
+    listened_ms: int | None = Field(default=None, ge=0)
+    speech_ms: int | None = Field(default=None, ge=0)
+    speech_level: float | None = Field(default=None, ge=0, le=1)
+    noise_level: float | None = Field(default=None, ge=0, le=1)
+    peak_level: float | None = Field(default=None, ge=0, le=1)
+    speech_prob: float | None = Field(default=None, ge=0, le=1)
+    peak_prob: float | None = Field(default=None, ge=0, le=1)
+
+
+def _mic_or_none(value: object) -> object:
+    """Measurement only: numbers that make no sense never cost what was said."""
+    try:
+        return None if value is None else MicReport.model_validate(value)
+    except ValidationError:
+        return None
+
+
+OptionalMic = Annotated[MicReport | None, BeforeValidator(_mic_or_none)]
+
+
 class VoiceEndRequest(BaseModel):
     """The utterance is complete: transcribe it and run the turn.
 
@@ -86,6 +116,7 @@ class VoiceEndRequest(BaseModel):
 
     type: Literal["voice_end"]
     turn_id: uuid.UUID | None = None
+    mic: OptionalMic = None
 
 
 class VoiceInterruptRequest(BaseModel):
@@ -200,6 +231,8 @@ class VoiceCancelRequest(BaseModel):
     """
 
     type: Literal["voice_cancel"]
+    # The mic was open a while and is closed with no clip: what it heard.
+    mic: OptionalMic = None
 
 
 class VoiceLatencyReport(BaseModel):
@@ -251,13 +284,35 @@ ChatWSMessage = Annotated[
 chat_ws_message_adapter: TypeAdapter[ChatWSMessage] = TypeAdapter(ChatWSMessage)
 
 
+class TripLineOut(BaseModel):
+    """One line that reached them on a trip she guided. ``source`` ``maps``: Maps' own instruction, read in her voice.
+    ``heard_chars``: cut off after this much of ``text``."""
+
+    id: uuid.UUID
+    text: str
+    source: Literal["her", "maps"]
+    status: Literal["played", "cut", "notified"]
+    heard_chars: int | None = None
+    at: datetime
+
+
+class TripOut(BaseModel):
+    """A trip she guides, as one entry in the chat that opens to its lines (services/guidance.py)."""
+
+    on: bool
+    started_at: datetime
+    ended_at: datetime | None = None
+    lines: list[TripLineOut]
+
+
 class ChatMessageOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
     turn_id: uuid.UUID | None = None
     role: Literal["user", "assistant"]
-    kind: Literal["phone_activity"] | None = None
+    kind: Literal["phone_activity", "trip"] | None = None
+    trip: TripOut | None = None  # kind "trip"
     content: str
     status: Literal["completed", "partial", "cancelled", "failed"] = "completed"
     source_channel: Literal["web", "whatsapp", "system", "phone"] = "web"
