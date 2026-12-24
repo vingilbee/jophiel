@@ -412,7 +412,16 @@ ends when she stops it, after 60 s without a Maps trip, 15 min with none startin
 Live guidance, phone (2026-12-23; phone repo README, "Live guidance"): a native follower beside the notification
 listener decides when each line is due, app closed or not; said on a call, else a notification with a buzz. Seen on an
 emulator walk: Maps shows no distance for the last 35-50 m before a turn (worked out from its progress bar's metres, else
-walking pace), and at a trip's start its step changes several times in seconds, each one a line-writing evaluation.
+walking pace), and at a trip's start its step changes several times in seconds.
+Live guidance, steps (2026-12-23): migration `c7d2a9e4f1b6` (`guided_trips.step_repeat` / `before` / `write_at`). Two
+steps in a row in the same words are told apart by the phone, which sees the distance (`GuideFollow.past`: suddenly
+further than a point they were close to, or Maps' metre count past it, held 2 s); it reports `navigation.step_repeat`
+(only when there were any; `come_back_to(on="navigation")` wakes on it too), and lines are served with the count they
+belong to. Her writing starts for a step Maps stayed on 2 s (`guidance.HOLD_SECONDS`); a step back within 5 s is the same
+step, its lines as they were (`_step_back`).
+Live guidance in the chat (2026-12-23): one entry per trip where it began (`guidance.entries`, message kind `trip`, phone
+only like `phone_activity`; frame `trip`, whole each time), opening to the lines that reached them, Maps' words marked as
+Maps'. Her history has an ended trip as one app record where it ended (`guidance.records`); "Now" only the one that's on.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

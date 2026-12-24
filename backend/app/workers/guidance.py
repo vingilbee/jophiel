@@ -1,10 +1,11 @@
-"""The guidance worker (services/guidance.py): follows every trip she's guiding, and for each new step runs one
-evaluation of her mind that only writes its lines, beside any reply she's in (the owner's decision, 2026-12-23: only
-these run alongside; everything else stays one job at a time per conversation). It also makes the lines' audio.
+"""The guidance worker (services/guidance.py): follows every trip she's guiding, and for each new step Maps stayed on
+runs one evaluation of her mind that only writes its lines, beside any reply she's in (the owner's decision,
+2026-12-23: only these run alongside; everything else stays one job at a time per conversation). It also makes the
+lines' audio.
 
 ``run_once`` never waits for a model: it brings the trips up to the phone's last report, then starts what's due on
 the chat worker's turn loop (its connections are warm). A step that passes while its lines are being written stops
-that evaluation: lines she already kept are kept, and the new step's evaluation starts at once.
+that evaluation once the new one's starts: lines she already kept are kept.
 """
 from __future__ import annotations
 
@@ -77,8 +78,9 @@ def _prepare(trip_id: uuid.UUID, step: int):
             ChatJob.user_message_id.is_not(None)).order_by(ChatJob.created_at.desc()).limit(1))
         user_id, conversation_id, zone, name = trip.user_id, trip.conversation_id, trip.zone, user.name
         came = trip.step_at.timestamp() if trip.step_at is not None else time.time()
+        run = f"step:{step}:{trip.revision}"  # a step Maps flickered back to can be written for again
     ev = mind_turn.prepare_guidance(user_id=user_id, conversation_id=conversation_id, zone=zone, user_name=name,
-                                    turn_id=uuid.uuid5(trip_id, f"step:{step}"))
+                                    turn_id=uuid.uuid5(trip_id, run))
     now = ev.situation()
     if ev.trip_step is None:  # the trip couldn't be read for "Now": her lines are still for the step she's woken for
         ev.trip_step = step

@@ -532,7 +532,7 @@ class PhoneActivity(Base, TimestampMixin):
 class GuidedTrip(Base):
     """A Maps trip she guides the user on (``guide_trip``): on until they arrive, stop it, or the trip is gone. The
     step is the one the phone last reported; ``step_seq`` counts them. ``written_seq``: the last step her
-    line-writing was started for (services/guidance.py claims a step once)."""
+    line-writing was started for (services/guidance.py claims a step once), from ``write_at`` on."""
 
     __tablename__ = "guided_trips"
     __table_args__ = (
@@ -552,6 +552,11 @@ class GuidedTrip(Base):
     step_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     written_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     step_text: Mapped[str | None] = mapped_column(Text, nullable=True)  # as Maps words it
+    # The phone's count of steps in a row in these same words before this one: a higher one is a new step.
+    step_repeat: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # The step Maps showed just before this one and when it left ({seq, text, repeat, step_at, left_at}), for a flicker.
+    before: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    write_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # the step stayed
     distance_text: Mapped[str | None] = mapped_column(String(40), nullable=True)  # at the last report, not live
     eta_text: Mapped[str | None] = mapped_column(String(80), nullable=True)
     step_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -62,6 +62,10 @@ Server -> client. JSON frames::
                                                  messages carry written_at / seen_at)
   {"type": "ack", "turn_id": str, "user_message_id": str, "conversation_id": str}
                                                 (your message is saved: one tick)
+  {"type": "trip", "message_id": str, "conversation_id": str, "text": str, "created_at": iso8601,
+   "trip": TripOut}                                              → a trip she guides, as one
+                                                                   chat entry, whole each time
+                                                                   (phone sockets only)
   {"type": "seen", "message_id": str, "conversation_id": str|null}
                                                 (her chat worker picked it up: two
                                                  ticks; to every socket of the user)
@@ -166,6 +170,7 @@ from app.services import awareness as awareness_service
 from app.services import chat as chat_service
 from app.services import agent_say, memory_manager
 from app.services import desktop_game
+from app.services import guidance
 from app.services import long_term_memory as memory_service
 from app.services import recall_references
 from app.services import (
@@ -450,6 +455,7 @@ def get_conversation(
     if token and (auth_service.get_session(token) or {}).get("client") == auth_service.PHONE_CLIENT:
         detail = ConversationDetailOut.model_validate(conversation)
         detail.messages.extend(phone_actions.history(db, conversation_id))
+        detail.messages.extend(guidance.entries(db, conversation_id))
         detail.messages.sort(key=lambda message: message.created_at)
         return detail
     return conversation
@@ -602,6 +608,7 @@ async def chat_ws(websocket: WebSocket) -> None:
             if detail is not None and phone_session_hash is not None:
                 messages = [ChatMessageOut.model_validate(message) for message in messages]
                 messages.extend(phone_actions.history(db, detail.id))
+                messages.extend(guidance.entries(db, detail.id))
                 messages.sort(key=lambda message: message.created_at)
             return {
                 "type": "history",
@@ -612,6 +619,7 @@ async def chat_ws(websocket: WebSocket) -> None:
                         "turn_id": str(message.turn_id) if message.turn_id else None,
                         "role": message.role,
                         **({"kind": message.kind} if getattr(message, "kind", None) else {}),
+                        **({"trip": message.trip.model_dump(mode="json")} if getattr(message, "trip", None) else {}),
                         "content": message.content,
                         "status": message.status,
                         "source_channel": message.source_channel,
@@ -967,7 +975,7 @@ async def chat_ws(websocket: WebSocket) -> None:
                     if sees_thoughts:
                         await send_json({"type": "thought", "thought": data.get("thought")})
                     continue
-                if data.get("kind") == "phone_activity":
+                if data.get("kind") in ("phone_activity", "trip"):
                     if phone_session_hash is not None:
                         data["type"] = data.pop("kind")
                         await send_json(data)

@@ -251,13 +251,35 @@ ChatWSMessage = Annotated[
 chat_ws_message_adapter: TypeAdapter[ChatWSMessage] = TypeAdapter(ChatWSMessage)
 
 
+class TripLineOut(BaseModel):
+    """One line that reached them on a trip she guided. ``source`` ``maps``: Maps' own instruction, read in her voice.
+    ``heard_chars``: cut off after this much of ``text``."""
+
+    id: uuid.UUID
+    text: str
+    source: Literal["her", "maps"]
+    status: Literal["played", "cut", "notified"]
+    heard_chars: int | None = None
+    at: datetime
+
+
+class TripOut(BaseModel):
+    """A trip she guides, as one entry in the chat that opens to its lines (services/guidance.py)."""
+
+    on: bool
+    started_at: datetime
+    ended_at: datetime | None = None
+    lines: list[TripLineOut]
+
+
 class ChatMessageOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
     turn_id: uuid.UUID | None = None
     role: Literal["user", "assistant"]
-    kind: Literal["phone_activity"] | None = None
+    kind: Literal["phone_activity", "trip"] | None = None
+    trip: TripOut | None = None  # kind "trip"
     content: str
     status: Literal["completed", "partial", "cancelled", "failed"] = "completed"
     source_channel: Literal["web", "whatsapp", "system", "phone"] = "web"

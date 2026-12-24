@@ -48,6 +48,7 @@ def trip(db_env, monkeypatch, tmp_path):
     monkeypatch.setattr(chat_worker, "_redis", lambda: client)
     told, scripts, seen = [], [], []
     monkeypatch.setattr(guidance, "tell_phone", lambda user, trip_id, revision: told.append(revision))
+    monkeypatch.setattr(guidance, "HOLD_SECONDS", 0)  # its own tests set it
 
     async def stream(*, messages, context, on_stage=None):
         """One line-writing evaluation: the next script writes, with her real tools."""
@@ -226,6 +227,120 @@ def test_a_step_passing_stops_the_writing_for_it_and_keeps_what_she_kept(trip):
     assert ahead.step_seq == 2 and ahead.status == "ready"
 
 
+# --- the same words again, and Maps flipping between steps ------------------------------------------------------------
+
+
+def test_the_same_words_counted_again_are_a_new_step_said_again(trip):
+    begin(trip)
+    trip.run()
+    [first] = rows(trip, source="maps")
+    guidance.settle(trip.user, first.id, status="played", version="plain", heard_chars=None, cut_in_on=None,
+                    distance_m=14, at=None)
+    trip.report({**LEFT, "distance_text": "90 m"})
+    trip.run()
+    assert the_trip(trip).step_seq == 1 and served(trip) == []  # the distance alone is never a new step here
+    trip.report({**LEFT, "distance_text": "80 m", "step_repeat": 1})
+    trip.run()
+    assert the_trip(trip).step_seq == 2 and len(trip.seen) == 2
+    assert served(trip) == [("maps", "now", LEFT["next_step"])]
+    assert guidance.for_phone(trip.user)["trip"]["step_repeat"] == 1
+    # The phone's reader started over: a lower count is the same step still, and what it now serves says so.
+    told = len(trip.told)
+    trip.report({**LEFT, "distance_text": "60 m"})
+    trip.run()
+    assert the_trip(trip).step_seq == 2 and len(trip.seen) == 2 and len(trip.told) == told + 1
+    assert guidance.for_phone(trip.user)["trip"]["step_repeat"] == 0
+    trip.report({**LEFT, "distance_text": "90 m", "step_repeat": 1})
+    trip.run()
+    assert the_trip(trip).step_seq == 3
+
+
+def test_her_wake_on_the_trip_comes_for_the_same_words_again():
+    from app.services import navigation_wakes as wakes
+
+    first, second = wakes.snapshot(LEFT), wakes.snapshot({**LEFT, "step_repeat": 1})
+    assert first == {"step": LEFT["next_step"]}  # as wakes kept before this have it
+    assert not wakes.snapshot_equal(first, second) and wakes.snapshot_equal(second, first)
+    assert "another one in the same words" in wakes.woke_line({"trip_changed": {"was": first, "now": second}})
+
+
+def _at(trip, monkeypatch, started):
+    """Move the clock to ``seconds`` after ``started``: what the phone reports, and what the worker reads."""
+    def go(seconds, navigation="same"):
+        trip.clock = started + seconds
+        if navigation != "same":
+            phone_state.report(trip.user, {"navigation": navigation}, now=trip.clock)
+        monkeypatch.setattr(guidance, "_now", lambda: guidance.datetime.fromtimestamp(trip.clock,
+                                                                                     guidance.timezone.utc))
+        trip.run(1)
+    return go
+
+
+def test_only_a_step_maps_stayed_on_is_written_for(trip, monkeypatch):
+    monkeypatch.setattr(guidance, "HOLD_SECONDS", 2)
+    go = _at(trip, monkeypatch, time.time())
+    trip.report(LEFT, says_lines=True)
+    go(10)  # under way a while when she turns it on: no wait
+    trip.use()["guide_trip"](turn="on")
+    go(10.1)
+    assert len(trip.seen) == 1
+    for i, step in enumerate(("Head north", "Turn right", "Keep left", "Continue onto Oak Ave")):
+        go(20 + i, {"next_step": step})
+        assert served(trip) == [("maps", "now", step)]  # Maps' own words stand in at once
+    assert len(trip.seen) == 1
+    go(24.9)
+    assert len(trip.seen) == 1
+    go(25.1)
+    assert len(trip.seen) == 2 and "Continue onto Oak Ave" in trip.seen[1].context.now
+    go(40)
+    assert len(trip.seen) == 2
+
+
+def test_a_flicker_to_another_step_and_back_leaves_her_lines_as_they_were(trip, monkeypatch):
+    monkeypatch.setattr(guidance, "HOLD_SECONDS", 2)
+
+    async def both(use):
+        await _turn(use)
+        await _turn(use, text="Right on Oak", step=RIGHT["next_step"])
+    trip.scripts.append(both)
+    go = _at(trip, monkeypatch, time.time())
+    trip.report(LEFT, says_lines=True)
+    trip.use()["guide_trip"](turn="on")
+    go(5)
+    go(6)
+    assert ("her", "now", "Left here, onto Elm") in served(trip)
+    go(10, RIGHT)
+    assert served(trip) == [("her", "now", "Right on Oak")]
+    go(11, LEFT)
+    assert the_trip(trip).step_seq == 1 and len(trip.seen) == 1
+    assert sorted(served(trip)) == [("her", "now", "Left here, onto Elm"), ("her", "now", "Right on Oak")]
+    # And when it really comes, it's a step of its own, with the line she had for it.
+    go(30, RIGHT)
+    assert the_trip(trip).step_seq == 3 and served(trip) == [("her", "now", "Right on Oak")]
+    go(33)
+    assert len(trip.seen) == 2
+    # Long after, the same words again aren't a flicker.
+    go(60, LEFT)
+    assert the_trip(trip).step_seq == 4 and served(trip) == [("maps", "now", LEFT["next_step"])]
+
+
+def test_a_flicker_long_enough_to_be_written_for_gives_the_step_its_writing_back(trip, monkeypatch):
+    monkeypatch.setattr(guidance, "HOLD_SECONDS", 2)
+    go = _at(trip, monkeypatch, time.time())
+    trip.report(LEFT, says_lines=True)
+    trip.use()["guide_trip"](turn="on")
+    go(5)
+    go(10, RIGHT)
+    go(12.5)
+    assert len(trip.seen) == 2
+    go(13, LEFT)
+    assert the_trip(trip).step_seq == 1 and served(trip) == [("maps", "now", LEFT["next_step"])]
+    go(15.5)
+    assert len(trip.seen) == 3 and LEFT["next_step"] in trip.seen[2].context.now
+    go(20)
+    assert len(trip.seen) == 3
+
+
 # --- her lines and Maps' --------------------------------------------------------------------------------------------
 
 
@@ -391,6 +506,90 @@ def test_a_new_destination_drops_the_old_lines_even_when_its_first_step_reads_th
     assert served(trip) == [("maps", "now", LEFT["next_step"])]
 
 
+# --- in the chat and in her history --------------------------------------------------------------------------------------
+
+
+def _message(trip, content, role="user", **kw):
+    with trip.db() as db:
+        conversation = db.get(chat_service.Conversation, trip.conversation)
+        return chat_service.add_message(db, conversation=conversation, role=role, content=content, **kw)
+
+
+def _settle(trip, line, status="played", **kw):
+    guidance.settle(trip.user, line.id, **{"status": status, "version": "plain" if status != "notified" else None,
+                                           "heard_chars": None, "cut_in_on": None, "distance_m": None, "at": None, **kw})
+
+
+def _guided_trip(trip):
+    """Three steps: hers cut off, Maps' own read, hers shown as a notification; a fourth line nobody got."""
+    async def two(use):
+        await _turn(use)
+        await use("say_at", text="Left in a bit", metres_before=80, kind="heads_up")
+    trip.scripts.append(two)
+    begin(trip)
+    trip.run()
+    lines = {r.moment: r for r in rows(trip, source="her")}
+    _settle(trip, lines["now"], "cut", version="cut_in", heard_chars=6, cut_in_on="user")
+    _settle(trip, lines["soon"], "dropped")
+    trip.report(RIGHT)
+    trip.run()
+    _settle(trip, rows(trip, step_seq=2, source="maps")[0])
+
+    async def last(use):
+        await _turn(use, text="And you're there")
+    trip.scripts.append(last)
+    trip.report({"next_step": "Arrive at the cafe"})
+    trip.run()
+    _settle(trip, rows(trip, step_seq=3, source="her")[0], "notified")
+
+
+def test_a_trip_is_one_entry_in_the_chat_with_the_lines_that_reached_them(trip):
+    from app.services import agent_say
+
+    heard = trip.client.pubsub()
+    heard.subscribe(agent_say.channel(trip.user))
+    _guided_trip(trip)
+    with trip.db() as db:
+        [entry] = guidance.entries(db, trip.conversation)
+    assert (entry.kind, entry.content, entry.trip.on, entry.trip.ended_at) == ("trip", "Guiding your trip", True, None)
+    assert [(r.source, r.status, r.text, r.heard_chars) for r in entry.trip.lines] == [
+        ("her", "cut", "Sorry, left here", 6), ("maps", "played", RIGHT["next_step"], None),
+        ("her", "notified", "And you're there", None)]
+    trip.use(3)["guide_trip"](turn="off")
+    frames = [json.loads(m["data"]) for m in iter(lambda: heard.get_message(timeout=0.2), None)
+              if m["type"] == "message"]
+    heard.close()
+    frames = [f for f in frames if f["kind"] == "trip"]
+    # It began, three lines reached them (the dropped one tells nothing), it ended: always the same entry.
+    assert [(len(f["trip"]["lines"]), f["trip"]["on"]) for f in frames] == [
+        (0, True), (1, True), (2, True), (3, True), (3, False)]
+    assert {f["message_id"] for f in frames} == {str(entry.id)}
+    assert {f["created_at"] for f in frames} == {entry.created_at.isoformat()}
+    assert frames[-1]["text"] == "Guided your trip" and frames[-1]["trip"]["ended_at"]
+
+
+def test_her_history_has_the_trip_once_compactly_where_it_ended(trip):
+    def history():
+        with trip.db() as db:
+            conversation = db.get(chat_service.Conversation, trip.conversation)
+            return chat_service.get_history(db, conversation=conversation, records=True, zone=None)
+
+    _message(trip, "guide me to the cafe")
+    _message(trip, "sure", role="assistant")
+    _guided_trip(trip)
+    assert [t["role"] for t in history()] == ["user", "assistant"]  # still on: it's under Now
+    trip.use(3)["guide_trip"](turn="off")
+    _message(trip, "that was nice")
+    turns = history()
+    assert [t["role"] for t in turns] == ["user", "assistant", "record", "user"]
+    text = turns[2]["content"]
+    assert '"Sorry," (cut off there), "And you\'re there" (as a notification)' in text
+    assert "Maps' own instruction stood in for yours 1 time" in text and "you stopped it" in text
+    assert "Left in a bit" not in text and RIGHT["next_step"] not in text
+    with trip.db() as db:
+        assert guidance.describe(db, trip.user, guidance._now()) == ([], None)
+
+
 # --- beside her replies ------------------------------------------------------------------------------------------------
 
 
@@ -508,4 +707,9 @@ def test_the_phone_reads_its_lines_fetches_the_audio_and_answers(channel, monkey
     assert client.get("/api/phone/guidance", headers=mine).json()["trip"]["lines"] == []
     with channel.db() as db:
         assert db.get(GuidedTripLine, uuid.UUID(line["id"])).status == "played"
+    # Its entry in the chat: the phone's, not the web's.
+    chat = f"/api/chat/conversations/{channel.conversation}"
+    [entry] = [m for m in client.get(chat, headers=mine).json()["messages"] if m["kind"] == "trip"]
+    assert entry["id"] == trip["id"] and [r["text"] for r in entry["trip"]["lines"]] == ["Left here"]
+    assert not [m for m in client.get(chat, headers=headers(channel.web)).json()["messages"] if m["kind"]]
     channel.bus.delete(guidance.QUEUE)

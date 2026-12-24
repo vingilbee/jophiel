@@ -45,13 +45,16 @@ class MediaState(BaseModel):
 
 
 class NavigationState(BaseModel):
-    """A Maps trip under way, read off Google Maps' navigation notification."""
+    """A Maps trip under way, read off Google Maps' navigation notification. ``step_repeat``: how many steps in a row
+    in these same words came just before this one (left out: none, or an older app): the only thing that tells two
+    identical steps apart, from the distance the phone follows."""
 
     model_config = ConfigDict(extra="forbid")
 
     next_step: str | None = Field(default=None, max_length=200)
     distance_text: str | None = Field(default=None, max_length=40)
     eta_text: str | None = Field(default=None, max_length=80)
+    step_repeat: int | None = Field(default=None, ge=0, le=1000)
 
 
 class PhoneStateReport(BaseModel):
@@ -220,6 +223,9 @@ class GuidanceTrip(BaseModel):
     revision: int
     step: int
     step_text: str | None
+    # Which of the steps in a row in those same words it is (``NavigationState.step_repeat``): lines with a ``step``
+    # belong to that one only.
+    step_repeat: int = 0
     lines: list[GuidanceLine]
 
 
