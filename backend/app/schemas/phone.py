@@ -218,6 +218,23 @@ class GuidanceLine(BaseModel):
     sample_rate: int | None
 
 
+class GuidanceRouteStep(BaseModel):
+    """One step of Google's route: its instruction, then the line (``[lat, lng]``) walked from that turn to the next.
+    ``turn``: Google's name for it (TURN_LEFT). ``metres``: Google's own length of it."""
+
+    words: str
+    turn: str | None
+    metres: int
+    points: list[tuple[float, float]]
+
+
+class GuidanceRoute(BaseModel):
+    """Google's route for the trip, on foot, read from where they stood. ``id``: another one, another route."""
+
+    id: str
+    steps: list[GuidanceRouteStep]
+
+
 class GuidanceTrip(BaseModel):
     id: uuid.UUID
     revision: int
@@ -226,6 +243,7 @@ class GuidanceTrip(BaseModel):
     # Which of the steps in a row in those same words it is (``NavigationState.step_repeat``): lines with a ``step``
     # belong to that one only.
     step_repeat: int = 0
+    route: GuidanceRoute | None = None
     lines: list[GuidanceLine]
 
 

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import asin, cos, radians, sin, sqrt
 from typing import Literal
 from urllib.error import URLError
@@ -79,6 +79,9 @@ class Step:
     distance_m: int
     maneuver: str | None = None  # Google's own name for the turn (TURN_LEFT), whatever language the words are in
     main: str | None = None  # the instruction without its notes ("Destination will be on the right"), when it has any
+    # The line walked after the turn, up to the next one. A part of the way Google gives no words for is in the line of
+    # the step before it, so the whole route's line has no holes.
+    points: tuple[Point, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -297,22 +300,31 @@ def _steps(row: dict) -> tuple[tuple[Step, ...], list[Point]]:
     left out: the route's time and distance still stand."""
     listed: list[Step] = []
     line: list[Point] = []
+    unsaid: list[Point] = []  # a way that starts without words: the first step's
     legs = row.get("legs") if isinstance(row.get("legs"), list) else []
     for step in [s for leg in legs if isinstance(leg, dict) for s in leg.get("steps") or []]:
         if not isinstance(step, dict):
             continue
         encoded = (step.get("polyline") or {}).get("encodedPolyline")
-        if isinstance(encoded, str) and len(line) < 200:
+        points: list[Point] = []
+        if isinstance(encoded, str):
             try:
-                line.extend(decode_polyline(encoded))
+                points = decode_polyline(encoded)
             except (IndexError, ValueError):
                 pass
+        if len(line) < 200:
+            line.extend(points)
         said = step.get("navigationInstruction") or {}
         words = said.get("instructions")
         if isinstance(words, str) and words.strip():
             whole, main = " ".join(words.split())[:200], " ".join(words.strip().splitlines()[0].split())[:200]
             listed.append(Step(whole, int(step.get("distanceMeters") or 0), _words(said.get("maneuver"), 40),
-                               main if main != whole else None))
+                               main if main != whole else None, (*unsaid, *points)))
+            unsaid = []
+        elif listed:
+            listed[-1] = replace(listed[-1], points=(*listed[-1].points, *points))
+        else:
+            unsaid += points
         if len(listed) >= MOST_STEPS:
             break
     return tuple(listed), line

@@ -15,6 +15,7 @@ import pytest
 from app.ai import bearing
 from app.ai.tools import phone as phone_tools
 from app.core.config import get_settings
+from app.schemas.phone import GuidanceOut
 from app.services import google_maps, guidance, phone_actions, trip_route
 from app.workers import guidance as worker
 from db_support import database, db_env  # noqa: F401
@@ -261,6 +262,49 @@ def test_everything_goes_with_the_trip_and_nothing_of_it_is_logged(trip, maps): 
         db.commit()
     assert not any(trip.client.exists(k) for k in keys)
     assert rows(trip) and the_trip(trip).status == "ended"
+
+
+# --- the line the phone follows (PLAN_GPS_GUIDANCE.md, step 1) ---------------------------------------------------------
+
+
+def test_the_phone_gets_the_route_with_every_steps_own_line_and_is_told_when_it_comes(trip, maps):  # noqa: F811
+    begin_told = len(trip.told)
+    guided(trip, maps)
+    route = guidance.for_phone(trip.user)["trip"]["route"]
+    assert [s["turn"] for s in route["steps"]] == ["DEPART", "TURN_LEFT", "TURN_RIGHT", "TURN_LEFT"]
+    assert route["steps"][1]["words"] == "Turn left onto Elm St" and route["steps"][1]["metres"] == 120
+    assert route["steps"][0]["points"] == [[38.5, -120.2], [40.7, -120.95]]
+    assert len(trip.told) > begin_told + 1  # its first step, and the route once it was read
+    GuidanceOut.model_validate({"trip": guidance.for_phone(trip.user)["trip"]})
+    trip.report(shows("Oak Ave"))
+    trip.run()
+    assert guidance.for_phone(trip.user)["trip"]["route"]["id"] == route["id"]
+    trip.report(shows("Maple Way"))
+    trip.run()
+    assert guidance.for_phone(trip.user)["trip"]["route"]["id"] != route["id"]  # read again: another route
+    assert "38.5" not in now_lines(trip) and "38.5" not in trip.log.read_text()
+
+
+def test_no_line_for_a_drive_or_for_a_trip_of_unknown_destination(trip, maps):  # noqa: F811
+    maps.go(mode="drive")
+    trip.report(shows("Elm St"), says_lines=True)
+    trip.use()["guide_trip"](turn="on")
+    trip.run()
+    assert "[TURN_LEFT]" in now_lines(trip) and guidance.for_phone(trip.user)["trip"]["route"] is None
+
+
+def test_the_old_route_isnt_followed_to_a_new_destination(trip, maps):  # noqa: F811
+    guided(trip, maps)
+    trip_route.going(trip.user, name="Harbour Museum", mode="walk", at=time.time(), over=True, place_id="museum")
+    assert guidance.for_phone(trip.user)["trip"]["route"] is None
+
+
+def test_a_part_of_the_way_without_words_leaves_no_hole_in_the_line(maps):
+    bare = {"distanceMeters": 20, "polyline": {"encodedPolyline": "_p~iF~ps|U"}}
+    maps.steps = [bare, *ROUTE[:2], bare, ROUTE[2]]
+    found = google_maps.route(google_maps.Waypoint(point=HERE), google_maps.Waypoint(address="x"), "walk", steps=True)
+    assert [len(s.points) for s in found.steps] == [3, 3, 2]
+    assert found.steps[0].points[0] == (38.5, -120.2) == found.steps[1].points[-1]
 
 
 def test_a_route_keeps_every_step_with_googles_name_for_the_turn(maps):

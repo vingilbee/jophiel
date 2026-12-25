@@ -11,8 +11,11 @@ foot is often a bare street name with no left or right: Google's route from wher
   single fit both are shown and said to differ.
 - One step fits at a time and only forward, so the same street twice on a route is two steps.
 
-Redis only, short-lived and wiped with the trip; where they stood isn't kept at all, and nothing here is logged but
-numbers. A slow or failed position or route holds nothing up: she reads that it isn't there.
+- On foot the route's own line is kept with its steps and served to the phone (``for_phone``), which places itself on
+  it by its GPS (PLAN_GPS_GUIDANCE.md). Only the phone knows where on it they are.
+
+Redis only, short-lived and wiped with the trip. Where they stood isn't kept as such, but the route's line begins there.
+Nothing here is logged but numbers. A slow or failed position or route holds nothing up: she reads that it isn't there.
 """
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ GONE_SECONDS = 60  # no trip shown for longer: a later one is another trip (a sh
 WINDOW = 3  # how many of the route's coming steps a Maps step is looked for in
 AHEAD = 4  # steps shown to her: the one Maps is at and what follows, or the first ones
 LEAST_LETTERS = 3  # Maps' words shorter than this say too little to find a step by
+FOLLOWED = ("walk",)  # the ways of going whose line the phone gets (the owner's order: walking first)
 MOVING = {"walk": "walking", "drive": "driving", "two_wheeler": "two-wheeler", "bicycle": "cycling",
           "transit": "transit"}
 
@@ -217,6 +221,8 @@ def keep(trip_id: uuid.UUID) -> None:
 
 def _keep(trip_id: uuid.UUID) -> bool:
     """True when a route was read (the trip may be somewhere else by now)."""
+    from app.services import guidance
+
     client = presence._client()
     with SessionLocal() as db:
         trip = db.get(GuidedTrip, trip_id)
@@ -240,12 +246,14 @@ def _keep(trip_id: uuid.UUID) -> bool:
         trip = db.get(GuidedTrip, trip_id)
         if trip is None or trip.status != "on":
             return False  # over while it was read: nothing is kept
+        revision = trip.revision
     if (now_to := _get(client, _to_key(user_id))) is None or now_to["at"] != to["at"]:
         return True
     here = match(read["steps"], text)
     if here is not None:
         read["at"][str(seq)] = here
     client.set(_route_key(user_id), json.dumps(read), ex=TTL_SECONDS)
+    guidance.tell_phone(user_id, trip_id, revision)  # the line it follows is another one, or gone
     return True
 
 
@@ -253,7 +261,7 @@ def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, se
     from app.services import guidance, phone_actions
 
     began = time.time()
-    read = {"to_at": to["at"], "read_at": began, "step": seq, "steps": [], "at": {}, "why": None, "way_out": None,
+    read = {"id": uuid.uuid4().hex, "to_at": to["at"], "read_at": began, "step": seq, "steps": [], "at": {}, "why": None, "way_out": None,
             "metres": None, "seconds": None}
     here = phone_actions.act(user_id, conversation_id, "get_position", {}, quiet=True)
     placed_at = time.time()
@@ -272,7 +280,8 @@ def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, se
             route, read["why"] = None, "Google's directions are unavailable right now"
         if route is not None:
             read.update(metres=route.distance_m, seconds=route.duration_s, steps=[
-                {"words": s.instruction, "main": s.main or s.instruction, "turn": s.maneuver, "metres": s.distance_m}
+                {"words": s.instruction, "main": s.main or s.instruction, "turn": s.maneuver, "metres": s.distance_m,
+                 **({"points": s.points} if route.mode in FOLLOWED else {})}
                 for s in route.steps])
             if route.start_bearing is not None:
                 read["way_out"] = (bearing.relative(here.heading, route.start_bearing) if here.heading is not None
@@ -283,6 +292,26 @@ def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, se
                    "steps": len(read["steps"]), "position_ms": round((placed_at - began) * 1000),
                    "route_ms": round((time.time() - placed_at) * 1000)})
     return read
+
+
+# --------------------------------------------------------------------------- #
+# What the phone follows
+# --------------------------------------------------------------------------- #
+
+def for_phone(user_id: uuid.UUID) -> dict | None:
+    """The route of the trip there is now, with its line. None: there's none, it isn't on foot, or its trip isn't the
+    one she sent Maps on (any more)."""
+    client = presence._client()
+    try:
+        to, route = _get(client, _to_key(user_id)), _get(client, _route_key(user_id))
+    except redis.RedisError:
+        return None
+    if not _known(to, time.time()) or route is None or route["to_at"] != to["at"]:
+        return None
+    if sum(len(s.get("points") or ()) for s in route["steps"]) < 2:
+        return None
+    return {"id": route["id"], "steps": [{k: s[k] for k in ("words", "turn", "metres", "points")}
+                                         for s in route["steps"]]}
 
 
 # --------------------------------------------------------------------------- #

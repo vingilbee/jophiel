@@ -578,14 +578,14 @@ def _serve(lines: list[GuidedTripLine]) -> list[GuidedTripLine]:
 
 
 def for_phone(user_id: uuid.UUID) -> dict:
-    """Everything the phone needs to say this trip's lines by itself."""
+    """Everything the phone needs to say this trip's lines by itself, and the route it follows by its own GPS."""
     with SessionLocal() as db:
         trip = active(db, user_id)
         if trip is None:
             return {"trip": None}
         return {"trip": {
             "id": trip.id, "revision": trip.revision, "step": trip.step_seq, "step_text": trip.step_text,
-            "step_repeat": trip.step_repeat, "lines": [{
+            "step_repeat": trip.step_repeat, "route": trip_route.for_phone(user_id), "lines": [{
                 "id": r.id, "step": r.step_seq, "step_text": r.step_text, "source": r.source, "when": r.moment,
                 "distance_m": r.distance_m, "text": r.words, "cut_in_text": r.cut_in_words,
                 "audio": [v for v in VERSIONS if v in (r.audio or {})], "sample_rate": r.sample_rate,

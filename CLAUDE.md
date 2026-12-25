@@ -439,6 +439,13 @@ Words lost to the transcriber's echo (2026-12-24): a clip whose transcript is on
 since then (the owner's choice: 64 of 90 of their recorded sentences exactly right against 51-54).
 Phone: two sounds tell you without the screen (`src/voice/cues.ts`): up = the server saved it (`ack`), down = lost, say it
 again; none = the mic never took it for speech. No migration.
+Guidance by GPS, step 1: follow and record (2026-12-24, `PLAN_GPS_GUIDANCE.md`; nothing she says or reads changed): on a
+walk `trip_route` keeps the line of every step of Google's route (`google_maps.Step.points`) in its Redis record and serves
+it to the phone (`for_phone`, `GuidanceTrip.route`; another `id` = another route; none for a drive, transit or an unknown
+destination); the phone is told when one was read. Phone: `RouteTracker.kt` has GPS on (every 1-2 s) while there's a route
+and Maps shows the trip, `RouteFollow.kt` (pure) places each position on the line: step, metres to its turn, metres off it,
+going with / against / stopped or not known. Only the phone knows the place; so far it goes to a log on the phone alone
+(Developer screen, "Keep a GPS log", off by default). No migration.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -681,7 +688,8 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   outbox: her messages the user hasn't seen anywhere, re-checked when due), fcm.py (FCM HTTP v1);
                        #   promise_conditions.py: a promise's condition met wakes her once (never her own change);
                        #   guidance.py: a Maps trip she guides, its lines written and made ahead (worker `guidance`);
-                       #   trip_route.py: that trip's destination and Google's directions for it, as facts;
+                       #   trip_route.py: that trip's destination and Google's directions for it, as facts, and on
+                       #   foot the route's line for the phone to follow by GPS;
                        #   phone_look.py: her come-backs to the phone (her own looks, which wakes get her hands);
                        #   strategy.py: her plans (plan_ahead's model call, the sitting's plan) and her strategy review;
                        #   coordinator.py: background thinking she started and the durable wake events that bring her
