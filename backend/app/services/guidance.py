@@ -377,7 +377,8 @@ def placed(user_id: uuid.UUID, *, route: str, step: int, by: str, where: dict | 
 # --------------------------------------------------------------------------- #
 
 def _step_words(trip: GuidedTrip) -> str:
-    return f'"{trip.step_text}"' + (f" ({trip.distance_text} at the last report)" if trip.distance_text else "")
+    return f'"{trip.step_text}"' + (f" ({trip.distance_text} at the last report)" if trip.distance_text
+                                    else " (Maps gives no distance to it now)")
 
 
 def start(user_id: uuid.UUID, conversation_id: uuid.UUID, zone: str | None) -> str:
@@ -614,7 +615,8 @@ def _line_words(line: GuidedTripLine, zone: str | None) -> str:
     words = "" if line.source == "maps" else f' "{line.words}"'
     if line.cut_in_words and line.status in UNSAID:
         words += f' (cutting in: "{line.cut_in_words}")'
-    return f"{_ref(line)} {whose} at {line.distance_m} m:{words} {_became(line, zone)}"
+    # When it's said, never how far they are: "at 15 m" was read as their distance.
+    return f"{_ref(line)} {whose}, for when they're {line.distance_m} m before it:{words} {_became(line, zone)}"
 
 
 def _shown(lines: list[GuidedTripLine]) -> list[GuidedTripLine]:

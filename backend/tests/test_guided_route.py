@@ -306,8 +306,29 @@ def test_the_last_step_leads_to_the_destination_and_the_age_runs_on(trip, maps, 
     on_foot(trip, maps, writes(*ALL))
     place(trip, 3, where=where())
     now = time.time()
-    monkeypatch.setattr(trip_route.time, "time", lambda: now + 90)
-    assert "the destination (Cafe Lumen) was 40 m ahead" in place_line(trip) and "(94 s ago" in place_line(trip)
+    monkeypatch.setattr(trip_route.time, "time", lambda: now + 20)
+    assert "the destination (Cafe Lumen) was 40 m ahead" in place_line(trip) and "(24 s ago" in place_line(trip)
+
+
+@pytest.mark.parametrize("seen", [{}, {"going": "against", "walked": "against"}, {"going": "stopped", "still_s": 50},
+                                  {"on_route": False, "off_m": 62, "going": None, "walked": None}])
+@pytest.mark.parametrize("by", ["gps", "maps"])
+def test_an_old_place_says_nothing_of_where_they_are_now(trip, maps, monkeypatch, seen, by):  # noqa: F811
+    """GPS too poor since, or the phone not heard from (``by`` still "gps"): no distance and no direction."""
+    on_foot(trip, maps, writes(*ALL))
+    place(trip, 1, where=where(**seen))
+    if by == "maps":
+        place(trip, 1, by="maps")
+    with monkeypatch.context() as later:
+        now = time.time()
+        later.setattr(trip_route.time, "time", lambda: now + 60)
+        line = place_line(trip)
+    assert "their place on the route now isn't known" in line and "64 s ago" in line
+    assert "step 3 (Turn right onto Oak Ave [TURN_RIGHT]); they may have passed it since" in line
+    assert not any(words in line for words in (" m ", "ahead", "behind", "walking", "standing", "wrong way", "off the route"))
+    # Heard from again: where they are is known again.
+    place(trip, 1, where=where())
+    assert "40 m ahead of them" in place_line(trip)
 
 
 def test_poor_gps_leaves_the_last_good_place_said_to_be_old(trip, maps):  # noqa: F811

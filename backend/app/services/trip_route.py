@@ -45,6 +45,7 @@ GONE_SECONDS = 60  # no trip shown for longer: a later one is another trip (a sh
 WINDOW = 3  # how many of the route's coming steps a Maps step is looked for in
 AHEAD = 4  # steps shown to her: the one Maps is at and what follows, or the first ones
 LEAST_LETTERS = 3  # Maps' words shorter than this say too little to find a step by
+OLD_SECONDS = 30  # a place on the route older than this (some 40 m of walking) says nothing of where they are now
 FOLLOWED = ("walk",)  # the ways of going whose line the phone gets (the owner's order: walking first)
 MOVING = {"walk": "walking", "drive": "driving", "two_wheeler": "two-wheeler", "bicycle": "cycling",
           "transit": "transit"}
@@ -426,7 +427,7 @@ def for_phone(user_id: uuid.UUID) -> dict | None:
 def _step_line(steps: list[dict], i: int) -> str:
     step = steps[i]
     turn = f" [{step['turn']}]" if step["turn"] else ""
-    after = f", then {step['metres']} m" if step["metres"] else ""
+    after = f", then {step['metres']} m from there to the next" if step["metres"] else ""
     return f"{i + 1}. {step['words']}{turn}{after}"
 
 
@@ -479,12 +480,24 @@ def facts(trip: GuidedTrip, clock) -> list[str]:
 
 
 def _where(route: dict, to: dict, place: dict, clock) -> str | None:
-    """Where they are along the route and which way they go, by the phone's last word on it. None: it hasn't said."""
+    """Where they are along the route and which way they go, by the phone's last word on it; once that's old
+    (``OLD_SECONDS``: GPS too poor since, or the phone not heard from), only that it isn't known, and which turn was
+    next then. None: it hasn't said."""
     where, steps = place.get("where"), route["steps"]
     if where is None or not 0 <= where["step"] < len(steps):
         return None
     ago = max(0, round(time.time() - where["at"]))
-    when = f"At {clock(datetime.fromtimestamp(where['at'], timezone.utc))} ({ago} s ago"
+    on, metres = where["step"], where["to_turn_m"]
+    if on + 1 < len(steps):
+        ahead = steps[on + 1]
+        target = f"step {on + 2} ({ahead['main']}" + (f" [{ahead['turn']}])" if ahead["turn"] else ")")
+    else:
+        target = f"the destination ({to['name']})"
+    at = clock(datetime.fromtimestamp(where["at"], timezone.utc))
+    if ago > OLD_SECONDS:
+        return (f"their place on the route now isn't known: the last good GPS position from their phone is from {at}, {ago} s ago. "
+                f"What came next on the route then was {target}; they may have passed it since.")
+    when = f"At {at} ({ago} s ago"
     when += ("; its last good position, GPS is too poor since)" if place["by"] == "maps"
              else f"; good to about {where['accuracy_m']} m)")
     # By Maps' distance (GPS too poor) her lines go on whatever this says.
@@ -492,12 +505,6 @@ def _where(route: dict, to: dict, place: dict, clock) -> str | None:
     if not where["on_route"]:
         return (f"{when} their phone's GPS had them off the route, about {where['off_m']} m from its line. Which way "
                 "they go there isn't known." + (" None of your lines is said until they're back on it." if by_gps else ""))
-    on, metres = where["step"], where["to_turn_m"]
-    if on + 1 < len(steps):
-        ahead = steps[on + 1]
-        target = f"step {on + 2} ({ahead['main']}" + (f" [{ahead['turn']}])" if ahead["turn"] else ")")
-    else:
-        target = f"the destination ({to['name']})"
     made = f"; the turn of step {on + 1} was {where['since_turn_m']} m behind them" if on else ""
     late = " A stop or turning round shows in this only 20 s to a minute later."
     if where["going"] == "with":
