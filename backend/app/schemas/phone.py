@@ -89,6 +89,8 @@ class PhoneStateReport(BaseModel):
     # Live guidance: this phone app can say the lines she writes for a trip (services/guidance.py). Unreported (an
     # older app) = it can't, and she can't start guiding.
     says_lines: bool | None = None
+    # It can also place itself on Google's route by its own GPS and time her lines by that. Unreported = by Maps only.
+    follows_routes: bool | None = None
     observed_at: datetime | None = None
 
     def fields(self) -> dict:
@@ -204,11 +206,14 @@ class PhoneActionResultFrame(PhoneActionResult):
 class GuidanceLine(BaseModel):
     """One line she wrote for a trip (or Maps' own instruction, ``source`` "maps"). ``when``: "soon" waits for a pause,
     "now" cuts in, in ``cut_in_text``'s wording when someone is talking. ``step`` is null while it's for a step still to
-    come: it belongs to the one Maps words as ``step_text``. ``audio``: the wordings that can be fetched."""
+    come: it belongs to the one Maps words as ``step_text``. ``route_step``: it's for that step of ``route`` (from 0;
+    one past the last is the destination), timed by the phone's own place on it, not by Maps. ``audio``: the wordings
+    that can be fetched."""
 
     id: uuid.UUID
     step: int | None
     step_text: str
+    route_step: int | None = None
     source: Literal["her", "maps"]
     when: Literal["soon", "now"]
     distance_m: int
@@ -243,6 +248,9 @@ class GuidanceTrip(BaseModel):
     # Which of the steps in a row in those same words it is (``NavigationState.step_repeat``): lines with a ``step``
     # belong to that one only.
     step_repeat: int = 0
+    # What her lines go by now: the phone's place on ``route``, or the distance Maps shows. "coming": the route is being
+    # read, and nothing is said meanwhile.
+    by: Literal["maps", "coming", "route"] = "maps"
     route: GuidanceRoute | None = None
     lines: list[GuidanceLine]
 
@@ -251,6 +259,18 @@ class GuidanceOut(BaseModel):
     """The trip she's guiding, whole (null: none, so nothing is said)."""
 
     trip: GuidanceTrip | None
+
+
+class GuidancePlace(BaseModel):
+    """Where the phone's own GPS puts them on the trip's route, by the route's steps, never a position: sent when the
+    step changes, and when it can't follow the route any more (``by`` "maps": lines go by what Maps shows) or can again.
+    ``step``: the one whose turn was made last (0: the way out)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    route: str = Field(min_length=1, max_length=32)
+    step: int = Field(ge=0, le=100)
+    by: Literal["gps", "maps"]
 
 
 class GuidanceOutcome(BaseModel):

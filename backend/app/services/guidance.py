@@ -7,6 +7,15 @@ itself (cuts in, in its own wording). The backend makes the audio at once in her
 ahead, follows Maps' distance, plays each line once and says what became of it. What to say and how early is hers: no
 navigation rule here or in her prompt.
 
+A trip goes by one of two things (``guided_by``, kept by ``_go_by``):
+
+- **Google's route**, on foot to a place she sent Maps to, on a phone that places itself on it by GPS
+  (services/trip_route.py). One evaluation writes the lines for the whole route when it arrives, each for a step by its
+  number, and the phone says them by its own measured distance. Maps' words are never said, and nothing Maps shows
+  starts anything. While the phone can't place itself (``GuidancePlace`` "maps") the same lines go by the Maps step
+  they fit (``_served_now``). ``coming``: that route is being read, so Maps' words wait.
+- **What Maps shows**, on every other trip: as follows.
+
 Code keeps the facts:
 
 - The step is the phone's own report (``phone_state``, read by the worker every second and on each report), never an
@@ -66,6 +75,10 @@ AUDIO_RETRY_SECONDS = 60  # audio claimed this long ago and not made (a worker d
 MAX_DISTANCE_M = 5000
 MAX_CHARS = 300
 
+ROUTE_TRIES = 5  # writing a route's lines is started this often at most
+ROUTE_WRITE_SECONDS = 180  # a whole route's lines
+ROUTE_AGAIN_SECONDS = (3, 10, 30, 60)  # after a run that failed: nothing else says those turns
+
 UNSAID = ("making", "ready", "failed")  # may still be said
 SETTLED = ("played", "cut", "dropped", "notified")  # the phone said what became of it
 REACHED = ("played", "cut", "notified")  # of those, the ones that reached them
@@ -104,6 +117,66 @@ def sync(db, trip: GuidedTrip, state: phone_state.PhoneState | None, now: dateti
     she should know of. The caller commits."""
     if state is None:
         return False  # unknown, never "no trip"
+    moved = _sync_step(db, trip, state, now)
+    if trip.status != "on":
+        return True
+    other = _go_by(db, trip, state, now)
+    if trip.guided_by != "maps":
+        return other  # another Maps step is nothing to the phone then
+    return _stand_in(db, trip) or moved or other
+
+
+def _go_by(db, trip: GuidedTrip, state: phone_state.PhoneState, now: datetime) -> bool:
+    """What the trip goes by now, and another route's lines in place of the last one's. True when that changed."""
+    try:
+        by, route_id = trip_route.way(trip.user_id, state, trip.started_at.timestamp())
+    except redis.RedisError:
+        return False
+    if by == "coming":
+        route_id = trip.route_id  # its lines wait: Maps may not have opened, and then it's still this one
+    if (by, route_id) == (trip.guided_by, trip.route_id):
+        return False
+    if route_id != trip.route_id:
+        for line in _lines(db, trip):
+            if line.route_id is not None and line.status in UNSAID:
+                line.status = "passed"
+        trip.route_id, trip.route_tries = route_id, 0
+        trip.route_write_at = now if route_id is not None else None
+    trip.guided_by = by
+    trip.revision += 1
+    note({"op": "by", "trip": str(trip.id), "by": by, "route": route_id is not None})
+    return True
+
+
+def _stand_in(db, trip: GuidedTrip) -> bool:
+    """Maps' own instruction as the line of the step it shows, until there's one of hers."""
+    if trip.step_text is None:
+        return False
+    lines = _lines(db, trip)
+    if any(r.source == "maps" and r.step_seq == trip.step_seq for r in lines):
+        return False
+    here = _route_step_here(trip)
+    if any(_is_route(r, trip, here) and r.moment == "now" and r.status in ("ready", *SETTLED) for r in lines):
+        return False  # hers for that turn is there, or it's said
+    db.add(GuidedTripLine(id=uuid.uuid4(), trip_id=trip.id, step_seq=trip.step_seq, step_text=trip.step_text,
+                          source="maps", moment="now", distance_m=BACKUP_M, words=trip.step_text))
+    trip.revision += 1
+    return True
+
+
+def _route_step_here(trip: GuidedTrip) -> int | None:
+    """The step of the route her lines are for that Maps' present step stands for."""
+    if trip.route_id is None or trip.step_text is None:
+        return None
+    return trip_route.here(trip.user_id, trip.route_id, trip.step_seq, trip.step_text)
+
+
+def _is_route(line: GuidedTripLine, trip: GuidedTrip, step: int | None) -> bool:
+    return step is not None and line.route_id == trip.route_id and line.route_step == step
+
+
+def _sync_step(db, trip: GuidedTrip, state: phone_state.PhoneState, now: datetime) -> bool:
+    """The step Maps shows, and the trip's end."""
     if state.reported_at is not None and now.timestamp() - state.reported_at > LOST_SECONDS:
         end(db, trip, "phone_lost", now)
         return True
@@ -156,7 +229,7 @@ def _leave(trip: GuidedTrip, at: datetime) -> None:
 def _found_step(trip: GuidedTrip, lines: list[GuidedTripLine]) -> int:
     """Lines written ahead for the step the trip is at now, in Maps' words, become that step's. One already said too:
     the phone sees a step before its report gets here. How many are still to be said."""
-    found = [r for r in lines if r.step_seq is None and r.status in (*UNSAID, *SETTLED)
+    found = [r for r in lines if r.step_seq is None and r.route_id is None and r.status in (*UNSAID, *SETTLED)
              and _same(r.step_text, trip.step_text)]
     for line in found:
         line.step_seq = trip.step_seq
@@ -174,11 +247,9 @@ def _new_step(db, trip: GuidedTrip, step: str, repeat: int, seen: datetime, *, n
     trip.write_at = seen + timedelta(seconds=HOLD_SECONDS)
     trip.revision += 1
     for line in lines:
-        if line.status in UNSAID and (line.step_seq is not None or new_route):
+        if line.status in UNSAID and line.route_id is None and (line.step_seq is not None or new_route):
             line.status = "passed"
     ahead = 0 if new_route else _found_step(trip, lines)
-    db.add(GuidedTripLine(id=uuid.uuid4(), trip_id=trip.id, step_seq=trip.step_seq, step_text=step, source="maps",
-                          moment="now", distance_m=BACKUP_M, words=step))
     note({"op": "step", "trip": str(trip.id), "step": trip.step_seq, "written_ahead": ahead, "new_route": new_route,
           "repeat": repeat, "seen_after_ms": round((_now() - at).total_seconds() * 1000)})
 
@@ -242,16 +313,63 @@ def sync_all() -> list[tuple[uuid.UUID, uuid.UUID]]:
 def claim_steps() -> list[tuple[uuid.UUID, int]]:
     """Trips at a step her line-writing hasn't been started for, each claimed once: ``(trip, step)``, and only once
     it has stayed (``write_at``): Maps flips through several as a trip starts. A run that fails isn't repeated
-    (Maps' own line stands in); the next step starts a new one."""
+    (Maps' own line stands in); the next step starts a new one. None on a trip that goes by its route, while that
+    route's lines are being written, or for a step whose turn already has one of those."""
     with SessionLocal() as db:
         trips = list(db.scalars(select(GuidedTrip).where(
-            GuidedTrip.status == "on", GuidedTrip.step_seq > GuidedTrip.written_seq,
+            GuidedTrip.status == "on", GuidedTrip.guided_by == "maps", GuidedTrip.route_write_at.is_(None),
+            GuidedTrip.step_seq > GuidedTrip.written_seq,
             GuidedTrip.write_at.is_(None) | (GuidedTrip.write_at <= _now()))
             .with_for_update(skip_locked=True)))
+        out = []
         for trip in trips:
             trip.written_seq = trip.step_seq
+            here = _route_step_here(trip)
+            if here is None or not any(_is_route(r, trip, here) and r.moment == "now"
+                                       and r.status in (*UNSAID, *SETTLED) for r in _lines(db, trip)):
+                out.append((trip.id, trip.step_seq))
         db.commit()
-        return [(trip.id, trip.step_seq) for trip in trips]
+        return out
+
+
+def claim_routes() -> list[tuple[uuid.UUID, str]]:
+    """Trips whose route has no lines yet, each claimed for one run: ``(trip, route)``. A run that never answers
+    (the worker went down) is started again after its time."""
+    now = _now()
+    with SessionLocal() as db:
+        trips = list(db.scalars(select(GuidedTrip).where(
+            GuidedTrip.status == "on", GuidedTrip.guided_by != "coming", GuidedTrip.route_id.is_not(None),
+            GuidedTrip.route_write_at <= now).with_for_update(skip_locked=True)))
+        out = []
+        for trip in trips:
+            if trip.route_tries >= ROUTE_TRIES:
+                trip.route_write_at = None
+                continue
+            trip.route_tries += 1
+            trip.route_write_at = now + timedelta(seconds=ROUTE_WRITE_SECONDS + 10)
+            out.append((trip.id, trip.route_id))
+        db.commit()
+        return out
+
+
+def route_written(trip_id: uuid.UUID, route_id: str, *, ok: bool) -> None:
+    """A run for a route's lines is over. Again soon when it failed, or left the route without a single line: nothing
+    else says those turns."""
+    with SessionLocal() as db:
+        trip = db.scalar(select(GuidedTrip).where(GuidedTrip.id == trip_id).with_for_update())
+        if trip is None or trip.status != "on" or trip.route_id != route_id:
+            return
+        done = ok and any(r.route_id == route_id for r in _lines(db, trip))
+        again = ROUTE_AGAIN_SECONDS[min(trip.route_tries, len(ROUTE_AGAIN_SECONDS)) - 1]
+        trip.route_write_at = (None if done or trip.route_tries >= ROUTE_TRIES
+                               else _now() + timedelta(seconds=again))
+        db.commit()
+
+
+def placed(user_id: uuid.UUID, *, route: str, step: int, by: str) -> None:
+    """Where on the route the phone is, by its own GPS. The worker looks at once when that changes what it goes by."""
+    if trip_route.placed(user_id, route=route, step=step, by=by):
+        wake()
 
 
 # --------------------------------------------------------------------------- #
@@ -284,7 +402,7 @@ def start(user_id: uuid.UUID, conversation_id: uuid.UUID, zone: str | None) -> s
         moved = sync(db, trip, state, _now())
         told = (trip.user_id, trip.id, trip.revision)
         step = _step_words(trip) if trip.step_text else None
-        ended = trip.status != "on"
+        ended, by = trip.status != "on", trip.guided_by
         db.commit()
     if moved:
         tell_phone(*told)
@@ -298,8 +416,12 @@ def start(user_id: uuid.UUID, conversation_id: uuid.UUID, zone: str | None) -> s
     if step is None:
         return ("On, but the phone reports no Maps trip yet: it begins with the trip's first step, and turns itself "
                 f"off if none starts in {WAITING_SECONDS // 60} min.")
-    return (f"On: you're guiding their trip, now at {step}. Its lines are being written beside this evaluation, and "
-            "again at every new step.")
+    on = f"On: you're guiding their trip, now at {step}. "
+    if by == "maps":
+        return on + "Its lines are being written beside this evaluation, and again at every new step."
+    return on + ("Google's directions for it are being read; its lines are written from those as soon as they're here, "
+                 "beside this evaluation, once for the whole way." if by == "coming" else
+                 "Its lines are being written beside this evaluation, once for the whole way.")
 
 
 def stop(user_id: uuid.UUID) -> str:
@@ -315,12 +437,8 @@ def stop(user_id: uuid.UUID) -> str:
     return "Off: nothing more is said on this trip, and Maps keeps running."
 
 
-def say_at(user_id: uuid.UUID, *, words: str, cutting_in: str | None, metres: int, moment: str,
-           step: str | None, seen: int | None) -> str:
-    """Keep one line of hers. ``seen``: the step she had in front of her; a line for "the current step" isn't kept
-    for another one. One heads-up and one turn line per step: a new one takes the place of hers still unsaid."""
-    words = " ".join((words or "").split())
-    cutting_in = " ".join((cutting_in or "").split()) or None
+def _wrong(words: str, cutting_in: str | None, metres: int, moment: str) -> str | None:
+    """What a line still needs, whatever it's for."""
     if not words:
         return "Not kept: give the words to say."
     if moment == "now" and cutting_in is None:
@@ -330,10 +448,78 @@ def say_at(user_id: uuid.UUID, *, words: str, cutting_in: str | None, metres: in
         return f"Not kept: at most {MAX_CHARS} characters, each wording."
     if not 0 <= metres <= MAX_DISTANCE_M:
         return f"Not kept: the distance is from 0 to {MAX_DISTANCE_M} metres."
+    return None
+
+
+def _settled_already(rows: list[GuidedTripLine], trip: GuidedTrip) -> str | None:
+    said = next((r for r in rows if r.status in SETTLED), None)
+    if said is None:
+        return None
+    whose = "Maps' own words" if said.source == "maps" else "your line"
+    return (f"Not kept: the {_MOMENT[said.moment]} for this step is already settled ({whose}: "
+            f"{_became(said, trip.zone)}).")
+
+
+def _replace(rows: list[GuidedTripLine]) -> str:
+    """Hers still unsaid give way to the one just kept."""
+    replaced = [r for r in rows if r.source == "her" and r.status in UNSAID]
+    for row in replaced:
+        row.status = "replaced"
+    return f" It takes the place of {', '.join(_ref(r) for r in replaced)}." if replaced else ""
+
+
+def say_on_route(user_id: uuid.UUID, *, words: str, cutting_in: str | None, metres: int, moment: str, step: int,
+                 route: str) -> str:
+    """Keep one line of hers for a step of Google's route, by its number in what she read (from 1; the destination
+    last). ``route``: the one she had in front of her. One heads-up and one turn line per step."""
+    words = " ".join((words or "").split())
+    cutting_in = " ".join((cutting_in or "").split()) or None
+    if (wrong := _wrong(words, cutting_in, metres, moment)) is not None:
+        return wrong
     with SessionLocal() as db:
         trip = active(db, user_id, lock=True)
         if trip is None:
             return "Not kept: you aren't guiding a trip any more."
+        known = trip_route.steps(user_id, route) if trip.route_id == route else None
+        if known is None:
+            return ("Not kept: the trip has other directions by now than the ones you had; its lines are written from "
+                    "those.")
+        names, on = known
+        if not 1 <= step <= len(names):
+            return f"Not kept: the directions under Now go from 1 to {len(names)} (the destination)."
+        if step - 1 < on:
+            return f"Not kept: step {step} is behind them (they're past the turn of step {on + 1})."
+        rows = [r for r in _lines(db, trip) if r.route_id == route and r.route_step == step - 1 and r.moment == moment]
+        if (said := _settled_already(rows, trip)) is not None:
+            return said
+        given_way = _replace(rows)
+        line = GuidedTripLine(id=uuid.uuid4(), trip_id=trip.id, route_id=route, route_step=step - 1,
+                              step_text=names[step - 1], source="her", moment=moment, distance_m=metres, words=words,
+                              cut_in_words=cutting_in)
+        db.add(line)
+        trip.revision += 1
+        db.commit()
+        kept = f"Kept {_ref(line)}: the {_MOMENT[moment]} for step {step}, {metres} m before it.{given_way}"
+    wake()  # its audio is made at once
+    return kept
+
+
+def say_at(user_id: uuid.UUID, *, words: str, cutting_in: str | None, metres: int, moment: str,
+           step: str | None, seen: int | None) -> str:
+    """Keep one line of hers on a trip that goes by what Maps shows. ``seen``: the step she had in front of her; a line
+    for "the current step" isn't kept for another one. One heads-up and one turn line per step: a new one takes the
+    place of hers still unsaid."""
+    words = " ".join((words or "").split())
+    cutting_in = " ".join((cutting_in or "").split()) or None
+    if (wrong := _wrong(words, cutting_in, metres, moment)) is not None:
+        return wrong
+    with SessionLocal() as db:
+        trip = active(db, user_id, lock=True)
+        if trip is None:
+            return "Not kept: you aren't guiding a trip any more."
+        if trip.guided_by != "maps":
+            return ("Not kept: this trip goes by Google's directions now, step by step, not by what Maps shows; its "
+                    "lines are written from those as soon as they're here.")
         named = " ".join((step or "").split()) or None
         if named is None and trip.step_text is None:
             return "Not kept: no step has been reported yet; name the one it's for."
@@ -346,16 +532,13 @@ def say_at(user_id: uuid.UUID, *, words: str, cutting_in: str | None, metres: in
                     "step are being written.")
         here = named is None or _same(named, trip.step_text)
         seq = trip.step_seq if here else None
+        on_route = _route_step_here(trip) if here else None
         rows = [r for r in _lines(db, trip) if r.moment == moment
-                and (r.step_seq == seq if here else r.step_seq is None and _same(r.step_text, named))]
-        said = next((r for r in rows if r.status in SETTLED), None)
-        if said is not None:
-            whose = "Maps' own words" if said.source == "maps" else "your line"
-            return (f"Not kept: the {_MOMENT[moment]} for this step is already settled ({whose}: "
-                    f"{_became(said, trip.zone)}).")
-        replaced = [r for r in rows if r.source == "her" and r.status in UNSAID]
-        for row in replaced:
-            row.status = "replaced"
+                and (r.step_seq == seq or _is_route(r, trip, on_route) if here
+                     else r.step_seq is None and r.route_id is None and _same(r.step_text, named))]
+        if (said := _settled_already(rows, trip)) is not None:
+            return said
+        given_way = _replace(rows)
         line = GuidedTripLine(id=uuid.uuid4(), trip_id=trip.id, step_seq=seq,
                               step_text=trip.step_text if here else named, source="her", moment=moment,
                               distance_m=metres, words=words, cut_in_words=cutting_in)
@@ -364,8 +547,7 @@ def say_at(user_id: uuid.UUID, *, words: str, cutting_in: str | None, metres: in
         db.commit()
         kept = (f"Kept {_ref(line)}: the {_MOMENT[moment]}, {metres} m before "
                 + ("this step's point." if here else "that step's point, if Maps gives a step in those words."))
-        if replaced:
-            kept += f" It takes the place of {', '.join(_ref(r) for r in replaced)}."
+        kept += given_way
     wake()  # its audio is made at once
     return kept
 
@@ -440,31 +622,55 @@ def _shown(lines: list[GuidedTripLine]) -> list[GuidedTripLine]:
     return [r for r in lines if r.status != "replaced" and not (r.source == "maps" and r.status == "passed")]
 
 
-def describe(db, user_id: uuid.UUID, now: datetime) -> tuple[list[str], int | None]:
-    """The trip she's guiding, as lines for "Now"; and the step she sees there (None: not guiding). One that ended is
-    in her history (``records``). Every line is from a record."""
+def describe(db, user_id: uuid.UUID, now: datetime, *,
+             whole: bool = False) -> tuple[list[str], int | None, str | None]:
+    """The trip she's guiding, as lines for "Now"; the Maps step she sees there (None: not guiding); and the route whose
+    steps she can give lines for (None: she gives them for Maps' steps). ``whole``: every step of that route, for
+    writing its lines. One that ended is in her history (``records``). Every line is from a record."""
     trip = active(db, user_id)
     if trip is None:
-        return [], None
-    lines = _shown(_lines(db, trip))
-    zone = trip.zone
-    out = [f"THE TRIP YOU'RE GUIDING (since {_clock(trip.started_at, zone)})"]
+        return [], None, None
+    lines, zone = _shown(_lines(db, trip)), trip.zone
+
+    def clock(at: datetime) -> str:
+        return _clock(at, zone)
+
+    out = [f"THE TRIP YOU'RE GUIDING (since {clock(trip.started_at)})"]
+    of_route = [r for r in lines if trip.route_id is not None and r.route_id == trip.route_id]
+    steps = None
+    if trip.route_id is not None and trip.guided_by != "coming":
+        on_step: dict[int, list[str]] = {}
+        for r in of_route if whole else [r for r in of_route if r.status not in SETTLED]:
+            on_step.setdefault(r.route_step, []).append(_line_words(r, zone))
+        steps = trip_route.directions(trip, clock, on_step, {r.route_step for r in of_route if r.status in UNSAID},
+                                      whole=whole)
+    by_route = steps is not None and trip.guided_by == "route"
     if trip.step_text is None:
         out.append("- No Maps step reported yet.")
     else:
         left = f"; {trip.eta_text}" if trip.eta_text else ""
-        out.append(f"- Now at step {trip.step_seq}: {_step_words(trip)}, since {_clock(trip.step_at, zone)}{left}.")
-    out += trip_route.facts(trip, lambda at: _clock(at, zone))
+        at = "Maps shows" if by_route else f"Now at step {trip.step_seq}:"
+        out.append(f"- {at} {_step_words(trip)}, since {clock(trip.step_at)}{left}.")
+    out += steps if steps is not None else trip_route.facts(trip, clock)
     if trip.missing_since is not None:
-        out.append(f"- Maps has shown no trip since {_clock(trip.missing_since, zone)}.")
-    out += [f"  - {_line_words(r, zone)}" for r in lines if r.step_seq == trip.step_seq]
-    ahead = [r for r in lines if r.step_seq is None and r.status in UNSAID]
-    out += [f'  - For a later step, "{r.step_text}": {_line_words(r, zone)}' for r in ahead]
-    before = [r for r in lines if r.step_seq is not None and r.step_seq != trip.step_seq]
+        out.append(f"- Maps has shown no trip since {clock(trip.missing_since)}.")
+    by_maps = [r for r in lines if r.route_id is None]
+    if not by_route:
+        head = "- On the step Maps shows:" if steps is not None else None
+        here = [f"  - {_line_words(r, zone)}" for r in by_maps if r.step_seq == trip.step_seq]
+        out += [head, *here] if head and here else here
+        out += [f'  - For a later step, "{r.step_text}": {_line_words(r, zone)}'
+                for r in by_maps if r.step_seq is None and r.status in UNSAID]
+    # What became of the ones before: for writing a whole route, its own are beside their steps instead.
+    before = [r for r in lines if (r.route_id is not None and r.status in SETTLED and not whole)
+              or (r.step_seq is not None and (by_route or r.step_seq != trip.step_seq)
+                  and not (by_route and r.status in UNSAID))]
+    before.sort(key=lambda r: r.settled_at or r.created_at)
     if before:
         out.append("- Earlier on it:")
-        out += [f'  - Step {r.step_seq}, "{r.step_text}": {_line_words(r, zone)}' for r in before[-4:]]
-    return out, trip.step_seq
+        out += [f'  - {"" if r.step_seq is None else f"Step {r.step_seq}, "}"{r.step_text}": {_line_words(r, zone)}'
+                for r in before[-4:]]
+    return out, trip.step_seq, trip.route_id if steps is not None and (whole or by_route) else None
 
 
 def _reached(db, trips: list[GuidedTrip]) -> dict[uuid.UUID, list[GuidedTripLine]]:
@@ -560,13 +766,27 @@ def _show(user_id: uuid.UUID, trip_id: uuid.UUID) -> None:
 # The phone's side
 # --------------------------------------------------------------------------- #
 
-def _serve(lines: list[GuidedTripLine]) -> list[GuidedTripLine]:
+def _served_now(trip: GuidedTrip, lines: list[GuidedTripLine]) -> tuple[list[GuidedTripLine], int | None]:
+    """The lines of what the trip goes by now; and, by Maps, the step of the route its present one stands for: her
+    lines for that one are that Maps step's."""
+    if trip.guided_by == "coming":
+        return [], None
+    if trip.guided_by == "route":
+        return [r for r in lines if r.route_id == trip.route_id], None
+    here = _route_step_here(trip)
+    return [r for r in lines if r.route_id is None or _is_route(r, trip, here)], here
+
+
+def _serve(trip: GuidedTrip, lines: list[GuidedTripLine], here: int | None) -> list[GuidedTripLine]:
     """At most one line per step and moment: hers once its audio is there, Maps' until then; words without audio only
     when neither has any (the phone can still show them). None once the phone settled one."""
     groups: dict[tuple, list[GuidedTripLine]] = {}
     for line in lines:
-        key = (line.step_seq, "" if line.step_seq is not None else line.step_text.casefold(), line.moment)
-        groups.setdefault(key, []).append(line)
+        if line.route_id is not None:
+            step = trip.step_seq if here is not None else f"route {line.route_step}"
+        else:
+            step = line.step_seq if line.step_seq is not None else line.step_text.casefold()
+        groups.setdefault((step, line.moment), []).append(line)
     out = []
     for rows in groups.values():
         if any(r.status in SETTLED for r in rows):
@@ -583,13 +803,22 @@ def for_phone(user_id: uuid.UUID) -> dict:
         trip = active(db, user_id)
         if trip is None:
             return {"trip": None}
+        lines, here = _served_now(trip, _lines(db, trip))
+
+        def step_of(line: GuidedTripLine) -> dict:
+            if line.route_id is None:
+                return {"step": line.step_seq, "step_text": line.step_text, "route_step": None}
+            if here is not None:
+                return {"step": trip.step_seq, "step_text": trip.step_text, "route_step": None}
+            return {"step": None, "step_text": line.step_text, "route_step": line.route_step}
+
         return {"trip": {
             "id": trip.id, "revision": trip.revision, "step": trip.step_seq, "step_text": trip.step_text,
-            "step_repeat": trip.step_repeat, "route": trip_route.for_phone(user_id), "lines": [{
-                "id": r.id, "step": r.step_seq, "step_text": r.step_text, "source": r.source, "when": r.moment,
+            "step_repeat": trip.step_repeat, "by": trip.guided_by, "route": trip_route.for_phone(user_id), "lines": [{
+                "id": r.id, **step_of(r), "source": r.source, "when": r.moment,
                 "distance_m": r.distance_m, "text": r.words, "cut_in_text": r.cut_in_words,
                 "audio": [v for v in VERSIONS if v in (r.audio or {})], "sample_rate": r.sample_rate,
-            } for r in _serve(_lines(db, trip))]}}
+            } for r in _serve(trip, lines, here)]}}
 
 
 def _trip_of(db, line_id: uuid.UUID) -> GuidedTrip | None:
@@ -620,7 +849,7 @@ def settle(user_id: uuid.UUID, line_id: uuid.UUID, *, status: str, version: str 
             ChatJob.conversation_id == trip.conversation_id, ChatJob.status == "processing",
             ChatJob.user_message_id.is_not(None), ChatJob.lease_expires_at > now).limit(1)) is not None
         note({"op": "outcome", "trip": str(trip.id), "step": line.step_seq, "source": line.source,
-              "when": line.moment, "status": status, "version": line.version, "cut_in_on": cut_in_on,
+              "when": line.moment, "status": status, "by": trip.guided_by, "route_step": line.route_step, "version": line.version, "cut_in_on": cut_in_on,
               "planned_m": line.distance_m, "at_m": distance_m, "during_reply": replying,
               "after_step_ms": round((line.settled_at - trip.step_at).total_seconds() * 1000)
               if trip.step_at is not None and line.step_seq == trip.step_seq else None})
@@ -655,18 +884,23 @@ def audio(user_id: uuid.UUID, line_id: uuid.UUID, version: str) -> tuple[bytes, 
 # Their audio (made by workers/guidance.py)
 # --------------------------------------------------------------------------- #
 
-def claim_audio() -> list[tuple[uuid.UUID, dict[str, str]]]:
-    """Lines whose audio is to be made now, each with its wordings."""
+def claim_audio(most: int = 20) -> list[tuple[uuid.UUID, dict[str, str]]]:
+    """Lines whose audio is to be made now, each with its wordings: the step Maps shows first, then along the route,
+    as a whole route's come at once. One for a route's step that couldn't be made is tried again: nothing else says
+    that turn."""
     now = _now()
+    before = now - timedelta(seconds=AUDIO_RETRY_SECONDS)
     with SessionLocal() as db:
         rows = list(db.scalars(select(GuidedTripLine).where(
-            GuidedTripLine.status == "making",
-            GuidedTripLine.claimed_at.is_(None)
-            | (GuidedTripLine.claimed_at < now - timedelta(seconds=AUDIO_RETRY_SECONDS)))
-            .order_by(GuidedTripLine.created_at).with_for_update(skip_locked=True).limit(20)))
+            (GuidedTripLine.status == "making") & (GuidedTripLine.claimed_at.is_(None)
+                                                   | (GuidedTripLine.claimed_at < before))
+            | (GuidedTripLine.status == "failed") & GuidedTripLine.route_id.is_not(None)
+            & (GuidedTripLine.claimed_at < before))
+            .order_by(GuidedTripLine.route_step.asc().nulls_first(), GuidedTripLine.created_at)
+            .with_for_update(skip_locked=True).limit(max(most, 0))))
         out = []
         for row in rows:
-            row.claimed_at = now
+            row.status, row.claimed_at = "making", now
             out.append((row.id, {"plain": row.words, **({"cut_in": row.cut_in_words} if row.cut_in_words else {})}))
         db.commit()
         return out

@@ -18,7 +18,8 @@ from app.core.limiter import limiter
 from app.db.models import PhoneDevice, User
 from app.db.session import get_db
 from app.schemas.phone import (
-    DeviceOut, DeviceRegister, DeviceUpdate, GuidanceOut, GuidanceOutcome, PhoneActionResult, PhoneActionResultFrame, PhoneNotificationsFrame,
+    DeviceOut, DeviceRegister, DeviceUpdate, GuidanceOut, GuidanceOutcome, GuidancePlace, PhoneActionResult,
+    PhoneActionResultFrame, PhoneNotificationsFrame,
     PhoneNotificationsOut, PhoneNotificationsReport, PhonePlaceOut, PhoneStateOut, PhoneStateReport,
 )
 from app.services import auth as auth_service
@@ -139,6 +140,12 @@ def get_guidance(session: PhoneSession = Depends(phone_session)) -> dict:
     """The trip she's guiding and the lines to say on it (services/guidance.py). Read again on every ``guidance``
     frame or push, on connecting, and when Maps shows a new step."""
     return guidance.for_phone(session.user.id)
+
+
+@router.put("/guidance/place", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(validate_origin)])
+def put_guidance_place(payload: GuidancePlace, session: PhoneSession = Depends(phone_session)) -> None:
+    """Which step of the route they're on, by the phone's own GPS, or that it can't tell (never a position)."""
+    guidance.placed(session.user.id, route=payload.route, step=payload.step, by=payload.by)
 
 
 @router.get("/guidance/lines/{line_id}/audio/{version}", response_class=Response)

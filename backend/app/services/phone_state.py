@@ -30,7 +30,8 @@ from app.services import presence
 log = logging.getLogger(__name__)
 
 FIELDS = ("screen", "locked", "battery", "charging", "headphones", "network", "wifi_name", "dnd", "ringer",
-          "motion", "place", "media", "navigation", "messages_on", "control_on", "says_lines")
+          "motion", "place", "media", "navigation", "messages_on", "control_on", "says_lines",
+          "follows_routes")
 USERS_KEY = "phone_state:users"
 MIND_WAKEUPS = "macrovision:mind:wakeups"  # the mind worker's queue (workers/runner.py): a change ticks at once
 WRITE_TRIES = 5  # a report's compare-and-write, retried when another report changed the hash under it

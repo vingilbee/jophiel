@@ -317,7 +317,7 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         model = context.model_override or settings.mind_model
         context.mind.model = model or settings.chat_model
         lines = build_guidance_tools(context.user_id, context.conversation_id, zone=context.zone,
-                                     step=context.mind.trip_step or 0)
+                                     step=context.mind.trip_step or 0, route=context.mind.trip_route)
         for one in lines:
             one.description = name_people(one.description, context.user_name)
         yield build_agent(lines, model=model, reasoning=settings.wake_mind_reasoning_effort), []
@@ -401,7 +401,8 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         # Guiding their Maps trip (services/guidance.py): the owner's reply turns and her come-backs about their own
         # request; listed on her other wakes, as read_person is.
         trip_tools = build_guidance_tools(context.user_id, context.conversation_id, zone=context.zone,
-                                          step=getattr(context.mind, "trip_step", None))
+                                          step=getattr(context.mind, "trip_step", None),
+                                          route=getattr(context.mind, "trip_route", None))
         direct_tools.extend(trip_tools)
         if not phone_reply and not owner_wake:
             shown_only.update(t.name for t in trip_tools)

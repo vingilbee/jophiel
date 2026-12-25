@@ -446,6 +446,17 @@ destination); the phone is told when one was read. Phone: `RouteTracker.kt` has 
 and Maps shows the trip, `RouteFollow.kt` (pure) places each position on the line: step, metres to its turn, metres off it,
 going with / against / stopped or not known. Only the phone knows the place; so far it goes to a log on the phone alone
 (Developer screen, "Keep a GPS log", off by default). No migration.
+Guidance by GPS, step 2: her lines by the route (2026-12-24): migration `d8e3b5f1a7c4` (`guided_trips.guided_by` /
+`route_id` / `route_tries` / `route_write_at`, `guided_trip_lines.route_id` / `route_step`). On a walk to a place she sent
+Maps to, one evaluation writes the lines for all of the route's steps as soon as it's read (`guidance.claim_routes`,
+`say_at` by step number, the last number the destination), and the phone says each by its own measured distance to that turn.
+`trip_route.way` says what a trip goes by: `route`, `maps` (no known destination, no route, a drive, an app without
+`follows_routes`, or GPS too poor), or `coming` (the route is being read: nothing of Maps' is said, 30 s at most). By the
+route, Maps' words are never said, its steps start no writing, and they don't make a new route be read. The phone reports
+`PUT /api/phone/guidance/place` (route, step, `by` gps / maps), never a position; at `maps` the line she wrote for the route's
+step is served for the Maps step that fits it. "Rerouting..." is never said on any trip: Maps' words are said only for a
+step it gave a distance for (all 7 logged ones had none), no word matching. Off the route or walking back: nothing is said
+until step 4. The backend must be updated before the phone app: an older one refuses `follows_routes`.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -689,7 +700,8 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   promise_conditions.py: a promise's condition met wakes her once (never her own change);
                        #   guidance.py: a Maps trip she guides, its lines written and made ahead (worker `guidance`);
                        #   trip_route.py: that trip's destination and Google's directions for it, as facts, and on
-                       #   foot the route's line for the phone to follow by GPS;
+                       #   foot the route's line for the phone to follow by GPS, and which of the two (route or
+                        #   Maps) a trip goes by;
                        #   phone_look.py: her come-backs to the phone (her own looks, which wakes get her hands);
                        #   strategy.py: her plans (plan_ahead's model call, the sitting's plan) and her strategy review;
                        #   coordinator.py: background thinking she started and the durable wake events that bring her

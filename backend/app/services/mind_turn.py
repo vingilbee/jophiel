@@ -87,6 +87,7 @@ class Evaluation:
     asking: list[uuid.UUID] = field(default_factory=list)  # questions of hers she asks in what she says now
     ended: str | None = None  # she marked that a talk ended (talk_ended): "over" or "new_subject"
     trip_step: int | None = None  # the step of a trip she's guiding, as "Now" shows it (services/guidance.py)
+    trip_route: str | None = None  # that trip's route, when her lines are for its steps
     not_kept: dict[uuid.UUID, str] = field(default_factory=dict)  # candidates her delivered words didn't carry out
 
     # --- what the prompt reads -------------------------------------------------------------- #
@@ -399,7 +400,8 @@ def _guiding(db, ev: Evaluation, now: datetime) -> list[str]:
         return []
     try:
         with db.begin_nested():
-            lines, ev.trip_step = guidance.describe(db, ev.user_id, now)
+            lines, ev.trip_step, ev.trip_route = guidance.describe(
+                db, ev.user_id, now, whole=ev.reason == GUIDANCE and ev.trip_route is not None)
         return lines
     except Exception:  # noqa: BLE001 - unknown is left out, never guessed
         logger.exception("mind_turn: reading the trip she's guiding failed")
@@ -639,15 +641,15 @@ def prepare_wake(*, job: ChatJob, info: dict[str, Any], user_name: str | None = 
 
 
 def prepare_guidance(*, user_id: uuid.UUID, conversation_id: uuid.UUID, turn_id: uuid.UUID, zone: str | None,
-                     user_name: str | None) -> Evaluation:
-    """A new step of a trip she's guiding wakes her to write its lines, beside any reply under way. Memory isn't
-    searched for it (she's told so): its lines have a moment to meet. Blocking."""
+                     user_name: str | None, route: str | None = None) -> Evaluation:
+    """A trip she's guiding wakes her to write its lines, beside any reply under way: for a new step, or for a whole
+    ``route``. Memory isn't searched for it (she's told so): its lines have a moment to meet. Blocking."""
     with SessionLocal() as db:
         latest = db.scalar(select(ChatMessage.id).where(
             ChatMessage.conversation_id == conversation_id, ChatMessage.role == "user")
             .order_by(ChatMessage.conversation_sequence.desc()).limit(1))
     ev = Evaluation(user_id=user_id, conversation_id=conversation_id, request_id=turn_id, reason=GUIDANCE,
-                    trigger_message_id=latest, zone=zone, user_name=user_name)
+                    trigger_message_id=latest, zone=zone, user_name=user_name, trip_route=route)
     _capture(ev, None)
     return ev
 
