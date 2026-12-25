@@ -48,6 +48,9 @@ WINDOW = 3  # how many of the route's coming steps a Maps step is looked for in
 AHEAD = 4  # steps shown to her: the one Maps is at and what follows, or the first ones
 LEAST_LETTERS = 3  # Maps' words shorter than this say too little to find a step by
 OLD_SECONDS = 30  # a place on the route older than this (some 40 m of walking) says nothing of where they are now
+ROUGH_M = 50  # a position that may be further out than this could begin the route on another street
+ROUGH_WAIT_SECONDS = 12  # a better one is asked for this long; then the best there was is used all the same
+ROUGH_PAUSE_SECONDS = 1.5
 AGAIN_SECONDS = (5, 10, 20, 40)  # another route that couldn't be read is tried again after this long, while they're off it
 FOLLOWED = ("walk",)  # the ways of going whose line the phone gets (the owner's order: walking first)
 MOVING = {"walk": "walking", "drive": "driving", "two_wheeler": "two-wheeler", "bicycle": "cycling",
@@ -393,6 +396,24 @@ def _keep(trip_id: uuid.UUID) -> bool:
     return True
 
 
+def _position(user_id: uuid.UUID, conversation_id: uuid.UUID):
+    """Where they stand, for a route to begin at. The first position after a pause can be 100 m out, with a good one
+    seconds behind it (a real walk, 2026-12-25): a rough one is asked for again."""
+    from app.services import phone_actions
+
+    until = time.monotonic() + ROUGH_WAIT_SECONDS
+    best = None
+    while True:
+        here = phone_actions.act(user_id, conversation_id, "get_position", {}, quiet=True)
+        if here.point is None:
+            return best or here
+        if best is None or (here.accuracy_m or 0) <= (best.accuracy_m or 0):
+            best = here
+        if (best.accuracy_m or 0) <= ROUGH_M or time.monotonic() + ROUGH_PAUSE_SECONDS >= until:
+            return best
+        time.sleep(ROUGH_PAUSE_SECONDS)
+
+
 def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, seq: int, to: dict,
           left: dict | None = None) -> dict:
     """``left``: they left the route before this one, and how."""
@@ -401,7 +422,7 @@ def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, se
     began = time.time()
     read = {"id": uuid.uuid4().hex, "to_at": to["at"], "read_at": began, "step": seq, "steps": [], "at": {}, "why": None, "way_out": None,
             "metres": None, "seconds": None, "left": left}
-    here = phone_actions.act(user_id, conversation_id, "get_position", {}, quiet=True)
+    here = _position(user_id, conversation_id)
     placed_at = time.time()
     if here.point is None:
         read["why"] = here.text
@@ -429,6 +450,7 @@ def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, se
             read["why"] = "Google gave no route with steps from there"
     guidance.note({"op": "route", "trip": str(trip_id), "step": seq, "ok": bool(read["steps"]),
                    "left": left and left["why"], "steps": len(read["steps"]), "position_ms": round((placed_at - began) * 1000),
+                   "accuracy_m": here.accuracy_m and round(here.accuracy_m),
                    "route_ms": round((time.time() - placed_at) * 1000)})
     return read
 

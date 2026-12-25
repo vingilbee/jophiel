@@ -472,6 +472,16 @@ read leaves the old one and is tried again (`AGAIN_SECONDS`) while they're off i
 told how they left the one before (`left_before`), and the new way out's line is what tells them: said at once, whichever way
 they walk, cutting in like a turn. The phone begins the new route with its last 30 s of positions (`RouteWalk`, memory
 only), so which way they go is known at once. The backend before the phone app here too. No migration.
+After the first real walks (2026-12-25): (1) phone: a sound that paused her before her reply's first audio left the player
+paused, so whole replies went unheard; the hold always resumes it now. (2) Far from the route isn't poor GPS: the phone's
+trust goes by the position's own error there (`RouteTrust.sure`), so they've left it and another route is read; walking
+well beside the line (a square) is placed too. (3) `get_position` waits up to 6 s for a position within 20 m
+(`Position.kt`), and its `accuracy_m` is on `Outcome`: a route isn't begun from one worse than `trip_route.ROUGH_M` (50)
+while a better one may come (12 s). (4) A user's message stops a check she scheduled too (`chat.stop_own_wakes`; not a
+result that's waited for, nor a follow-up with someone on the phone), and it comes due again a minute later, 6 times at
+most (`coordinator.rearm_wake`); a model call of her own loop silent for `agent.STALL_SECONDS` (45) is given up, tried once
+more if nothing had come. (5) On a call a due line waits up to 8 s for its audio instead of being shown. No migration;
+restart the workers.
 Voice while she guides a trip runs on `mind_model` (terra), without thinking first (`app/ai/chat.voice_model`, the
 owner's choice, 2026-12-24); all other voice stays on `voice_chat_model` (luna).
 

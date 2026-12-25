@@ -727,7 +727,7 @@ def test_she_thinks_once_her_hands_are_on_the_screen(monkeypatch):
 
     calls: list[str | None] = []
 
-    def chat_model(model=None, reasoning=None, max_tokens=None):
+    def chat_model(model=None, reasoning=None, max_tokens=None, stall_seconds=None):
         replies = iter([AIMessage("done")] if reasoning else
                        [AIMessage("", tool_calls=[{"name": "read_phone_screen", "args": {}, "id": "c1"}])])
         fake = Fake(messages=replies, effort=reasoning)
@@ -757,7 +757,7 @@ def test_her_hands_run_on_their_own_model_and_talking_does_not(monkeypatch):
         def bind_tools(self, tools, **kwargs):
             return self
 
-    def chat_model(model=None, reasoning=None, max_tokens=None):
+    def chat_model(model=None, reasoning=None, max_tokens=None, stall_seconds=None):
         built.append((model, reasoning))
         return Fake(messages=iter([]))
 

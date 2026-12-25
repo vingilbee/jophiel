@@ -823,27 +823,34 @@ def _keep(ev: Evaluation, *, outcome: str, spoke: bool, assistant_message_id: uu
             if meant:  # questions she meant to ask in words that never went out: still unasked, eligible again
                 memory_manager.not_asked(db, ev.user_id, item_ids=meant)
             if delivery in ("failed", "cancelled", "partial"):
-                _retry_promise(db, ev, delivery)
+                _retry_wake(db, ev, delivery)
         db.commit()
 
 
 RETRIES = {"failed": (60, 300, 900), "cancelled": (60,), "partial": (60,)}
 
 
-def _retry_promise(db, ev: Evaluation, delivery: str) -> None:
-    """A due wake for a promise of hers whose words didn't reach them (an error, their message arriving while she
-    worded it, words cut off): its only wake isn't used up. The same intention comes due again shortly, a bounded
-    number of times, as a revision of its chain (``coordinator.rearm_promise``). Once per evaluation (the caller
-    holds its first record); never when she moved, dropped or kept it. A reply to their message that keeps it
-    closes the promise, and with it this wake."""
+def _retry_wake(db, ev: Evaluation, delivery: str) -> None:
+    """A due wake of hers that didn't get done (an error, their message arriving meanwhile, words cut off) isn't used
+    up. The same intention comes due again shortly, a bounded number of times, as a revision of its chain
+    (``coordinator.rearm_promise`` / ``rearm_wake``). Once per evaluation (the caller holds its first record); never
+    when she moved, dropped or kept it. A reply to their message that keeps a promise closes it, and with it this wake.
+    One without a promise is done once any of her words reached them, or when she set herself another; a follow-up with
+    someone on the phone has its own way back."""
     info = ev.wake or {}
     inp = info.get("input") or {}
-    if info.get("kind") != "wake" or not inp.get("item") or ev.deferred or ev.dropped:
+    if info.get("kind") != "wake" or ev.deferred or ev.dropped:
         return
     tries = sum(1 for r in inp.get("revisions") or [] if r.get("retry"))
     delays = RETRIES[delivery]
-    coordinator.rearm_promise(db, ev.user_id, uuid.UUID(inp["item"]), delay_seconds=delays[min(tries, len(delays) - 1)],
-                              reason=f"the attempt to keep it wasn't delivered ({delivery})")
+    delay = delays[min(tries, len(delays) - 1)]
+    if inp.get("item"):
+        coordinator.rearm_promise(db, ev.user_id, uuid.UUID(inp["item"]), delay_seconds=delay,
+                                  reason=f"the attempt to keep it wasn't delivered ({delivery})")
+    elif delivery != "partial" and not ev.scheduled and not inp.get("phone_follow_up"):
+        coordinator.rearm_wake(db, uuid.UUID(info["work_id"]), delay_seconds=delay,
+                               reason="they wrote while you were at it" if delivery == "cancelled"
+                               else "it failed before you were done")
 
 
 def _record(ev: Evaluation, *, outcome: str, reply: str, assistant_message_id: uuid.UUID | None,

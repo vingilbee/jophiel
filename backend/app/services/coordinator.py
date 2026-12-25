@@ -710,7 +710,7 @@ def promise_wake(db, ev, entry, *, reason: str | None = None, phone_follow_up: d
         third_party=ev.third_party, phone_follow_up=phone_follow_up)
 
 
-MAX_REARMS = 6  # how often a promise's wake comes back after attempts that weren't delivered: then it waits for her
+MAX_REARMS = 6  # how often a wake comes back after attempts that were cut off or failed: then it waits for her
 
 
 def rearm_promise(db, user_id: uuid.UUID, item_id: uuid.UUID, *, delay_seconds: float,
@@ -729,19 +729,9 @@ def rearm_promise(db, user_id: uuid.UUID, item_id: uuid.UUID, *, delay_seconds: 
         CoordinatorWork.user_id == user_id, CoordinatorWork.kind == "wake",
         CoordinatorWork.input["item"].astext == str(item_id)).order_by(CoordinatorWork.created_at.desc())
         .limit(1).with_for_update())
-    if last is None:
+    row = _again(db, last, about=entry.text, delay_seconds=delay_seconds, reason=reason) if last is not None else None
+    if row is None:
         return None
-    rearms = sum(1 for r in (last.input or {}).get("revisions") or [] if r.get("retry"))
-    if rearms >= MAX_REARMS:
-        return None
-    inp = last.input or {}
-    row = schedule_wake(db, user_id=user_id, conversation_id=last.conversation_id, about=inp.get("about") or entry.text,
-                        due_at=_now() + timedelta(seconds=delay_seconds), zone=inp.get("zone"),
-                        channel=inp.get("channel") or "web", moves=last,
-                        reason=f"{reason} (again {rearms + 1} of {MAX_REARMS})")
-    revisions = list(row.input["revisions"])
-    revisions[-1] = {**revisions[-1], "retry": True}
-    row.input = {**row.input, "revisions": revisions}
     entry.due_at = row.next_attempt_at  # the promise's time is its wake's time
     return row
 
@@ -751,6 +741,32 @@ def promise_wake_of(db, user_id: uuid.UUID, item_id: uuid.UUID) -> CoordinatorWo
     return db.scalar(select(CoordinatorWork).where(
         CoordinatorWork.user_id == user_id, CoordinatorWork.kind == "wake", CoordinatorWork.status.in_(ACTIVE),
         CoordinatorWork.input["item"].astext == str(item_id)).order_by(CoordinatorWork.created_at.desc()).limit(1))
+
+
+def rearm_wake(db, work_id: uuid.UUID, *, delay_seconds: float, reason: str) -> CoordinatorWork | None:
+    """A wake of hers without a promise that was cut off or failed before she was done with it comes due again after
+    ``delay_seconds``, as ``rearm_promise`` does for a promise's: bounded, and nothing when it was moved already. The
+    caller commits."""
+    last = db.get(CoordinatorWork, work_id, with_for_update=True)
+    if last is None or last.kind != "wake" or (last.result or {}).get("moved_to"):
+        return None
+    return _again(db, last, about="", delay_seconds=delay_seconds, reason=reason)
+
+
+def _again(db, last: CoordinatorWork, *, about: str, delay_seconds: float, reason: str) -> CoordinatorWork | None:
+    """``last`` once more, as a revision of its chain. None after ``MAX_REARMS`` of them."""
+    inp = last.input or {}
+    rearms = sum(1 for r in inp.get("revisions") or [] if r.get("retry"))
+    if rearms >= MAX_REARMS:
+        return None
+    row = schedule_wake(db, user_id=last.user_id, conversation_id=last.conversation_id, about=inp.get("about") or about,
+                        due_at=_now() + timedelta(seconds=delay_seconds), zone=inp.get("zone"),
+                        channel=inp.get("channel") or "web", moves=last,
+                        reason=f"{reason} (again {rearms + 1} of {MAX_REARMS})")
+    revisions = list(row.input["revisions"])
+    revisions[-1] = {**revisions[-1], "retry": True}
+    row.input = {**row.input, "revisions": revisions}
+    return row
 
 
 def awaiting(db, work: CoordinatorWork) -> list:

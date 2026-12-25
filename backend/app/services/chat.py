@@ -649,10 +649,12 @@ def claim_next_job(db: Session, *, lease_seconds: int, messages_only: bool = Fal
 
 
 def stop_own_wakes(db: Session, conversation_id: uuid.UUID) -> int:
-    """A user message arrived: a wake her background mind raised on its own (a thought, a proposal) that is being
-    evaluated in this conversation stops, so the message is answered next instead of after it. Seen live
-    2026-11-24 in a game: "follow me" waited 11 s and another message 14 s behind thought wakes. A wake she
-    scheduled, a result she waits for, or a promise's follow-through runs on. Returns how many were stopped."""
+    """A user message arrived: a wake being evaluated in this conversation stops, so the message is answered next
+    instead of after it. Seen live 2026-11-24 in a game ("follow me" waited 14 s behind thought wakes) and on a walk
+    2026-12-25 (three messages waited 4 minutes behind a check she had scheduled, and were lost). One her background
+    mind raised on its own is over; one she scheduled comes due again shortly (``mind_turn._retry_wake``). What runs on:
+    a result they or a promise wait for, and a follow-up with someone else on the phone, whose reply may be going out.
+    Returns how many were stopped."""
     from app.db.models import CoordinatorWork
     from app.workers import chat as chat_worker
 
@@ -665,7 +667,9 @@ def stop_own_wakes(db: Session, conversation_id: uuid.UUID) -> int:
             work = db.get(CoordinatorWork, uuid.UUID(job.payload.get("work_id", "")))
         except ValueError:
             continue
-        if work is None or not (work.input or {}).get("autonomous"):
+        inp = (work.input or {}) if work is not None else {}
+        scheduled = work is not None and work.kind == "wake" and not inp.get("phone_follow_up")
+        if not (inp.get("autonomous") or scheduled):
             continue
         from app.services import coordinator
         if coordinator.awaiting(db, work):

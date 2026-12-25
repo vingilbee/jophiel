@@ -826,3 +826,70 @@ def test_a_refused_tool_call_is_kept_with_what_she_asked():
         {"index": 0, "id": None, "name": None, "args": '"phone": "Sam"}'}]), step)
     assert calls.of("c1") == {"what": "x", "phone": "Sam"} and calls.of("nope") is None
     assert refused("Not done: there's no notification Sam") and refused("Failed: timeout") and not refused("Done.")
+
+
+# --------------------------------------------------------------------------- #
+# A check of hers cut off by their message
+# --------------------------------------------------------------------------- #
+
+
+def _scheduled_check(env, monkeypatch, script, *, times=1):
+    """A wake she set comes due and runs ``script``; ``times``: again each time it comes back."""
+    with env.db() as db:
+        coordinator.schedule_wake(db, user_id=env.user.id, conversation_id=env.conversation.id,
+                                  about="how the walk is going", due_at=datetime.now(timezone.utc))
+        db.commit()
+    for _ in range(times):
+        with env.db() as db:
+            for row in db.scalars(select(CoordinatorWork).where(CoordinatorWork.status == "queued")):
+                row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+        drain(env)
+        env.scripts.append(script)
+        run_job(env)
+    with env.db() as db:
+        return list(db.scalars(select(CoordinatorWork).where(CoordinatorWork.kind == "wake")
+                               .order_by(CoordinatorWork.created_at)))
+
+
+def _cut_off(monkeypatch):
+    cut = []
+    monkeypatch.setattr(chat_worker, "_cancelled", lambda turn_id: bool(cut))
+
+    async def script(use, context):
+        cut.append(True)
+        await asyncio.sleep(5)  # stuck: she's stopped, not waited for
+        return "never said"
+
+    return cut, script
+
+
+def test_a_check_their_message_cut_off_comes_due_again(env, monkeypatch):
+    cut, script = _cut_off(monkeypatch)
+    before = datetime.now(timezone.utc)
+    first, again = _scheduled_check(env, monkeypatch, script)
+    assert again.status == "queued" and again.input["about"] == "how the walk is going"
+    assert again.input["chain"] == first.input["chain"]
+    assert 50 < (again.next_attempt_at - before).total_seconds() < 90
+    assert "they wrote while you were at it" in again.input["revisions"][-1]["reason"]
+    assert messages(env) == [] or all(text != "never said" for _, text in messages(env))
+    # Left alone, it's done, and that's the end of it.
+    cut.clear()
+    with env.db() as db:
+        db.get(CoordinatorWork, again.id).next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+    drain(env)
+    env.scripts.append(says("How's the walk?"))
+    run_job(env)
+    assert messages(env)[-1] == ("assistant", "How's the walk?")
+    with env.db() as db:
+        assert db.scalar(select(func.count()).select_from(CoordinatorWork).where(
+            CoordinatorWork.status == "queued")) == 0
+
+
+def test_a_check_that_keeps_failing_comes_back_a_bounded_number_of_times(env, monkeypatch):
+    async def fails(use, context):
+        raise RuntimeError("the model never answered")
+
+    rows = _scheduled_check(env, monkeypatch, fails, times=coordinator.MAX_REARMS + 1)
+    assert len(rows) == coordinator.MAX_REARMS + 1 and rows[-1].status != "queued"

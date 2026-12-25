@@ -43,7 +43,8 @@ def maps(trip, monkeypatch):  # noqa: F811
     settings = get_settings().model_copy(update={"google_maps_api_key": "test-key"})
     monkeypatch.setattr(google_maps, "get_settings", lambda: settings)
     monkeypatch.setattr(phone_tools, "get_settings", lambda: settings)
-    env = SimpleNamespace(steps=ROUTE, asked=[], positions=[], point=HERE, slow=None, lines=[], opened="done")
+    env = SimpleNamespace(steps=ROUTE, asked=[], positions=[], point=HERE, slow=None, lines=[], opened="done",
+                          fixes=[])  # (point, accuracy in metres) to answer with first
 
     def act(user, conversation, action, args, **kw):
         if action == "navigate_to":
@@ -51,6 +52,9 @@ def maps(trip, monkeypatch):  # noqa: F811
         env.positions.append(kw.get("quiet"))
         if env.slow is not None:
             env.slow.wait(10)
+        point, accuracy = env.fixes.pop(0) if env.fixes else (env.point, 5.0)
+        if point is not env.point:
+            return phone_actions.Outcome("done", uuid.uuid4(), "Phone returned a location", point, accuracy_m=accuracy)
         why = "Phone returned a location" if env.point else "Couldn't get your location (location is off)"
         return phone_actions.Outcome("done" if env.point else "failed", uuid.uuid4(), why, env.point,
                                      heading=bearing.Heading(0.0, "compass"))
@@ -115,6 +119,29 @@ def test_two_turns_that_fit_are_none():
     assert trip_route.match(steps, "Elm St") is None
     assert trip_route.match(steps, "Turn left onto Elm St") == 1
     assert trip_route.match(steps, "Elm St", 1) == 2  # the first is behind them
+
+
+# --- where the route begins ---
+
+
+def begins_at(asked):
+    at = asked["origin"]["location"]["latLng"]
+    return at["latitude"], at["longitude"]
+
+
+def test_a_rough_position_isnt_where_a_route_begins(trip, maps, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(trip_route, "ROUGH_PAUSE_SECONDS", 0.0)
+    maps.fixes = [((10.002, 20.0), 98.0)]
+    guided(trip, maps)
+    assert len(maps.positions) == 2 and [begins_at(a) for a in maps.asked] == [HERE]
+
+
+def test_never_a_good_one_the_best_of_them_is_used(trip, maps, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(trip_route, "ROUGH_PAUSE_SECONDS", 0.01)
+    monkeypatch.setattr(trip_route, "ROUGH_WAIT_SECONDS", 0.2)
+    maps.fixes = [((10.002, 20.0), 98.0), ((10.001, 20.0), 70.0), *[((10.003, 20.0), 120.0)] * 500]
+    guided(trip, maps)
+    assert [begins_at(a) for a in maps.asked] == [(10.001, 20.0)]
 
 
 # --- a trip she started ---------------------------------------------------------------------------------------------
