@@ -457,6 +457,13 @@ route, Maps' words are never said, its steps start no writing, and they don't ma
 step is served for the Maps step that fits it. "Rerouting..." is never said on any trip: Maps' words are said only for a
 step it gave a distance for (all 7 logged ones had none), no word matching. Off the route or walking back: nothing is said
 until step 4. The backend must be updated before the phone app: an older one refuses `follows_routes`.
+Guidance by GPS, step 3: what she knows when they ask (2026-12-24): the phone's place report also carries `where`
+(`GuidanceWhere`: metres to the next turn and from the last, on or off the route, walking with it / against it /
+standing, the way they last walked, its error and age; never a position), at once when one of those changes, else every
+5 s on a call and 15 s without. "Now", `where_am_i` and `get_route` read it as facts (`trip_route._where`): ahead and
+behind are by the way they last walked, "not known" until they've walked some 15 s; a stop or turning round shows 20 s
+to a minute late, and she's told so. On any trip she guides, the compass is never used for left / right / behind
+(`bearing.walked`: only a heading from moving counts). The backend before the phone app here too. No migration.
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

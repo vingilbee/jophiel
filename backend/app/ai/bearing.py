@@ -42,6 +42,12 @@ def bearing_deg(start: Point, end: Point) -> float:
     return (degrees(atan2(x, y)) + 360.0) % 360.0
 
 
+def walked(heading: Heading | None) -> Heading | None:
+    """Only a heading that is the way they move: a compass one is where the phone points, which in a pocket or a hand
+    says nothing about which way they face. For a trip she's guiding, where "left" has to be theirs."""
+    return heading if heading is not None and heading.source == "course" else None
+
+
 def _sector(deg: float) -> int:
     return int(((deg % 360.0) + 22.5) // 45.0) % 8
 

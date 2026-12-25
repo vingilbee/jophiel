@@ -366,9 +366,9 @@ def route_written(trip_id: uuid.UUID, route_id: str, *, ok: bool) -> None:
         db.commit()
 
 
-def placed(user_id: uuid.UUID, *, route: str, step: int, by: str) -> None:
+def placed(user_id: uuid.UUID, *, route: str, step: int, by: str, where: dict | None = None) -> None:
     """Where on the route the phone is, by its own GPS. The worker looks at once when that changes what it goes by."""
-    if trip_route.placed(user_id, route=route, step=step, by=by):
+    if trip_route.placed(user_id, route=route, step=step, by=by, where=where):
         wake()
 
 
@@ -671,6 +671,20 @@ def describe(db, user_id: uuid.UUID, now: datetime, *,
         out += [f'  - {"" if r.step_seq is None else f"Step {r.step_seq}, "}"{r.step_text}": {_line_words(r, zone)}'
                 for r in before[-4:]]
     return out, trip.step_seq, trip.route_id if steps is not None and (whole or by_route) else None
+
+
+def whereabouts(user_id: uuid.UUID) -> list[str] | None:
+    """Where they are on the way she's guiding them on, by the phone's last word, for her tools' answers (empty: not
+    known). None: she isn't guiding a trip. Never raises."""
+    try:
+        with SessionLocal() as db:
+            trip = active(db, user_id)
+            if trip is None:
+                return None
+            return trip_route.whereabouts(trip, lambda at: _clock(at, trip.zone))
+    except SQLAlchemyError:
+        log.warning("guidance: whether user %s is on a guided trip couldn't be read", user_id)
+        return None
 
 
 def _reached(db, trips: list[GuidedTrip]) -> dict[uuid.UUID, list[GuidedTripLine]]:

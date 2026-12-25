@@ -144,8 +144,8 @@ def get_guidance(session: PhoneSession = Depends(phone_session)) -> dict:
 
 @router.put("/guidance/place", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(validate_origin)])
 def put_guidance_place(payload: GuidancePlace, session: PhoneSession = Depends(phone_session)) -> None:
-    """Which step of the route they're on, by the phone's own GPS, or that it can't tell (never a position)."""
-    guidance.placed(session.user.id, route=payload.route, step=payload.step, by=payload.by)
+    """Where on the route they are, by the phone's own GPS, or that it can't tell (never a position)."""
+    guidance.placed(session.user.id, **payload.model_dump())
 
 
 @router.get("/guidance/lines/{line_id}/audio/{version}", response_class=Response)

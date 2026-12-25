@@ -261,16 +261,36 @@ class GuidanceOut(BaseModel):
     trip: GuidanceTrip | None
 
 
+class GuidanceWhere(BaseModel):
+    """Where along the route they are and which way they go, in metres along its line. ``going``: null, not known.
+    ``walked``: the way they last walked (null: they haven't yet, or left the route since). ``still_s``: seen standing
+    for this long. ``age_s``: how old the position it's from is. With ``on_route`` false only ``off_m`` says anything."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    to_turn_m: int = Field(ge=0, le=100_000)
+    since_turn_m: int = Field(ge=0, le=100_000)
+    on_route: bool
+    off_m: int = Field(ge=0, le=20_000_000)
+    going: Literal["with", "against", "stopped"] | None
+    walked: Literal["with", "against"] | None
+    still_s: int | None = Field(ge=0, le=86_400)
+    accuracy_m: int = Field(ge=0, le=10_000)
+    age_s: int = Field(ge=0, le=86_400)
+
+
 class GuidancePlace(BaseModel):
-    """Where the phone's own GPS puts them on the trip's route, by the route's steps, never a position: sent when the
-    step changes, and when it can't follow the route any more (``by`` "maps": lines go by what Maps shows) or can again.
-    ``step``: the one whose turn was made last (0: the way out)."""
+    """Where the phone's own GPS puts them on the trip's route, by the route's steps, never a position: sent when
+    something about it changes, every few seconds besides (every 15 without a call), and when it can't follow the route
+    any more (``by`` "maps": lines go by what Maps shows) or can again. ``step``: the one whose turn was made last (0: the
+    way out). ``where``: for her to read; null while it can't be told."""
 
     model_config = ConfigDict(extra="forbid")
 
     route: str = Field(min_length=1, max_length=32)
     step: int = Field(ge=0, le=100)
     by: Literal["gps", "maps"]
+    where: GuidanceWhere | None = None
 
 
 class GuidanceOutcome(BaseModel):

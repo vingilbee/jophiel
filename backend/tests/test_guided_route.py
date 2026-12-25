@@ -1,8 +1,9 @@
-"""A trip guided by Google's route and the phone's own GPS (PLAN_GPS_GUIDANCE.md, step 2): her lines belong to the
-route's steps and are written once, Maps' words are never said on it, and Maps' flicker starts nothing. Real PostgreSQL
-and Redis; the phone's position, Google and her model's run are faked. Every street is made up."""
+"""A trip guided by Google's route and the phone's own GPS (PLAN_GPS_GUIDANCE.md, steps 2 and 3): her lines belong to
+the route's steps and are written once, Maps' words are never said on it, and Maps' flicker starts nothing; she reads how
+far the turn is and which way they go, by how they last walked and never by the compass. Real PostgreSQL and Redis; the phone's position, Google and her model's run are faked. Every street is made up."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import timedelta
@@ -11,7 +12,8 @@ import pytest
 
 from app.ai.prompts import build_prompt_parts
 from app.schemas.phone import GuidanceOut
-from app.services import guidance, trip_route
+from app.ai.tools import phone as phone_tools
+from app.services import google_maps, guidance, phone_actions, trip_route
 from app.workers import guidance as worker
 from db_support import database, db_env  # noqa: F401
 from test_guidance import rows, served, settle_loop, the_trip, trip  # noqa: F401
@@ -60,8 +62,18 @@ def settle(trip, line_id, status="played"):  # noqa: F811
                            distance_m=18, at=None)
 
 
-def place(trip, step, by="gps"):  # noqa: F811
-    guidance.placed(trip.user, route=the_trip(trip).route_id, step=step, by=by)
+def place(trip, step, by="gps", where=None):  # noqa: F811
+    guidance.placed(trip.user, route=the_trip(trip).route_id, step=step, by=by, where=where)
+
+
+def where(**more):
+    return {"to_turn_m": 40, "since_turn_m": 80, "on_route": True, "off_m": 3, "going": "with", "walked": "with",
+            "still_s": None, "accuracy_m": 8, "age_s": 4, **more}
+
+
+def place_line(trip):  # noqa: F811
+    [line] = [x for x in now_lines(trip).splitlines() if x.startswith("- Where they are: ")]
+    return line
 
 
 # --- one writing for the whole way ----------------------------------------------------------------------------------
@@ -264,6 +276,76 @@ def test_the_destination_by_maps_words_has_her_line_for_it(trip, maps):  # noqa:
     assert [r["text"] for r in phone(trip)["lines"]] == ["turn 5"]
 
 
+# --- where they are and which way they go ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seen, says, never", [
+    ({}, ("4 s ago; good to about 8 m", "walking along the route the right way", "step 3 (Turn right onto Oak Ave "
+          "[TURN_RIGHT]) was 40 m ahead of them", "the turn of step 2 was 80 m behind", "only 20 s to a minute later"),
+     ("standing",)),
+    ({"going": "against", "walked": "against"},
+     ("the wrong way", "was 40 m behind them", "None of your lines is said while they walk back"), ("ahead of them",)),
+    ({"going": "stopped", "still_s": 50}, ("standing still, for at least 50 s", "last walked along the route the right way",
+                                          "is 40 m ahead"), ("isn't known",)),
+    ({"going": "stopped", "walked": "against", "still_s": 50}, ("last walked back", "is 40 m behind them"), ("ahead",)),
+    ({"going": "stopped", "walked": None, "still_s": 50}, ("isn't known until they've walked some 15 s",), ("last walked",)),
+    ({"going": None, "walked": None}, ("couldn't tell whether they walk or stand", "isn't known until they've walked"),
+     ("last walked",)),
+    ({"on_route": False, "off_m": 62, "going": None, "walked": None},
+     ("off the route, about 62 m from its line", "Which way they go there isn't known"), ("step 3", "ahead", "behind")),
+])
+def test_which_way_they_go_is_by_how_they_last_walked(trip, maps, seen, says, never):  # noqa: F811
+    on_foot(trip, maps, writes(*ALL))
+    place(trip, 1, where=where(**seen))
+    line = place_line(trip)
+    assert all(words in line for words in says) and not any(words in line for words in never), line
+    assert guidance.whereabouts(trip.user)[0].startswith("On the trip you're guiding: At ")
+
+
+def test_the_last_step_leads_to_the_destination_and_the_age_runs_on(trip, maps, monkeypatch):  # noqa: F811
+    on_foot(trip, maps, writes(*ALL))
+    place(trip, 3, where=where())
+    now = time.time()
+    monkeypatch.setattr(trip_route.time, "time", lambda: now + 90)
+    assert "the destination (Cafe Lumen) was 40 m ahead" in place_line(trip) and "(94 s ago" in place_line(trip)
+
+
+def test_poor_gps_leaves_the_last_good_place_said_to_be_old(trip, maps):  # noqa: F811
+    on_foot(trip, maps, writes(*ALL))
+    place(trip, 1, where=where(going="against", walked="against"))
+    place(trip, 1, by="maps")
+    trip.run()
+    line = place_line(trip)
+    assert "its last good position, GPS is too poor since" in line and "None of your lines" not in line
+    assert "too poor to follow these" in now_lines(trip)
+    # A place on another route says nothing about this one.
+    guidance.placed(trip.user, route="another", step=1, by="gps", where=where())
+    assert guidance.whereabouts(trip.user) == [] and "Where they are:" not in now_lines(trip)
+
+
+def test_the_compass_is_no_left_or_right_on_a_trip_she_guides(trip, maps, monkeypatch):  # noqa: F811
+    """``maps`` answers every position with a compass heading of 0 (north)."""
+    monkeypatch.setattr(phone_actions, "record_position_use", lambda *_: None)
+    monkeypatch.setattr(google_maps, "address_at", lambda point: "Pine Rd")
+
+    def ask(name, **args):
+        tools = {t.name: t for t in phone_tools.build_phone_tools(trip.user, trip.conversation)}
+        return asyncio.run(tools[name].ainvoke(args))
+
+    assert guidance.whereabouts(trip.user) is None
+    assert "Facing north (compass" in ask("where_am_i") and "o'clock" in ask("search_places", query="cafe", nearby=True)
+    on_foot(trip, maps, writes(*ALL))
+    assert "o'clock" not in now_lines(trip)
+    said = ask("where_am_i")
+    assert "Facing" not in said and "Which way they face isn't known" in said
+    place(trip, 1, where=where())
+    said = ask("where_am_i")
+    assert said.startswith("Pine Rd\nOn the trip you're guiding: At ") and "40 m ahead of them" in said
+    assert "o'clock" not in ask("search_places", query="cafe", nearby=True)
+    said = ask("get_route", destination="Cafe Lumen", mode="walk")
+    assert "o'clock" not in said and "Facing" not in said and "40 m ahead of them" in said
+
+
 # --- another route ----------------------------------------------------------------------------------------------------------
 
 
@@ -304,7 +386,7 @@ def test_stopping_and_starting_again_reads_and_writes_anew(trip, maps):  # noqa:
 
 def test_the_log_and_the_place_hold_no_street_and_no_position(trip, maps):  # noqa: F811
     on_foot(trip, maps, writes(*ALL))
-    place(trip, 2)
+    place(trip, 2, where=where())
     settle(trip, rows(trip, route_step=2)[0].id)
     text = trip.log.read_text()
     assert not any(word in text for word in ("Elm", "Oak", "Lumen", "turn 3", "38.5"))
@@ -312,7 +394,7 @@ def test_the_log_and_the_place_hold_no_street_and_no_position(trip, maps):  # no
     [written] = [e for e in entries if e["op"] == "written"]
     assert written["route"] is True and written["kept"] == 5
     assert (entries[-1]["by"], entries[-1]["route_step"], entries[-1]["at_m"]) == ("route", 2, 18)
-    assert set(json.loads(trip.client.get(trip_route._place_key(trip.user)))) == {"route", "step", "by", "at"}
+    assert set(json.loads(trip.client.get(trip_route._place_key(trip.user)))) == {"route", "step", "by", "at", "where"}
 
 
 def test_the_phone_says_where_on_the_route_it_is(channel, monkeypatch):  # noqa: F811
@@ -321,7 +403,10 @@ def test_the_phone_says_where_on_the_route_it_is(channel, monkeypatch):  # noqa:
     put = lambda body, token=channel.token: channel.client.put(  # noqa: E731
         "/api/phone/guidance/place", headers=headers(token), json=body).status_code
     assert put({"route": "r1", "step": 2, "by": "gps"}) == 204
-    assert said == [(channel.user, {"route": "r1", "step": 2, "by": "gps"})]
+    assert said == [(channel.user, {"route": "r1", "step": 2, "by": "gps", "where": None})]
+    assert put({"route": "r1", "step": 2, "by": "gps", "where": where()}) == 204 and said[-1][1]["where"] == where()
+    assert put({"route": "r1", "step": 2, "by": "gps", "where": where(lat=1.0)}) == 422
+    assert put({"route": "r1", "step": 2, "by": "gps", "where": where(walked="stopped")}) == 422
     assert put({"route": "r1", "step": 2, "by": "gps", "lat": 1.0}) == 422 and put({"route": "r1", "step": -1, "by": "gps"}) == 422
     assert put({"route": "r1", "step": 2, "by": "gps"}, channel.web) == 403
     state = channel.client.put("/api/phone/state", headers=headers(channel.token), json={"follows_routes": True})

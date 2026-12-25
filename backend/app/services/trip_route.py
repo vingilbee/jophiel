@@ -14,6 +14,9 @@ foot is often a bare street name with no left or right: Google's route from wher
 - On foot the route's own line is kept with its steps and served to the phone (``for_phone``), which places itself on
   it by its GPS (PLAN_GPS_GUIDANCE.md) and times her lines by that. Only the phone knows where they are: it says which
   step they're on, and when its GPS can't tell (``placed``). ``way`` is which of the two a trip goes by now.
+- It also says how far the next turn is and which way they go along the route (``GuidanceWhere``); she reads that as
+  facts, with how old and how exact it is (``_where``). Ahead and behind are by the way they last walked, measured
+  against the route's line. The compass says where the phone points, so on a guided trip it's never used for them.
 
 Redis only, short-lived and wiped with the trip. Where they stood isn't kept as such, but the route's line begins there.
 Nothing here is logged but numbers. A slow or failed position or route holds nothing up: she reads that it isn't there.
@@ -193,15 +196,20 @@ def way(user_id: uuid.UUID, state: phone_state.PhoneState | None, since: float) 
     return "maps" if lost else "route", route["id"]
 
 
-def placed(user_id: uuid.UUID, *, route: str, step: int, by: str) -> bool:
-    """The phone's own word on where on the route they are. True when what the trip goes by changed."""
+def placed(user_id: uuid.UUID, *, route: str, step: int, by: str, where: dict | None = None) -> bool:
+    """The phone's own word on where on the route they are (``where``: schemas ``GuidanceWhere``; the last one stays
+    while its GPS can't tell). True when what the trip goes by changed."""
     client = presence._client()
     try:
         if client is None:
             return False
-        was = _get(client, _place_key(user_id))
-        client.set(_place_key(user_id), json.dumps({"route": route, "step": step, "by": by, "at": time.time()}),
-                   ex=TTL_SECONDS)
+        was, now = _get(client, _place_key(user_id)), time.time()
+        place = {"route": route, "step": step, "by": by, "at": now}
+        if where is not None:
+            place["where"] = {**where, "step": step, "at": now - where["age_s"]}
+        elif was is not None and was["route"] == route and "where" in was:
+            place["where"] = was["where"]
+        client.set(_place_key(user_id), json.dumps(place), ex=TTL_SECONDS)
     except redis.RedisError:
         log.warning("trip_route: a place on the route couldn't be kept")
         return False
@@ -380,7 +388,8 @@ def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, se
                  **({"points": s.points} if route.mode in FOLLOWED else {})}
                 for s in route.steps])
             if route.start_bearing is not None:
-                read["way_out"] = (bearing.relative(here.heading, route.start_bearing) if here.heading is not None
+                facing = bearing.walked(here.heading)
+                read["way_out"] = (bearing.relative(facing, route.start_bearing) if facing is not None
                                    else bearing.compass_name(route.start_bearing))
         if not read["steps"] and read["why"] is None:
             read["why"] = "Google gave no route with steps from there"
@@ -469,6 +478,62 @@ def facts(trip: GuidedTrip, clock) -> list[str]:
     return out
 
 
+def _where(route: dict, to: dict, place: dict, clock) -> str | None:
+    """Where they are along the route and which way they go, by the phone's last word on it. None: it hasn't said."""
+    where, steps = place.get("where"), route["steps"]
+    if where is None or not 0 <= where["step"] < len(steps):
+        return None
+    ago = max(0, round(time.time() - where["at"]))
+    when = f"At {clock(datetime.fromtimestamp(where['at'], timezone.utc))} ({ago} s ago"
+    when += ("; its last good position, GPS is too poor since)" if place["by"] == "maps"
+             else f"; good to about {where['accuracy_m']} m)")
+    # By Maps' distance (GPS too poor) her lines go on whatever this says.
+    by_gps = place["by"] == "gps"
+    if not where["on_route"]:
+        return (f"{when} their phone's GPS had them off the route, about {where['off_m']} m from its line. Which way "
+                "they go there isn't known." + (" None of your lines is said until they're back on it." if by_gps else ""))
+    on, metres = where["step"], where["to_turn_m"]
+    if on + 1 < len(steps):
+        ahead = steps[on + 1]
+        target = f"step {on + 2} ({ahead['main']}" + (f" [{ahead['turn']}])" if ahead["turn"] else ")")
+    else:
+        target = f"the destination ({to['name']})"
+    made = f"; the turn of step {on + 1} was {where['since_turn_m']} m behind them" if on else ""
+    late = " A stop or turning round shows in this only 20 s to a minute later."
+    if where["going"] == "with":
+        return (f"{when} their phone's GPS had them walking along the route the right way: {target} was {metres} m "
+                f"ahead of them{made}.{late}")
+    if where["going"] == "against":
+        return (f"{when} their phone's GPS had them walking back along the route, the wrong way: {target} was {metres} m "
+                "behind them (its left or right is for someone coming along the route)."
+                + (" None of your lines is said while they walk back." if by_gps else "") + late)
+    out = (f"{when} their phone's GPS had them standing still, for at least {where['still_s']} s by then."
+           if where["going"] == "stopped" and where["still_s"] is not None
+           else f"{when} their phone's GPS couldn't tell whether they walk or stand.")
+    if where["walked"] == "with":
+        return f"{out} They last walked along the route the right way; going on that way, {target} is {metres} m ahead{made}."
+    if where["walked"] == "against":
+        return (f"{out} They last walked back along the route, the wrong way; from the way they walked, {target} is "
+                f"{metres} m behind them.")
+    return (f"{out} Along the route, {target} is {metres} m on{made}. Which of their directions that is, ahead, behind, "
+            "left or right, isn't known until they've walked some 15 s.")
+
+
+def whereabouts(trip: GuidedTrip, clock) -> list[str]:
+    """The same by itself, for her tools' answers. Empty: this trip has no route they're followed on, or it isn't
+    known."""
+    try:
+        client = presence._client()
+        to, route = _get(client, _to_key(trip.user_id)), _get(client, _route_key(trip.user_id))
+        if to is None or route is None or route["id"] != trip.route_id:
+            return []
+        place = _place(client, trip.user_id, route)
+    except redis.RedisError:
+        return []
+    line = _where(route, to, place, clock) if place is not None else None
+    return [f"On the trip you're guiding: {line}"] if line else []
+
+
 def directions(trip: GuidedTrip, clock, lines: dict[int, list[str]], waiting: set[int], *,
                whole: bool) -> list[str] | None:
     """The same for a trip whose route her lines are for: its steps by number, each with her ``lines`` on it.
@@ -488,19 +553,23 @@ def directions(trip: GuidedTrip, clock, lines: dict[int, list[str]], waiting: se
 
     steps, on = route["steps"], place["step"] if place else 0
     way_out = f" (from there the route sets off {route['way_out']})" if route["way_out"] and on == 0 else ""
-    if place is None:
+    told = _where(route, to, place, clock) if place is not None else None
+    if told:
+        where = "The way itself"
+    elif place is None:
         where = "It hasn't said yet which step they're on"
     elif on == 0:
         where = f"At {at(place['at'])} it had them on step 1"
     else:
         where = f"At {at(place['at'])} it had them past the turn of step {on + 1}"
-    if place is not None and on + 1 < len(steps):
+    if not told and place is not None and on + 1 < len(steps):
         where += f", with step {on + 2} next"
     follows = ("Their phone follows these by its own GPS and says each of your lines at its distance from that step"
                if trip.guided_by == "route" else
                "Their phone's GPS is too poor to follow these right now: until it can again, your lines go by the "
                "step and the distance Maps shows, and Maps' own words stand in for a step without one")
     out = [f"- It goes to {to['name']}, {MOVING.get(to['mode'], to['mode'])} (you sent Maps there at {at(to['at'])}).",
+           *([f"- Where they are: {told}"] if told else []),
            f"- Google's directions, read at {at(route['read_at'])} from where they stood{way_out}. {follows}. {where}:"]
     end = len(steps)  # the destination, numbered after the last step
     shown = range(end + 1) if whole else range(min(on, end), min(on + AHEAD, end + 1))
