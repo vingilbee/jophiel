@@ -270,7 +270,8 @@ class Settings(BaseSettings):
     stt_model: str = "gpt-transcribe"
     # Voice turns use a faster model than typed chat: opus-4-8's time-to-first
     # -token is fine when you're reading and bad when you're waiting to hear a
-    # reply. Set to None to use `chat_model` for voice too.
+    # reply. Set to None to use `chat_model` for voice too. While she guides a
+    # trip, voice turns run on `mind_model` (app/ai/chat.py voice_model).
     voice_chat_model: str | None = "gpt-6-luna"
     # Per-stage timestamps for voice turns, appended as JSON lines by the
     # browser, API, and worker (see app/services/voice_latency.py). Ids, stage

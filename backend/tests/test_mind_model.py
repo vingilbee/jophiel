@@ -1,4 +1,5 @@
-"""Her mind's model (option 3, 2026-12-21): terra on typed messages and wakes, voice and nudges keep theirs."""
+"""Her mind's model (option 3, 2026-12-21): terra on typed messages and wakes, voice and nudges keep theirs, but voice
+while she guides a trip (2026-12-24)."""
 import asyncio
 import uuid
 
@@ -18,7 +19,7 @@ def built(monkeypatch):
     seen = {}
 
     def agent(tools, **kwargs):
-        seen["model"] = kwargs.get("model")
+        seen.update(model=kwargs.get("model"), reasoning=kwargs.get("reasoning"))
         return set()
 
     monkeypatch.setattr(ai_chat, "build_agent", agent)
@@ -56,3 +57,19 @@ def test_voice_nudges_and_overrides_keep_theirs(built):
     assert built["model"] == "cheap"
     _run(AgentRuntimeContext(uuid.uuid4(), conversation_id=uuid.uuid4(), turn_id=uuid.uuid4()))
     assert built["model"] is None  # not her mind (a specialist's or tool's own run): chat_model
+
+
+def test_voice_runs_on_her_mind_model_while_she_guides_a_trip(built, monkeypatch):
+    context = _context(voice=True)
+    context.mind.trip_step = 0  # guiding, Maps' first step still to come
+    built["reasoning"] = None
+    _run(context)
+    assert built["model"] == "terra-x" and built["reasoning"] is None  # quick all the same: no thinking first
+    override = _context(voice=True, model_override="cheap")
+    override.mind.trip_step = 3
+    _run(override)
+    assert built["model"] == "cheap"
+    without = ai_chat.get_settings().model_copy(update={"mind_model": None})
+    monkeypatch.setattr(ai_chat, "get_settings", lambda: without)
+    _run(context)
+    assert built["model"] == "luna-voice"

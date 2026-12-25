@@ -286,6 +286,15 @@ async def _orchestrator_for(context: AgentRuntimeContext, queue: asyncio.Queue |
             context.phone_control.finish()
 
 
+def voice_model(context: AgentRuntimeContext) -> str | None:
+    """The model a voice turn talks with: the quick one, but her mind's own while she guides their trip (the owner's
+    choice, 2026-12-24: asked "which way?" with the same facts, luna was wrong 4 times in 16, terra never in 25). It
+    doesn't think first there either: they're waiting to hear."""
+    settings = get_settings()
+    guiding = context.mind is not None and context.mind.trip_step is not None
+    return (settings.mind_model if guiding else None) or settings.voice_chat_model
+
+
 @asynccontextmanager
 async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = None):
     """Yield ``(agent, specs)`` for this user's turn.
@@ -350,6 +359,8 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     hands: frozenset[str] = frozenset()  # her phone-screen tools: thinking from their first answer on
     hands_model = None if context.model_override else settings.phone_control_model
     base_model = model  # specialists keep the turn's usual model (their calls run without reasoning)
+    if context.voice and not context.model_override:
+        model = voice_model(context)
     # In a game (a session on, or a game event woke her): her mind there thinks before it answers. An explicit
     # override wins; her desktop's own model below wins over this.
     if (context.game is not None and not context.game_idle) or context.game_event is not None:

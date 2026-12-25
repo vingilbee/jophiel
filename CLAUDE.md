@@ -465,6 +465,8 @@ behind are by the way they last walked, "not known" until they've walked some 15
 to a minute late, and she's told so. On any trip she guides, the compass is never used for left / right / behind
 (`bearing.walked`: only a heading from moving counts). A place older than `trip_route.OLD_SECONDS` (30) gives no metres
 and no direction any more, only that it isn't known now and which turn came next then. The backend before the phone app here too. No migration.
+Voice while she guides a trip runs on `mind_model` (terra), without thinking first (`app/ai/chat.voice_model`, the
+owner's choice, 2026-12-24); all other voice stays on `voice_chat_model` (luna).
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.

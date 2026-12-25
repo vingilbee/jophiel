@@ -21,6 +21,7 @@ import redis
 from sqlalchemy import select
 
 from app.ai import AgentRuntimeContext, stream_chat
+from app.ai.chat import voice_model
 from app.ai.integrations import google
 from app.ai.integrations.google.scopes import DRIVE, GMAIL_MODIFY
 from app.core.config import get_settings
@@ -330,7 +331,7 @@ async def _generate(job: ChatJob) -> None:
         turn_id=job.turn_id,
         conversation_id=job.conversation_id,
     )
-    mark("context_ready", model=settings.voice_chat_model or settings.chat_model)
+    mark("context_ready", model=voice_model(context) or settings.chat_model)
     turn_id = job.turn_id
     reply = ""
     # Said aloud: a voice turn, or one typed during a live call (the mic muted, the call still on).
