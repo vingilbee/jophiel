@@ -1115,7 +1115,7 @@ async def chat_ws(websocket: WebSocket) -> None:
                 db, user_id=user_id, session=session
             )
             history = chat_service.get_history(
-                db, conversation=conversation, records=True, zone=state.zone_name,
+                db, conversation=conversation, records=True, day=True, zone=state.zone_name,
                 current_message_id=user_message.id)
             # Resolved per turn, not per connection: Google access tokens last
             # about an hour, and a chat socket can outlive that. None when the

@@ -84,8 +84,11 @@ class TurnRecall:
 
 
 def _focus(db: Session, user_id: uuid.UUID) -> uuid.UUID | None:
-    state = db.get(MemoryManagerState, user_id)
-    return state.focus_context_id if state is not None else None
+    if db.get(MemoryManagerState, user_id) is None:
+        return None
+    from app.services import memory_manager
+
+    return memory_manager.state(db, user_id).focus_context_id  # a focus that ran out is General again
 
 
 def prior_references(db: Session, user_id: uuid.UUID, conversation_id: uuid.UUID,
@@ -152,8 +155,10 @@ def _ref_of(row: RecallReference) -> MemoryRef:
 
 
 def for_reply(user_id: uuid.UUID, conversation_id: uuid.UUID | None, user_message_id: uuid.UUID | None,
-              query: str, zone: str | None, *, skip_focus_items: bool = True, page_shown: bool = False) -> TurnRecall:
-    """One reply's automatic recall. ``page_shown``: her prompt carries the owner's page. Never raises: a failure is a ``failed`` result she's told about."""
+              query: str, zone: str | None, *, skip_focus_items: bool = True, page_shown: bool = False,
+              around: str = "") -> TurnRecall:
+    """One reply's automatic recall. ``page_shown``: her prompt carries the owner's page. ``around``: what was said
+    just before the message. Never raises: a failure is a ``failed`` result she's told about."""
     now = datetime.now(timezone.utc)
     zone = zone or "UTC"
     shown: frozenset[uuid.UUID] = frozenset()
@@ -166,7 +171,7 @@ def for_reply(user_id: uuid.UUID, conversation_id: uuid.UUID | None, user_messag
             focus = _focus(db, user_id)
             refs, note = (prior_references(db, user_id, conversation_id, user_message_id)
                           if conversation_id else ([], None))
-            req = RecallRequest(user_id=user_id, query=(query or "")[:2000], purpose="reply", now=now, zone=zone,
+            req = RecallRequest(user_id=user_id, query=(query or "")[:2000], around=around, purpose="reply", now=now, zone=zone,
                                 conversation_id=conversation_id, focus_context_id=focus, prior_refs=tuple(refs),
                                 kinds=KINDS, limit=get_settings().recall_auto_limit, skip_lines=shown,
                                 skip_open_items_of=focus if skip_focus_items else None)

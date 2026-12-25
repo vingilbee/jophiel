@@ -200,7 +200,7 @@ async def _generate(job: ChatJob) -> None:
             return
         history = chat_service.get_history(
             db, conversation=conversation, up_to_message_id=job.user_message_id,
-            up_to_job_id=job.id, records=True, zone=payload.get("zone"),
+            up_to_job_id=job.id, records=True, day=True, zone=payload.get("zone"),
             current_message_id=None if payload.get("phase") == "follow_up" else job.user_message_id,
         )
         user = db.get(User, job.user_id)

@@ -217,7 +217,7 @@ def pending_lines(db: Session, user_id: uuid.UUID, context_id: uuid.UUID, now: d
         .order_by(Observation.received_at.desc(), Observation.id.desc()).limit(20)).all()
     shown: list[tuple[datetime, str]] = []
     for observation, bound in rows:
-        if (observation.context_id or bound) != context_id:
+        if (observation.context_id or bound) != context_id or observation.kind in memory_manager.VIEW_QUIET_EVENTS:
             continue
         try:
             decision = registry.decide(observation.source, observation.kind, observation.schema_version,

@@ -485,6 +485,23 @@ restart the workers.
 Voice while she guides a trip runs on `mind_model` (terra), without thinking first (`app/ai/chat.voice_model`, the
 owner's choice, 2026-12-24); all other voice stays on `voice_chat_model` (luna).
 
+Aware of today, session 1 (2026-12-25, `PLAN_AWARENESS.md` steps 1-2; before: at 12:41 on the 24th her prompt didn't hold the
+word "snowboard", four hours into his snowboarding day). `scripts/awareness_eval.py` replays a real day's moments with what was
+true at each (private: `var/awareness_eval/`, never committed): `prepare` takes a copy of the database back to each moment and
+builds what she'd read with the code as it is, `run` asks luna and terra and a judge, `delay` measures consecutive turns. Her
+mind's history holds the whole day (`chat.get_history(day=True)`, `_earlier_today`): the newest 24-35 messages as before, today's
+earlier ones as words only with the time after a quiet stretch, from 4:00 their time, `day_history_chars` (40,000) at most, the
+oldest going `DAY_CHUNK` at a time; a cache point of its own (`app/ai/chat._build_inputs`). Trip line-writing keeps the short one.
+Working memory's focus runs out `memory_focus_hours` (4) after she last turned to it (`memory_manager._faded`; never while its
+game runs), then it's General: what she notes in it doesn't count, since every note goes to the focus. Memory's search for a
+message counts its meaning half alone, half with the last few messages (`RecallRequest.around`); names, contexts and let-go
+things still go by the message only. Gone from her prompt: the never-used diary, cut-off replies under "Recent". Measured on 10
+real messages x 4: terra 17 -> 37 of 40 understood, luna 6 -> 14; false claims 8 and 11 -> 0; first word +0.13 s (terra), +0.25 s
+(luna). Not fixed by it: the phone's "walking" still beats his own words, and her phone thoughts take his moving as hers (the
+picture, steps 3-4). No migration; restart the workers.
+Voice on terra (2026-12-25, the owner's choice after that replay): `voice_chat_model` is `gpt-6.1-terra`, without thinking
+first; specialists on voice turns stay on `chat_model` (luna). Estimated 1.2-1.8 cents a voice turn (luna ~0.15-0.2).
+
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
 

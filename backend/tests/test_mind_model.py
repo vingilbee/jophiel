@@ -2,6 +2,7 @@
 while she guides a trip (2026-12-24)."""
 import asyncio
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +58,21 @@ def test_voice_nudges_and_overrides_keep_theirs(built):
     assert built["model"] == "cheap"
     _run(AgentRuntimeContext(uuid.uuid4(), conversation_id=uuid.uuid4(), turn_id=uuid.uuid4()))
     assert built["model"] is None  # not her mind (a specialist's or tool's own run): chat_model
+
+
+def test_specialists_on_a_voice_turn_keep_the_everyday_model(built, monkeypatch):
+    given = []
+
+    async def load(config, specs, model, queue=None):
+        given.append(model)
+        return []
+
+    monkeypatch.setattr(ai_chat, "build_server_config", lambda connections: {"any": {}})
+    monkeypatch.setattr(ai_chat, "subagents_for", lambda servers: [SimpleNamespace(requires=())])
+    monkeypatch.setattr(ai_chat, "_load_subagent_tools", load)
+    for context in (_context(voice=True), _context(), _context(voice=True, model_override="cheap")):
+        _run(context)
+    assert given == ["luna-x", None, "cheap"]
 
 
 def test_voice_runs_on_her_mind_model_while_she_guides_a_trip(built, monkeypatch):

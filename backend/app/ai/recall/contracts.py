@@ -28,6 +28,7 @@ Match = Literal["direct_reference", "named_context", "lexical", "semantic", "tem
 Applicability = Literal["current", "past", "no_longer_current", "unknown"]
 
 QUERY_LIMIT = 2000
+AROUND_LIMIT = 600  # characters of what was said just before
 AUTO_LIMIT = 6
 TOOL_LIMIT = 12
 TIMELINE_LIMIT = 20
@@ -97,6 +98,8 @@ class RecallRequest:
     purpose: Purpose
     now: datetime
     zone: str = "UTC"  # the user's IANA zone; UTC when the client didn't say
+    # What was said just before the query: it helps say what the query means, and never names or matches by itself.
+    around: str = ""
     conversation_id: uuid.UUID | None = None
     focus_context_id: uuid.UUID | None = None
     prior_refs: tuple[MemoryRef, ...] = ()
@@ -122,7 +125,8 @@ class RecallRequest:
         if not kinds:
             raise RecallInvalid("no memory kinds to search")
         cap = TOOL_LIMIT if self.purpose == "explicit_search" else AUTO_LIMIT
-        return replace(self, kinds=kinds, limit=max(1, min(self.limit or cap, cap)),
+        return replace(self, kinds=kinds, around=(self.around or "")[-AROUND_LIMIT:],
+                       limit=max(1, min(self.limit or cap, cap)),
                        budget_chars=max(500, min(self.budget_chars, AUTO_BUDGET_CHARS * 2)),
                        prior_refs=self.prior_refs[:PRIOR_REFS])
 

@@ -142,7 +142,7 @@ class Settings(BaseSettings):
     # choice; before, these stayed on chat_reasoning_effort "none"). Voice replies stay quick. None: no thinking.
     message_mind_reasoning_effort: str | None = "low"
     # Her mind's model on typed messages and every wake (option 3, the owner's choice 2026-12-21: terra kept her
-    # promises and used the screen where luna pressed at once; scripts/hands_eval.py). Voice replies stay on
+    # promises and used the screen where luna pressed at once; scripts/hands_eval.py). Voice replies run on
     # voice_chat_model, games on game_mind_model, specialists on chat_model. None: chat_model.
     mind_model: str | None = "gpt-6.1-terra"
     chat_max_tokens: int = 4096
@@ -150,6 +150,9 @@ class Settings(BaseSettings):
     # remains the complete transcript; this is the agent's bounded working
     # memory, not a retention policy.
     short_term_memory_messages: int = 24
+    # Before those, the rest of today's conversation, words only, up to this many characters (services/chat.py
+    # _earlier_today): what they told her this morning is still in front of her this afternoon.
+    day_history_chars: int = Field(default=40_000, ge=0)
     # Model the per-toolset sub-agents run on. They do mechanical work — pick
     # the right tool, call it, summarize the result — rather than open-ended
     # reasoning, so a faster model is usually the right trade. None → chat_model.
@@ -268,11 +271,12 @@ class Settings(BaseSettings):
     # exactly right against 51-54, and it hardly ever reads its prompt back; OpenAI marks
     # gpt-4o-transcribe deprecated. STT_MODEL=gpt-4o-transcribe rolls back.
     stt_model: str = "gpt-transcribe"
-    # Voice turns use a faster model than typed chat: opus-4-8's time-to-first
-    # -token is fine when you're reading and bad when you're waiting to hear a
-    # reply. Set to None to use `chat_model` for voice too. While she guides a
-    # trip, voice turns run on `mind_model` (app/ai/chat.py voice_model).
-    voice_chat_model: str | None = "gpt-6-luna"
+    # Voice turns, without thinking first: they're waiting to hear her. Terra since
+    # 2026-12-25 (the owner's choice, scripts/awareness_eval.py: with the whole day in
+    # front of it luna understood 14 of 40 moments, terra 37; first word +0.16 s, 10x
+    # the price per token). VOICE_CHAT_MODEL=gpt-6-luna rolls back. None: `chat_model`.
+    # While she guides a trip: `mind_model` (app/ai/chat.py voice_model).
+    voice_chat_model: str | None = "gpt-6.1-terra"
     # Per-stage timestamps for voice turns, appended as JSON lines by the
     # browser, API, and worker (see app/services/voice_latency.py). Ids, stage
     # names, and numbers only, never transcript or audio. Read with
@@ -531,6 +535,9 @@ class Settings(BaseSettings):
     # events, in Postgres. Every reply reads it and gets the memory tools, game plans point at
     # the goal they serve, and the coordinator runs its due checks.
     memory_intention_hours: float = Field(default=2.0, gt=0, le=720)
+    # What she turned to stays her focus this long after she last turned to it (or its game last ran); then it's
+    # General again (services/memory_manager.py _faded).
+    memory_focus_hours: float = Field(default=4.0, gt=0, le=720)
     memory_context_idle_hours: float = Field(default=2.0, gt=0, le=720)
     memory_manager_log_path: str = "var/memory_manager.jsonl"
     # Her thoughts reaching memory (docs/COLUMBINA_THOUGHT_MEMORY_SPEC.md; services/thought_memory.py): a hard

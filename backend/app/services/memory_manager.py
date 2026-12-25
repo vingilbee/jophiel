@@ -61,6 +61,8 @@ MAX_CHECK_GAP = timedelta(minutes=10)
 # What the memory view shows of the focused context, and of the rest.
 VIEW_GOALS, VIEW_CHILDREN, VIEW_ITEMS, VIEW_EVENTS, VIEW_OTHER, VIEW_PAST = 5, 5, 5, 5, 3, 2
 VIEW_CHARS = 1200
+# Not under "Recent": bookkeeping, and what her history already shows where it happened (a reply cut off).
+VIEW_QUIET_EVENTS = ("item_added", "item_changed", "context_switched", "reply_interrupted")
 VIEW_HIDDEN_REFS = 5  # promises left out of the view, still named (id, start of its text) so she can reach them
 # Short labels for game contexts, by the session's profile.
 GAME_LABELS = {"minecraft_pack": "Minecraft", "minecraft_java": "Minecraft"}
@@ -118,7 +120,33 @@ def state(db: Session, user_id: uuid.UUID, *, lock: bool = False) -> MemoryManag
     row = db.scalar(query.with_for_update() if lock else query)
     if row.focus_context_id is None:  # the focused context was removed by a reset
         row.focus_context_id = general.id
+    elif row.focus_context_id != general.id and (at := _faded(db, user_id, row.focus_context_id)) is not None:
+        left = db.get(MemoryContext, row.focus_context_id)
+        row.focus_context_id = general.id
+        row.revision += 1
+        # Recorded as of when it faded (``focus_at`` reads these), once however many readers notice.
+        record_event(db, user_id, kind="context_switched", epistemic="reported", context_id=general.id, occurred_at=at,
+                     text=f"Turned to General (nothing more came of {left.label})",
+                     dedupe_key=f"focus-faded:{left.id}:{at.isoformat()}")
     return row
+
+
+def _faded(db: Session, user_id: uuid.UUID, context_id: uuid.UUID) -> datetime | None:
+    """When the focus on a context ran out, or None while it holds: ``memory_focus_hours`` after she last turned to
+    it, never while its game is being played. What was noted in it meanwhile doesn't count: whatever she notes goes
+    to the focus, so a focus would keep itself alive (Clash of Clans did for a month, 2026-11-26 to 2026-12-25)."""
+    turned = db.scalar(select(func.max(MemoryEvent.occurred_at)).where(
+        MemoryEvent.user_id == user_id, MemoryEvent.context_id == context_id, MemoryEvent.kind == "context_switched"))
+    context = db.get(MemoryContext, context_id)
+    last = turned or context.created_at
+    if context.source is not None:
+        for session in db.scalars(select(DesktopSession).where(
+                DesktopSession.owner_user_id == user_id, DesktopSession.profile_id == context.source)):
+            if session.state not in DESKTOP_TERMINAL_STATES:
+                return None
+            last = max(last, session.ended_at or last)
+    ends = last + timedelta(hours=get_settings().memory_focus_hours)
+    return ends if ends <= _now() else None
 
 
 def focused(db: Session, user_id: uuid.UUID) -> MemoryContext:
@@ -146,7 +174,7 @@ def focus(db: Session, user_id: uuid.UUID, context_id: uuid.UUID, *, reason: str
         raise MemoryError("closed", f'"{context.label}" is closed; it can only be remembered, not resumed')
     current = state(db, user_id, lock=True)
     _touch(context, _now())
-    if current.focus_context_id != context.id:
+    if current.focus_context_id != context.id or context.kind != "general":  # turning to it again renews it
         current.focus_context_id = context.id
         current.revision += 1
         record_event(db, user_id, kind="context_switched", text=f"Turned to {context.label}"
@@ -1253,7 +1281,7 @@ def view(db: Session, user_id: uuid.UUID, *, user_name: str | None = None, now: 
     intentions = ["  " + line(e) for e in mine
                   if e.kind in ("intention", "hypothesis", "decision")][:VIEW_ITEMS]
     events = list(db.scalars(select(MemoryEvent).where(
-        MemoryEvent.context_id == focus_ctx.id, MemoryEvent.kind.not_in(("item_added", "item_changed", "context_switched")),
+        MemoryEvent.context_id == focus_ctx.id, MemoryEvent.kind.not_in(VIEW_QUIET_EVENTS),
     ).order_by(MemoryEvent.id.desc()).limit(VIEW_EVENTS)))
     recent = ["  Recent: " + "; ".join(f"{_ago(e.occurred_at, now)} {e.text}" for e in reversed(events))] if events else []
     from app.services import observation_memory

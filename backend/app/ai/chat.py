@@ -229,7 +229,8 @@ def _cache_points(earlier: list[BaseMessage]) -> list[BaseMessage]:
     """The history with its last user message marked (``_cache_point``). The next turn's request still holds that
     message with everything before it unchanged, and OpenAI looks up earlier user messages' ends by itself, so it
     reads back through here: only the newest exchange, the moment and what this evaluation answers are sent fresh.
-    (A request writes at most four: this, the standing prompt and the implicit one at the message it answers.)
+    (A request writes at most four: this, the standing prompt, the day's older messages and the implicit one at the
+    message it answers.)
     """
     marked = list(earlier)
     at = next((i for i in range(len(marked) - 1, -1, -1) if isinstance(marked[i], HumanMessage)), None)
@@ -250,9 +251,13 @@ def _build_inputs(
     # request opens with the same text from one turn to the next, so OpenAI's prompt cache serves the standing
     # prompt and the history (services/chat.get_history keeps the window's start in place for several turns).
     earlier, last = list(messages[:-1]), list(messages[-1:])
+    # The day's older messages (services/chat._earlier_today) only ever grow at their end, while the newest ones are
+    # reworded when the window moves: a cache point of their own, so a move sends only the newest again.
+    day = [m for m in earlier if m.get("earlier")]
     lc_messages: list[BaseMessage] = [
         _cache_point(SystemMessage(standing)),
-        *_cache_points(to_lc_messages(earlier)),
+        *_cache_points(to_lc_messages(day)),
+        *_cache_points(to_lc_messages(earlier[len(day):])),
         SystemMessage(moment),
         *to_lc_messages(last),
     ]
@@ -287,7 +292,7 @@ async def _orchestrator_for(context: AgentRuntimeContext, queue: asyncio.Queue |
 
 
 def voice_model(context: AgentRuntimeContext) -> str | None:
-    """The model a voice turn talks with: the quick one, but her mind's own while she guides their trip (the owner's
+    """The model a voice turn talks with: ``voice_chat_model``, but her mind's own while she guides their trip (the owner's
     choice, 2026-12-24: asked "which way?" with the same facts, luna was wrong 4 times in 16, terra never in 25). It
     doesn't think first there either: they're waiting to hear."""
     settings = get_settings()
@@ -312,8 +317,7 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     back to the caller's stream as they're generated — see build_subagent_tool.
     """
     settings = get_settings()
-    # Voice turns run on a faster model: the user is waiting to *hear* the
-    # answer, so time-to-first-token dominates perceived latency. An explicit
+    # Voice turns run on a model of their own (settings.voice_chat_model). An explicit
     # override wins over both (nudges pin themselves to a cheap model).
     model = context.model_override or (
         settings.voice_chat_model if context.voice else None
@@ -358,7 +362,8 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     shown_only: set[str] = set()
     hands: frozenset[str] = frozenset()  # her phone-screen tools: thinking from their first answer on
     hands_model = None if context.model_override else settings.phone_control_model
-    base_model = model  # specialists keep the turn's usual model (their calls run without reasoning)
+    # Specialists keep the everyday model (their calls run without reasoning), not her voice's dearer one.
+    base_model = context.model_override or (settings.chat_model if context.voice else None)
     if context.voice and not context.model_override:
         model = voice_model(context)
     # In a game (a session on, or a game event woke her): her mind there thinks before it answers. An explicit

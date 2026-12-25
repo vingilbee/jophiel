@@ -557,11 +557,31 @@ def fresh_awareness(awareness: str | None, *, wake: bool, reported_at: str | Non
 # --------------------------------------------------------------------------- #
 
 
+AROUND_MESSAGES = 6
+AROUND_WITHIN = timedelta(minutes=30)
+
+
+def _said_before(ev: Evaluation) -> str:
+    """The last few things the two of them said before the message, for memory's search (``RecallRequest.around``):
+    a sentence spoken in the middle of a talk rarely says what it's about."""
+    with SessionLocal() as db:
+        message = db.get(ChatMessage, ev.trigger_message_id) if ev.trigger_message_id else None
+        if message is None or message.conversation_sequence is None:
+            return ""
+        rows = list(db.execute(select(ChatMessage.content).where(
+            ChatMessage.conversation_id == message.conversation_id, ChatMessage.content != "",
+            ChatMessage.conversation_sequence < message.conversation_sequence,
+            ChatMessage.created_at >= message.created_at - AROUND_WITHIN)
+            .order_by(ChatMessage.conversation_sequence.desc()).limit(AROUND_MESSAGES)).scalars())
+    return "\n".join(" ".join(text.split())[:200] for text in reversed(rows))
+
+
 def _memory(ev: Evaluation, query: str) -> None:
     """Memory's own search for this moment. When it fails, the answer before's references are re-read instead and
     the evaluation says the search failed (never "nothing found")."""
     turn = recall_references.for_reply(ev.user_id, ev.conversation_id, ev.trigger_message_id if not ev.is_wake
                                        else None, query, ev.zone,
+                                       around="" if ev.is_wake else _safely(lambda: _said_before(ev), ""),
                                        page_shown=ev.phone_scope is None)  # that wake's prompt leaves the page out
     status = turn.result.status
     searched = status != "failed"
