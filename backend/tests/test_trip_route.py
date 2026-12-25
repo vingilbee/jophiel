@@ -15,6 +15,7 @@ import pytest
 from app.ai import bearing
 from app.ai.tools import phone as phone_tools
 from app.core.config import get_settings
+from app.schemas.phone import GuidanceOut
 from app.services import google_maps, guidance, phone_actions, trip_route
 from app.workers import guidance as worker
 from db_support import database, db_env  # noqa: F401
@@ -42,7 +43,8 @@ def maps(trip, monkeypatch):  # noqa: F811
     settings = get_settings().model_copy(update={"google_maps_api_key": "test-key"})
     monkeypatch.setattr(google_maps, "get_settings", lambda: settings)
     monkeypatch.setattr(phone_tools, "get_settings", lambda: settings)
-    env = SimpleNamespace(steps=ROUTE, asked=[], positions=[], point=HERE, slow=None, lines=[], opened="done")
+    env = SimpleNamespace(steps=ROUTE, asked=[], positions=[], point=HERE, slow=None, lines=[], opened="done",
+                          fixes=[])  # (point, accuracy in metres) to answer with first
 
     def act(user, conversation, action, args, **kw):
         if action == "navigate_to":
@@ -50,6 +52,9 @@ def maps(trip, monkeypatch):  # noqa: F811
         env.positions.append(kw.get("quiet"))
         if env.slow is not None:
             env.slow.wait(10)
+        point, accuracy = env.fixes.pop(0) if env.fixes else (env.point, 5.0)
+        if point is not env.point:
+            return phone_actions.Outcome("done", uuid.uuid4(), "Phone returned a location", point, accuracy_m=accuracy)
         why = "Phone returned a location" if env.point else "Couldn't get your location (location is off)"
         return phone_actions.Outcome("done" if env.point else "failed", uuid.uuid4(), why, env.point,
                                      heading=bearing.Heading(0.0, "compass"))
@@ -114,6 +119,29 @@ def test_two_turns_that_fit_are_none():
     assert trip_route.match(steps, "Elm St") is None
     assert trip_route.match(steps, "Turn left onto Elm St") == 1
     assert trip_route.match(steps, "Elm St", 1) == 2  # the first is behind them
+
+
+# --- where the route begins ---
+
+
+def begins_at(asked):
+    at = asked["origin"]["location"]["latLng"]
+    return at["latitude"], at["longitude"]
+
+
+def test_a_rough_position_isnt_where_a_route_begins(trip, maps, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(trip_route, "ROUGH_PAUSE_SECONDS", 0.0)
+    maps.fixes = [((10.002, 20.0), 98.0)]
+    guided(trip, maps)
+    assert len(maps.positions) == 2 and [begins_at(a) for a in maps.asked] == [HERE]
+
+
+def test_never_a_good_one_the_best_of_them_is_used(trip, maps, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(trip_route, "ROUGH_PAUSE_SECONDS", 0.01)
+    monkeypatch.setattr(trip_route, "ROUGH_WAIT_SECONDS", 0.2)
+    maps.fixes = [((10.002, 20.0), 98.0), ((10.001, 20.0), 70.0), *[((10.003, 20.0), 120.0)] * 500]
+    guided(trip, maps)
+    assert [begins_at(a) for a in maps.asked] == [(10.001, 20.0)]
 
 
 # --- a trip she started ---------------------------------------------------------------------------------------------
@@ -261,6 +289,50 @@ def test_everything_goes_with_the_trip_and_nothing_of_it_is_logged(trip, maps): 
         db.commit()
     assert not any(trip.client.exists(k) for k in keys)
     assert rows(trip) and the_trip(trip).status == "ended"
+
+
+# --- the line the phone follows (PLAN_GPS_GUIDANCE.md, step 1) ---------------------------------------------------------
+
+
+def test_the_phone_gets_the_route_with_every_steps_own_line_and_is_told_when_it_comes(trip, maps):  # noqa: F811
+    begin_told = len(trip.told)
+    guided(trip, maps)
+    route = guidance.for_phone(trip.user)["trip"]["route"]
+    assert [s["turn"] for s in route["steps"]] == ["DEPART", "TURN_LEFT", "TURN_RIGHT", "TURN_LEFT"]
+    assert route["steps"][1]["words"] == "Turn left onto Elm St" and route["steps"][1]["metres"] == 120
+    assert route["steps"][0]["points"] == [[38.5, -120.2], [40.7, -120.95]]
+    assert len(trip.told) > begin_told + 1  # its first step, and the route once it was read
+    GuidanceOut.model_validate({"trip": guidance.for_phone(trip.user)["trip"]})
+    trip.report(shows("Oak Ave"))
+    trip.run()
+    assert guidance.for_phone(trip.user)["trip"]["route"]["id"] == route["id"]
+    trip.report(shows("Maple Way"))
+    trip.run()
+    assert guidance.for_phone(trip.user)["trip"]["route"]["id"] != route["id"]  # read again: another route
+    assert "38.5" not in now_lines(trip) and not any("38.5" in json.dumps({k: v for k, v in json.loads(x).items() if k != "at"})
+                                                     for x in trip.log.read_text().splitlines())
+
+
+def test_no_line_for_a_drive_or_for_a_trip_of_unknown_destination(trip, maps):  # noqa: F811
+    maps.go(mode="drive")
+    trip.report(shows("Elm St"), says_lines=True)
+    trip.use()["guide_trip"](turn="on")
+    trip.run()
+    assert "[TURN_LEFT]" in now_lines(trip) and guidance.for_phone(trip.user)["trip"]["route"] is None
+
+
+def test_the_old_route_isnt_followed_to_a_new_destination(trip, maps):  # noqa: F811
+    guided(trip, maps)
+    trip_route.going(trip.user, name="Harbour Museum", mode="walk", at=time.time(), over=True, place_id="museum")
+    assert guidance.for_phone(trip.user)["trip"]["route"] is None
+
+
+def test_a_part_of_the_way_without_words_leaves_no_hole_in_the_line(maps):
+    bare = {"distanceMeters": 20, "polyline": {"encodedPolyline": "_p~iF~ps|U"}}
+    maps.steps = [bare, *ROUTE[:2], bare, ROUTE[2]]
+    found = google_maps.route(google_maps.Waypoint(point=HERE), google_maps.Waypoint(address="x"), "walk", steps=True)
+    assert [len(s.points) for s in found.steps] == [3, 3, 2]
+    assert found.steps[0].points[0] == (38.5, -120.2) == found.steps[1].points[-1]
 
 
 def test_a_route_keeps_every_step_with_googles_name_for_the_turn(maps):

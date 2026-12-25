@@ -110,6 +110,8 @@ class Outcome:
     first_sent: bool = False
     # ``get_position``: where the phone points, when it could tell (PLAN_HEADING.md); in this process only.
     heading: bearing.Heading | None = field(default=None, repr=False)
+    # And how far out the point may be, in metres (two times in three it's nearer): None from a phone that didn't say.
+    accuracy_m: float | None = None
 
 
 class InvalidResult(ValueError):
@@ -522,7 +524,8 @@ def act(user_id: uuid.UUID, conversation_id: uuid.UUID, action: str, args: dict,
                 if not control and not quiet and (action != "get_position" or result["status"] != "done"):
                     _try_record(client, user_id, conversation_id, action_id, result["text"])
                 return Outcome(result["status"], action_id, result["text"], point, reason=result.get("reason"),
-                               screen=screen, first_sent=first_sent, heading=heading)
+                               screen=screen, first_sent=first_sent, heading=heading,
+                               accuracy_m=result.get("accuracy_m"))
     except (redis.RedisError, SQLAlchemyError, InvalidToken):
         log.warning("Phone action transport interrupted")
     if delivery is None:
@@ -623,6 +626,7 @@ def accept_result(
             if needs_point:
                 private = X25519PrivateKey.generate()
                 reply["key"] = _public_key(private)
+                reply["accuracy_m"] = result.data.accuracy_m  # says nothing of where: beside the sealed point
                 reply["point"] = _cipher(private, pending["public_key"], action_id).encrypt(
                     json.dumps([result.data.lat, result.data.lng, *_heading(action, result.data)]).encode()
                 ).decode()

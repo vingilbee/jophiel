@@ -89,6 +89,8 @@ class PhoneStateReport(BaseModel):
     # Live guidance: this phone app can say the lines she writes for a trip (services/guidance.py). Unreported (an
     # older app) = it can't, and she can't start guiding.
     says_lines: bool | None = None
+    # It can also place itself on Google's route by its own GPS and time her lines by that. Unreported = by Maps only.
+    follows_routes: bool | None = None
     observed_at: datetime | None = None
 
     def fields(self) -> dict:
@@ -204,11 +206,14 @@ class PhoneActionResultFrame(PhoneActionResult):
 class GuidanceLine(BaseModel):
     """One line she wrote for a trip (or Maps' own instruction, ``source`` "maps"). ``when``: "soon" waits for a pause,
     "now" cuts in, in ``cut_in_text``'s wording when someone is talking. ``step`` is null while it's for a step still to
-    come: it belongs to the one Maps words as ``step_text``. ``audio``: the wordings that can be fetched."""
+    come: it belongs to the one Maps words as ``step_text``. ``route_step``: it's for that step of ``route`` (from 0;
+    one past the last is the destination), timed by the phone's own place on it, not by Maps. ``audio``: the wordings
+    that can be fetched."""
 
     id: uuid.UUID
     step: int | None
     step_text: str
+    route_step: int | None = None
     source: Literal["her", "maps"]
     when: Literal["soon", "now"]
     distance_m: int
@@ -216,6 +221,23 @@ class GuidanceLine(BaseModel):
     cut_in_text: str | None
     audio: list[Literal["plain", "cut_in"]]
     sample_rate: int | None
+
+
+class GuidanceRouteStep(BaseModel):
+    """One step of Google's route: its instruction, then the line (``[lat, lng]``) walked from that turn to the next.
+    ``turn``: Google's name for it (TURN_LEFT). ``metres``: Google's own length of it."""
+
+    words: str
+    turn: str | None
+    metres: int
+    points: list[tuple[float, float]]
+
+
+class GuidanceRoute(BaseModel):
+    """Google's route for the trip, on foot, read from where they stood. ``id``: another one, another route."""
+
+    id: str
+    steps: list[GuidanceRouteStep]
 
 
 class GuidanceTrip(BaseModel):
@@ -226,6 +248,10 @@ class GuidanceTrip(BaseModel):
     # Which of the steps in a row in those same words it is (``NavigationState.step_repeat``): lines with a ``step``
     # belong to that one only.
     step_repeat: int = 0
+    # What her lines go by now: the phone's place on ``route``, or the distance Maps shows. "coming": the route is being
+    # read, and nothing is said meanwhile.
+    by: Literal["maps", "coming", "route"] = "maps"
+    route: GuidanceRoute | None = None
     lines: list[GuidanceLine]
 
 
@@ -233,6 +259,40 @@ class GuidanceOut(BaseModel):
     """The trip she's guiding, whole (null: none, so nothing is said)."""
 
     trip: GuidanceTrip | None
+
+
+class GuidanceWhere(BaseModel):
+    """Where along the route they are and which way they go, in metres along its line. ``going``: null, not known.
+    ``walked``: the way they last walked (null: they haven't yet, or left the route since). ``still_s``: seen standing
+    for this long. ``age_s``: how old the position it's from is. With ``on_route`` false only ``off_m`` says anything."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    to_turn_m: int = Field(ge=0, le=100_000)
+    since_turn_m: int = Field(ge=0, le=100_000)
+    on_route: bool
+    off_m: int = Field(ge=0, le=20_000_000)
+    going: Literal["with", "against", "stopped"] | None
+    walked: Literal["with", "against"] | None
+    still_s: int | None = Field(ge=0, le=86_400)
+    accuracy_m: int = Field(ge=0, le=10_000)
+    age_s: int = Field(ge=0, le=86_400)
+
+
+class GuidancePlace(BaseModel):
+    """Where the phone's own GPS puts them on the trip's route, by the route's steps, never a position: sent when
+    something about it changes, every few seconds besides (every 15 without a call), and when it can't follow the route
+    any more (``by`` "maps": lines go by what Maps shows) or can again. ``step``: the one whose turn was made last (0: the
+    way out). ``where``: for her to read; null while it can't be told. ``left``: they've left the route, away from its
+    line or walking back along it, so another one is read from where they are; sent until they're back on it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    route: str = Field(min_length=1, max_length=32)
+    step: int = Field(ge=0, le=100)
+    by: Literal["gps", "maps"]
+    where: GuidanceWhere | None = None
+    left: Literal["off", "against"] | None = None
 
 
 class GuidanceOutcome(BaseModel):

@@ -286,6 +286,15 @@ async def _orchestrator_for(context: AgentRuntimeContext, queue: asyncio.Queue |
             context.phone_control.finish()
 
 
+def voice_model(context: AgentRuntimeContext) -> str | None:
+    """The model a voice turn talks with: the quick one, but her mind's own while she guides their trip (the owner's
+    choice, 2026-12-24: asked "which way?" with the same facts, luna was wrong 4 times in 16, terra never in 25). It
+    doesn't think first there either: they're waiting to hear."""
+    settings = get_settings()
+    guiding = context.mind is not None and context.mind.trip_step is not None
+    return (settings.mind_model if guiding else None) or settings.voice_chat_model
+
+
 @asynccontextmanager
 async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = None):
     """Yield ``(agent, specs)`` for this user's turn.
@@ -317,7 +326,7 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         model = context.model_override or settings.mind_model
         context.mind.model = model or settings.chat_model
         lines = build_guidance_tools(context.user_id, context.conversation_id, zone=context.zone,
-                                     step=context.mind.trip_step or 0)
+                                     step=context.mind.trip_step or 0, route=context.mind.trip_route)
         for one in lines:
             one.description = name_people(one.description, context.user_name)
         yield build_agent(lines, model=model, reasoning=settings.wake_mind_reasoning_effort), []
@@ -350,6 +359,8 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
     hands: frozenset[str] = frozenset()  # her phone-screen tools: thinking from their first answer on
     hands_model = None if context.model_override else settings.phone_control_model
     base_model = model  # specialists keep the turn's usual model (their calls run without reasoning)
+    if context.voice and not context.model_override:
+        model = voice_model(context)
     # In a game (a session on, or a game event woke her): her mind there thinks before it answers. An explicit
     # override wins; her desktop's own model below wins over this.
     if (context.game is not None and not context.game_idle) or context.game_event is not None:
@@ -401,7 +412,8 @@ async def _assemble(context: AgentRuntimeContext, queue: asyncio.Queue | None = 
         # Guiding their Maps trip (services/guidance.py): the owner's reply turns and her come-backs about their own
         # request; listed on her other wakes, as read_person is.
         trip_tools = build_guidance_tools(context.user_id, context.conversation_id, zone=context.zone,
-                                          step=getattr(context.mind, "trip_step", None))
+                                          step=getattr(context.mind, "trip_step", None),
+                                          route=getattr(context.mind, "trip_route", None))
         direct_tools.extend(trip_tools)
         if not phone_reply and not owner_wake:
             shown_only.update(t.name for t in trip_tools)

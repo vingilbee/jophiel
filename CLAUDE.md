@@ -439,6 +439,51 @@ Words lost to the transcriber's echo (2026-12-24): a clip whose transcript is on
 since then (the owner's choice: 64 of 90 of their recorded sentences exactly right against 51-54).
 Phone: two sounds tell you without the screen (`src/voice/cues.ts`): up = the server saved it (`ack`), down = lost, say it
 again; none = the mic never took it for speech. No migration.
+Guidance by GPS, step 1: follow and record (2026-12-24, `PLAN_GPS_GUIDANCE.md`; nothing she says or reads changed): on a
+walk `trip_route` keeps the line of every step of Google's route (`google_maps.Step.points`) in its Redis record and serves
+it to the phone (`for_phone`, `GuidanceTrip.route`; another `id` = another route; none for a drive, transit or an unknown
+destination); the phone is told when one was read. Phone: `RouteTracker.kt` has GPS on (every 1-2 s) while there's a route
+and Maps shows the trip, `RouteFollow.kt` (pure) places each position on the line: step, metres to its turn, metres off it,
+going with / against / stopped or not known. Only the phone knows the place; so far it goes to a log on the phone alone
+(Developer screen, "Keep a GPS log", off by default). No migration.
+Guidance by GPS, step 2: her lines by the route (2026-12-24): migration `d8e3b5f1a7c4` (`guided_trips.guided_by` /
+`route_id` / `route_tries` / `route_write_at`, `guided_trip_lines.route_id` / `route_step`). On a walk to a place she sent
+Maps to, one evaluation writes the lines for all of the route's steps as soon as it's read (`guidance.claim_routes`,
+`say_at` by step number, the last number the destination), and the phone says each by its own measured distance to that turn.
+`trip_route.way` says what a trip goes by: `route`, `maps` (no known destination, no route, a drive, an app without
+`follows_routes`, or GPS too poor), or `coming` (the route is being read: nothing of Maps' is said, 30 s at most). By the
+route, Maps' words are never said, its steps start no writing, and they don't make a new route be read. The phone reports
+`PUT /api/phone/guidance/place` (route, step, `by` gps / maps), never a position; at `maps` the line she wrote for the route's
+step is served for the Maps step that fits it. "Rerouting..." is never said on any trip: Maps' words are said only for a
+step it gave a distance for (all 7 logged ones had none), no word matching. Off the route or walking back: step 4 below. The backend must be updated before the phone app: an older one refuses `follows_routes`.
+Guidance by GPS, step 3: what she knows when they ask (2026-12-24): the phone's place report also carries `where`
+(`GuidanceWhere`: metres to the next turn and from the last, on or off the route, walking with it / against it /
+standing, the way they last walked, its error and age; never a position), at once when one of those changes, else every
+5 s on a call and 15 s without. "Now", `where_am_i` and `get_route` read it as facts (`trip_route._where`): ahead and
+behind are by the way they last walked, "not known" until they've walked some 15 s; a stop or turning round shows 20 s
+to a minute late, and she's told so. On any trip she guides, the compass is never used for left / right / behind
+(`bearing.walked`: only a heading from moving counts). A place older than `trip_route.OLD_SECONDS` (30) gives no metres
+and no direction any more, only that it isn't known now and which turn came next then. The backend before the phone app here too. No migration.
+Guidance by GPS, step 4: off the route (2026-12-24): the phone alone decides they've left it (`RouteFollow.kt` `RouteLeft`,
+every limit in one place: away from the line by more than GPS explains, or walking back, for some seconds; not in a new
+route's first 40 s, not once arrived, never on poor GPS) and says so in its place report (`left`: `off` / `against`, no
+position). Only that reads another route, from where they are (`trip_route._left`), never Maps' words; one that couldn't be
+read leaves the old one and is tried again (`AGAIN_SECONDS`) while they're off it. Its lines are written as a first route's,
+told how they left the one before (`left_before`), and the new way out's line is what tells them: said at once, whichever way
+they walk, cutting in like a turn. The phone begins the new route with its last 30 s of positions (`RouteWalk`, memory
+only), so which way they go is known at once. The backend before the phone app here too. No migration.
+After the first real walks (2026-12-25): (1) phone: a sound that paused her before her reply's first audio left the player
+paused, so whole replies went unheard; the hold always resumes it now. (2) Far from the route isn't poor GPS: the phone's
+trust goes by the position's own error there (`RouteTrust.sure`), so they've left it and another route is read; walking
+well beside the line (a square) is placed too. (3) `get_position` waits up to 6 s for a position within 20 m
+(`Position.kt`), and its `accuracy_m` is on `Outcome`: a route isn't begun from one worse than `trip_route.ROUGH_M` (50)
+while a better one may come (12 s). (4) A user's message stops a check she scheduled too (`chat.stop_own_wakes`; not a
+result that's waited for, nor a follow-up with someone on the phone), and it comes due again a minute later, 6 times at
+most (`coordinator.rearm_wake`); a model call of her own loop silent for `agent.STALL_SECONDS` (45) is given up, tried once
+more if nothing had come. (5) On a call a due line waits up to 8 s for its audio instead of being shown. No migration;
+restart the workers.
+Voice while she guides a trip runs on `mind_model` (terra), without thinking first (`app/ai/chat.voice_model`, the
+owner's choice, 2026-12-24); all other voice stays on `voice_chat_model` (luna).
 
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
@@ -681,7 +726,9 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   outbox: her messages the user hasn't seen anywhere, re-checked when due), fcm.py (FCM HTTP v1);
                        #   promise_conditions.py: a promise's condition met wakes her once (never her own change);
                        #   guidance.py: a Maps trip she guides, its lines written and made ahead (worker `guidance`);
-                       #   trip_route.py: that trip's destination and Google's directions for it, as facts;
+                       #   trip_route.py: that trip's destination and Google's directions for it, as facts, and on
+                       #   foot the route's line for the phone to follow by GPS, and which of the two (route or
+                        #   Maps) a trip goes by;
                        #   phone_look.py: her come-backs to the phone (her own looks, which wakes get her hands);
                        #   strategy.py: her plans (plan_ahead's model call, the sitting's plan) and her strategy review;
                        #   coordinator.py: background thinking she started and the durable wake events that bring her

@@ -532,7 +532,9 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
         traffic = " with live traffic" if route.traffic_aware else ""
         estimate = f"About {minutes} min by {MODE_LABELS[route.mode]}, {distance}{traffic}."
         if here is not None:
-            estimate = "\n".join([estimate, *_way_out(route, here.heading)])
+            guided = await asyncio.to_thread(guidance.whereabouts, user_id)
+            facing = here.heading if guided is None else bearing.walked(here.heading)
+            estimate = "\n".join([estimate, *_way_out(route, facing), *(guided or ())])
         if route.transit:
             estimate = "\n".join([estimate, *_ride_lines(route)])
         return f"{TWO_WHEELER_FALLBACK} {estimate}" if route.fell_back else estimate
@@ -557,6 +559,8 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
             if result.point is None:
                 return result.text
             point, heading = result.point, result.heading
+            if await asyncio.to_thread(guidance.whereabouts, user_id) is not None:
+                heading = bearing.walked(heading)
         try:
             places = await asyncio.to_thread(google_maps.search, query, near=point, hours=True)
         except google_maps.MapsUnavailable:
@@ -580,7 +584,8 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
     async def where_am_i() -> str:
         """Use the phone's position once to name the user's current street or area when they ask where they are,
         and which way they face when the phone could tell (its direction of travel while moving, else its compass:
-        where the phone points, not always where they look)."""
+        where the phone points, not always where they look). On a trip you're guiding on foot it also reads where
+        along its route they are now, and the compass is left out: "Now" has the same from when this began."""
         if not get_settings().google_maps_api_key:
             return MAPS_UNAVAILABLE
         result = await position()
@@ -591,7 +596,12 @@ def build_phone_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, own_tur
         except google_maps.MapsUnavailable:
             return MAPS_UNAVAILABLE
         named = _display(address) if address else "Maps couldn't identify a street or area there."
-        return f"{named}\n{result.heading.describe()}" if result.heading is not None else named
+        guided = await asyncio.to_thread(guidance.whereabouts, user_id)
+        facing = result.heading if guided is None else bearing.walked(result.heading)
+        lines = [named, *([facing.describe()] if facing is not None else []), *(guided or ())]
+        if facing is None and result.heading is not None and not guided:
+            lines.append("Which way they face isn't known: the phone's compass only says where the phone points.")
+        return "\n".join(lines)
 
     @tool
     async def check_notifications(app: str) -> str:

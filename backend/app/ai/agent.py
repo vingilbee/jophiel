@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from functools import lru_cache
 from typing import Any
 
+import httpx
 from langchain_openai import ChatOpenAI
 from langchain_core.tools import BaseTool
 from langchain_core.messages import ToolMessage
@@ -33,6 +34,11 @@ from app.core.config import get_settings
 BASE_TOOLS: list[Any] = []
 
 
+# Her own loop: a call that sends nothing for this long is stuck, not thinking. Of some 900 calls the slowest first
+# word took 23 s; one that hung on a walk (2026-12-25) held her up for 4 minutes, with OpenAI's default at 10.
+STALL_SECONDS = 45.0
+
+
 def supports_reasoning_controls(model: str) -> bool:
     """Model families that accept ``reasoning_effort`` (others reject it)."""
     return model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
@@ -40,7 +46,7 @@ def supports_reasoning_controls(model: str) -> bool:
 
 @lru_cache
 def get_chat_model(model: str | None = None, reasoning: str | None = None,
-                   max_tokens: int | None = None) -> ChatOpenAI:
+                   max_tokens: int | None = None, stall_seconds: float | None = None) -> ChatOpenAI:
     """The OpenAI chat model. Streaming is driven by calling ``.astream``.
 
     ``model`` overrides ``settings.chat_model`` — voice turns pass a faster
@@ -50,6 +56,8 @@ def get_chat_model(model: str | None = None, reasoning: str | None = None,
     ``reasoning``: an effort for a model that reasons while it uses tools (her desktop turns), on the Responses
     API; None: ``settings.chat_reasoning_effort`` on Chat Completions. Sampling parameters are intentionally left
     at provider defaults. ``max_tokens``: the output limit (reasoning included); None: ``settings.chat_max_tokens``.
+    ``stall_seconds``: a call silent for this long is given up, and tried once more if nothing had come yet. Only for
+    calls that stream: one that doesn't is silent until it's whole (reviewers, the planner: OpenAI's own limits).
     """
     settings = get_settings()
     model_id = model or settings.chat_model
@@ -75,6 +83,9 @@ def get_chat_model(model: str | None = None, reasoning: str | None = None,
     # Connections kept between turns (and per event loop): app/ai/openai_http.py.
     kwargs["http_client"] = openai_http.sync_client()
     kwargs["http_async_client"] = openai_http.async_client()
+    if stall_seconds:
+        kwargs.update(timeout=httpx.Timeout(stall_seconds, connect=5.0), stream_chunk_timeout=stall_seconds,
+                      max_retries=1)
     return ChatOpenAI(**kwargs)
 
 
@@ -125,13 +136,16 @@ def build_agent(extra_tools: Sequence[BaseTool] = (), model: str | None = None, 
             return chat_model.bind_tools(shown)
         return chat_model.bind_tools(shown, tool_choice=allowed_tools(chat_model, callable_))
 
+    def loop_model(name: str | None, effort: str | None) -> ChatOpenAI:
+        return get_chat_model(name, effort, stall_seconds=STALL_SECONDS)
+
     if not hands or not (hands_model or (hands_reasoning and not reasoning)):
         if not shown_only:
-            return create_react_agent(get_chat_model(model, reasoning), tools=tools, pre_model_hook=pre_model_hook)
-        only = bound(get_chat_model(model, reasoning))
+            return create_react_agent(loop_model(model, reasoning), tools=tools, pre_model_hook=pre_model_hook)
+        only = bound(loop_model(model, reasoning))
         return create_react_agent(lambda state, runtime: only, tools=tools, pre_model_hook=pre_model_hook)
-    quick = bound(get_chat_model(model, reasoning))
-    thinking = bound(get_chat_model(hands_model or model, reasoning or hands_reasoning))
+    quick = bound(loop_model(model, reasoning))
+    thinking = bound(loop_model(hands_model or model, reasoning or hands_reasoning))
 
     def choose(state, runtime):
         used = any(isinstance(m, ToolMessage) and m.name in hands for m in state["messages"])

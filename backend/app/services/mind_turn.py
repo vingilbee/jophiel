@@ -87,6 +87,7 @@ class Evaluation:
     asking: list[uuid.UUID] = field(default_factory=list)  # questions of hers she asks in what she says now
     ended: str | None = None  # she marked that a talk ended (talk_ended): "over" or "new_subject"
     trip_step: int | None = None  # the step of a trip she's guiding, as "Now" shows it (services/guidance.py)
+    trip_route: str | None = None  # that trip's route, when her lines are for its steps
     not_kept: dict[uuid.UUID, str] = field(default_factory=dict)  # candidates her delivered words didn't carry out
 
     # --- what the prompt reads -------------------------------------------------------------- #
@@ -399,7 +400,8 @@ def _guiding(db, ev: Evaluation, now: datetime) -> list[str]:
         return []
     try:
         with db.begin_nested():
-            lines, ev.trip_step = guidance.describe(db, ev.user_id, now)
+            lines, ev.trip_step, ev.trip_route = guidance.describe(
+                db, ev.user_id, now, whole=ev.reason == GUIDANCE and ev.trip_route is not None)
         return lines
     except Exception:  # noqa: BLE001 - unknown is left out, never guessed
         logger.exception("mind_turn: reading the trip she's guiding failed")
@@ -639,15 +641,15 @@ def prepare_wake(*, job: ChatJob, info: dict[str, Any], user_name: str | None = 
 
 
 def prepare_guidance(*, user_id: uuid.UUID, conversation_id: uuid.UUID, turn_id: uuid.UUID, zone: str | None,
-                     user_name: str | None) -> Evaluation:
-    """A new step of a trip she's guiding wakes her to write its lines, beside any reply under way. Memory isn't
-    searched for it (she's told so): its lines have a moment to meet. Blocking."""
+                     user_name: str | None, route: str | None = None) -> Evaluation:
+    """A trip she's guiding wakes her to write its lines, beside any reply under way: for a new step, or for a whole
+    ``route``. Memory isn't searched for it (she's told so): its lines have a moment to meet. Blocking."""
     with SessionLocal() as db:
         latest = db.scalar(select(ChatMessage.id).where(
             ChatMessage.conversation_id == conversation_id, ChatMessage.role == "user")
             .order_by(ChatMessage.conversation_sequence.desc()).limit(1))
     ev = Evaluation(user_id=user_id, conversation_id=conversation_id, request_id=turn_id, reason=GUIDANCE,
-                    trigger_message_id=latest, zone=zone, user_name=user_name)
+                    trigger_message_id=latest, zone=zone, user_name=user_name, trip_route=route)
     _capture(ev, None)
     return ev
 
@@ -821,27 +823,34 @@ def _keep(ev: Evaluation, *, outcome: str, spoke: bool, assistant_message_id: uu
             if meant:  # questions she meant to ask in words that never went out: still unasked, eligible again
                 memory_manager.not_asked(db, ev.user_id, item_ids=meant)
             if delivery in ("failed", "cancelled", "partial"):
-                _retry_promise(db, ev, delivery)
+                _retry_wake(db, ev, delivery)
         db.commit()
 
 
 RETRIES = {"failed": (60, 300, 900), "cancelled": (60,), "partial": (60,)}
 
 
-def _retry_promise(db, ev: Evaluation, delivery: str) -> None:
-    """A due wake for a promise of hers whose words didn't reach them (an error, their message arriving while she
-    worded it, words cut off): its only wake isn't used up. The same intention comes due again shortly, a bounded
-    number of times, as a revision of its chain (``coordinator.rearm_promise``). Once per evaluation (the caller
-    holds its first record); never when she moved, dropped or kept it. A reply to their message that keeps it
-    closes the promise, and with it this wake."""
+def _retry_wake(db, ev: Evaluation, delivery: str) -> None:
+    """A due wake of hers that didn't get done (an error, their message arriving meanwhile, words cut off) isn't used
+    up. The same intention comes due again shortly, a bounded number of times, as a revision of its chain
+    (``coordinator.rearm_promise`` / ``rearm_wake``). Once per evaluation (the caller holds its first record); never
+    when she moved, dropped or kept it. A reply to their message that keeps a promise closes it, and with it this wake.
+    One without a promise is done once any of her words reached them, or when she set herself another; a follow-up with
+    someone on the phone has its own way back."""
     info = ev.wake or {}
     inp = info.get("input") or {}
-    if info.get("kind") != "wake" or not inp.get("item") or ev.deferred or ev.dropped:
+    if info.get("kind") != "wake" or ev.deferred or ev.dropped:
         return
     tries = sum(1 for r in inp.get("revisions") or [] if r.get("retry"))
     delays = RETRIES[delivery]
-    coordinator.rearm_promise(db, ev.user_id, uuid.UUID(inp["item"]), delay_seconds=delays[min(tries, len(delays) - 1)],
-                              reason=f"the attempt to keep it wasn't delivered ({delivery})")
+    delay = delays[min(tries, len(delays) - 1)]
+    if inp.get("item"):
+        coordinator.rearm_promise(db, ev.user_id, uuid.UUID(inp["item"]), delay_seconds=delay,
+                                  reason=f"the attempt to keep it wasn't delivered ({delivery})")
+    elif delivery != "partial" and not ev.scheduled and not inp.get("phone_follow_up"):
+        coordinator.rearm_wake(db, uuid.UUID(info["work_id"]), delay_seconds=delay,
+                               reason="they wrote while you were at it" if delivery == "cancelled"
+                               else "it failed before you were done")
 
 
 def _record(ev: Evaluation, *, outcome: str, reply: str, assistant_message_id: uuid.UUID | None,

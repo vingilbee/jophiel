@@ -54,7 +54,7 @@ def trip(db_env, monkeypatch, tmp_path):
         """One line-writing evaluation: the next script writes, with her real tools."""
         seen.append(SimpleNamespace(messages=messages, context=context))
         tools = {t.name: t for t in build_guidance_tools(context.user_id, context.conversation_id, zone=context.zone,
-                                                         step=context.mind.trip_step)}
+                                                         step=context.mind.trip_step, route=context.mind.trip_route)}
 
         async def use(name, **args):
             result = await tools[name].ainvoke(args)
@@ -93,12 +93,14 @@ def trip(db_env, monkeypatch, tmp_path):
             settle_loop()
 
     env.report, env.run = report, run
-    env.use = lambda step=None: {t.name: (lambda _t=t, **a: asyncio.run(_t.ainvoke(a)))
-                                 for t in build_guidance_tools(env.user, env.conversation, step=step)}
+    env.use = lambda step=None, route=None: {
+        t.name: (lambda _t=t, **a: asyncio.run(_t.ainvoke(a)))
+        for t in build_guidance_tools(env.user, env.conversation, step=step, route=route)}
     try:
         yield env
     finally:
         worker._writing.clear()
+        worker._making.clear()
         for key in client.scan_iter(f"*{env.user}*"):
             client.delete(key)
         client.close()
@@ -587,7 +589,7 @@ def test_her_history_has_the_trip_once_compactly_where_it_ended(trip):
     assert "Maps' own instruction stood in for yours 1 time" in text and "you stopped it" in text
     assert "Left in a bit" not in text and RIGHT["next_step"] not in text
     with trip.db() as db:
-        assert guidance.describe(db, trip.user, guidance._now()) == ([], None)
+        assert guidance.describe(db, trip.user, guidance._now()) == ([], None, None)
 
 
 # --- beside her replies ------------------------------------------------------------------------------------------------
@@ -643,7 +645,8 @@ def test_the_line_writing_evaluation_has_the_guidance_tools_alone(trip, monkeypa
     built = {}
     monkeypatch.setattr(ai_chat, "build_agent", lambda tools, **kw: built.update(tools=tools, **kw))
     context = AgentRuntimeContext(user_id=trip.user, user_name="Sam", conversation_id=trip.conversation,
-                                  guidance="a new step", mind=SimpleNamespace(trip_step=3, model=None))
+                                  guidance="a new step",
+                                  mind=SimpleNamespace(trip_step=3, trip_route=None, model=None))
 
     async def assemble():
         async with ai_chat._assemble(context):
