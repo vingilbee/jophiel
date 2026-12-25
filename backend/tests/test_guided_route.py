@@ -1,6 +1,7 @@
-"""A trip guided by Google's route and the phone's own GPS (PLAN_GPS_GUIDANCE.md, steps 2 and 3): her lines belong to
+"""A trip guided by Google's route and the phone's own GPS (PLAN_GPS_GUIDANCE.md, steps 2 to 4): her lines belong to
 the route's steps and are written once, Maps' words are never said on it, and Maps' flicker starts nothing; she reads how
-far the turn is and which way they go, by how they last walked and never by the compass. Real PostgreSQL and Redis; the phone's position, Google and her model's run are faked. Every street is made up."""
+far the turn is and which way they go, by how they last walked and never by the compass; when the phone says they've
+left the route, and only then, another one is read and written for. Real PostgreSQL and Redis; the phone's position, Google and her model's run are faked. Every street is made up."""
 from __future__ import annotations
 
 import asyncio
@@ -10,6 +11,7 @@ from datetime import timedelta
 
 import pytest
 
+from app.ai import bearing
 from app.ai.prompts import build_prompt_parts
 from app.schemas.phone import GuidanceOut
 from app.ai.tools import phone as phone_tools
@@ -62,8 +64,8 @@ def settle(trip, line_id, status="played"):  # noqa: F811
                            distance_m=18, at=None)
 
 
-def place(trip, step, by="gps", where=None):  # noqa: F811
-    guidance.placed(trip.user, route=the_trip(trip).route_id, step=step, by=by, where=where)
+def place(trip, step, by="gps", where=None, left=None):  # noqa: F811
+    guidance.placed(trip.user, route=the_trip(trip).route_id, step=step, by=by, where=where, left=left)
 
 
 def where(**more):
@@ -402,6 +404,124 @@ def test_stopping_and_starting_again_reads_and_writes_anew(trip, maps):  # noqa:
     assert on_route(trip) == [(0, "now", "turn 1")] and rows(trip, source="maps") == []
 
 
+# --- off the route -----------------------------------------------------------------------------------------------------------
+
+
+AGAIN = [step("Head south on Elm St", "DEPART", 50), step("Turn left onto Oak Ave", "TURN_LEFT", 90),
+         step("Turn left onto Birch Ln", "TURN_LEFT", 40)]
+OFF = {"on_route": False, "off_m": 48, "going": None, "walked": None}
+BACK = {"going": "against", "walked": "against"}
+
+
+@pytest.mark.parametrize("left, seen, says", [
+    ("against", BACK, "had them turned round on it, walking back the way they'd come"),
+    ("off", OFF, "had them off it, about 48 m from its line")])
+def test_left_the_route_another_one_is_read_from_there_and_written_for(trip, maps, monkeypatch, left, seen, says):  # noqa: F811
+    on_foot(trip, maps, writes(*ALL))
+    first = the_trip(trip).route_id
+    settle(trip, rows(trip, route_step=1)[0].id)
+    woken = []
+    monkeypatch.setattr(guidance, "wake", lambda *a: woken.append(1))
+    # Off it or walking back is a fact to read; only the phone's word that they've left it reads another one.
+    place(trip, 1, where=where(**seen))
+    trip.run()
+    assert not woken and len(maps.asked) == 1 and "being read" not in place_line(trip)
+    place(trip, 1, where=where(**seen), left=left)
+    assert woken and "New directions from where they are are being read now" in place_line(trip)
+    assert "New directions" in guidance.whereabouts(trip.user)[0]
+    assert "None of your lines is said" in place_line(trip)
+    woken.clear()
+    place(trip, 1, where=where(**seen), left=left)
+    assert not woken  # said again and again while it's so
+    maps.steps = AGAIN
+    monkeypatch.setattr(phone_actions, "act", lambda *a, **kw: phone_actions.Outcome(
+        "done", None, "Phone returned a location", (11.0, 21.0), heading=bearing.Heading(0.0, "course")))
+    trip.scripts.append(writes(line(1, text="turn round"), line(2, text="left on Oak"), line(4, text="there")))
+    told = len(trip.told)
+    trip.run(4)
+    assert maps.asked[-1]["origin"]["location"]["latLng"] == {"latitude": 11.0, "longitude": 21.0}
+    now = the_trip(trip)
+    assert now.route_id != first and now.guided_by == "route" and len(trip.told) > told
+    assert on_route(trip) == [(0, "now", "turn round"), (1, "now", "left on Oak"), (3, "now", "there")]
+    assert phone(trip)["route"]["id"] == now.route_id and len(phone(trip)["route"]["steps"]) == 3
+    assert {r.status for r in rows(trip, route_id=first)} == {"played", "passed"}
+    # Why she was woken, as facts, and what was said on the way before.
+    writing = trip.seen[-1].context
+    assert len(trip.seen) == 2 and "They've left the way you were guiding them on" in writing.guidance
+    assert says in writing.guidance and "No line of yours has told them" in writing.guidance
+    for words in (says, "1. Head south on Elm St", "seen from the way they were walking then)", '"turn 2" said at'):
+        assert words in writing.now
+    # A word on the old one that comes late changes nothing, and nothing Maps shows does.
+    guidance.placed(trip.user, route=first, step=1, by="gps", where=where(**seen), left=left)
+    trip.report(shows("Rerouting..."))
+    trip.run()
+    assert len(maps.asked) == 2 and len(trip.seen) == 2 and the_trip(trip).route_id == now.route_id
+    assert rows(trip, source="maps") == []
+
+
+def test_the_first_writing_says_nothing_of_a_way_before(trip, maps):  # noqa: F811
+    on_foot(trip, maps, writes(*ALL))
+    [writing] = trip.seen
+    assert "left the way" not in writing.context.guidance and "left the way" not in writing.context.now
+
+
+def test_another_route_that_cannot_be_read_leaves_the_one_there_is(trip, maps, monkeypatch):  # noqa: F811
+    on_foot(trip, maps, writes(*ALL))
+    first, lines = the_trip(trip).route_id, on_route(trip)
+    now, ahead = time.time, [0]
+    monkeypatch.setattr(trip_route.time, "time", lambda: now() + ahead[0])
+
+    def still_off():
+        place(trip, 1, where=where(**OFF), left="off")
+        trip.run()
+        return len(maps.positions)
+
+    maps.point = None
+    assert still_off() == 2 and still_off() == 2  # not every second
+    assert "couldn't be read at" in place_line(trip) and "location is off" in place_line(trip)
+    assert "tried again while they're off this way" in place_line(trip)
+    assert the_trip(trip).route_id == first and on_route(trip) == lines and the_trip(trip).guided_by == "route"
+    ahead[0] = 6
+    assert still_off() == 3
+    ahead[0] = 12
+    assert still_off() == 3
+    ahead[0] = 17
+    assert still_off() == 4
+    # Back on it by themselves: it goes on, and nothing is read.
+    ahead[0] = 60
+    place(trip, 1, where=where())
+    trip.run()
+    assert len(maps.positions) == 4 and "New directions" not in place_line(trip) and on_route(trip) == lines
+    # Off again, and now there's one.
+    maps.point, maps.steps = (11.0, 21.0), AGAIN
+    trip.scripts.append(writes(line(1, text="turn round")))
+    place(trip, 1, where=where(**OFF), left="off")
+    trip.run(4)
+    assert the_trip(trip).route_id != first and on_route(trip) == [(0, "now", "turn round")]
+
+
+def test_poor_gps_or_an_old_word_reads_no_other_route(trip, maps, monkeypatch):  # noqa: F811
+    on_foot(trip, maps, writes(*ALL))
+    place(trip, 1, where=where(**OFF), left="off")
+    place(trip, 1, by="maps", left="off")
+    trip.run()
+    assert len(maps.asked) == 1 and "being read" not in now_lines(trip)
+    place(trip, 1, where=where(**OFF), left="off")
+    now = time.time()
+    with monkeypatch.context() as later:
+        later.setattr(trip_route.time, "time", lambda: now + 60)
+        assert not trip_route.wanted(trip.user)
+    assert trip_route.wanted(trip.user)
+
+
+def test_on_the_way_out_only_its_own_line_is_said_off_the_route(trip, maps):  # noqa: F811
+    on_foot(trip, maps, writes(*ALL))
+    place(trip, 0, where=where(**OFF))
+    assert "None of your lines but step 1's is said until they're back on it" in place_line(trip)
+    place(trip, 0, where=where(**BACK))
+    assert "None of your lines but step 1's is said while they walk back" in place_line(trip)
+
+
 # --- what's kept, and the phone's side ----------------------------------------------------------------------------------------
 
 
@@ -410,8 +530,9 @@ def test_the_log_and_the_place_hold_no_street_and_no_position(trip, maps):  # no
     place(trip, 2, where=where())
     settle(trip, rows(trip, route_step=2)[0].id)
     text = trip.log.read_text()
-    assert not any(word in text for word in ("Elm", "Oak", "Lumen", "turn 3", "38.5"))
     entries = [json.loads(x) for x in text.splitlines()]
+    logged = json.dumps([{k: v for k, v in e.items() if k != "at"} for e in entries])  # a time can read like a position
+    assert not any(word in logged for word in ("Elm", "Oak", "Lumen", "turn 3", "38.5"))
     [written] = [e for e in entries if e["op"] == "written"]
     assert written["route"] is True and written["kept"] == 5
     assert (entries[-1]["by"], entries[-1]["route_step"], entries[-1]["at_m"]) == ("route", 2, 18)
@@ -424,7 +545,9 @@ def test_the_phone_says_where_on_the_route_it_is(channel, monkeypatch):  # noqa:
     put = lambda body, token=channel.token: channel.client.put(  # noqa: E731
         "/api/phone/guidance/place", headers=headers(token), json=body).status_code
     assert put({"route": "r1", "step": 2, "by": "gps"}) == 204
-    assert said == [(channel.user, {"route": "r1", "step": 2, "by": "gps", "where": None})]
+    assert said == [(channel.user, {"route": "r1", "step": 2, "by": "gps", "where": None, "left": None})]
+    assert put({"route": "r1", "step": 2, "by": "gps", "left": "off"}) == 204 and said[-1][1]["left"] == "off"
+    assert put({"route": "r1", "step": 2, "by": "gps", "left": "lost"}) == 422
     assert put({"route": "r1", "step": 2, "by": "gps", "where": where()}) == 204 and said[-1][1]["where"] == where()
     assert put({"route": "r1", "step": 2, "by": "gps", "where": where(lat=1.0)}) == 422
     assert put({"route": "r1", "step": 2, "by": "gps", "where": where(walked="stopped")}) == 422

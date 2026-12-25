@@ -1,7 +1,8 @@
 """The guidance worker (services/guidance.py): follows every trip she's guiding and runs the evaluations of her mind
 that only write its lines, beside any reply she's in (the owner's decision, 2026-12-23: only these run alongside;
-everything else stays one job at a time per conversation): one for the whole route on a trip that goes by Google's, else
-one for each new step Maps stayed on. It also makes the lines' audio, the nearest first.
+everything else stays one job at a time per conversation): one for the whole route on a trip that goes by Google's
+(again for another one, read when they leave it), else one for each new step Maps stayed on. It also makes the lines'
+audio, the nearest first.
 
 ``run_once`` never waits for a model: it brings the trips up to the phone's last report, then starts what's due on
 the chat worker's turn loop (its connections are warm). A step that passes while its lines are being written stops
@@ -99,6 +100,7 @@ def _prepare(trip_id: uuid.UUID, step: int | None, route: str | None):
         # A step Maps flickered back to can be written for again, and so can a route whose run failed.
         run = f"step:{step}:{trip.revision}" if route is None else f"route:{route}:{trip.route_tries}"
         seq = trip.step_seq
+    left = trip_route.left_before(user_id, route, lambda at: guidance._clock(at, zone)) if route is not None else None
     ev = mind_turn.prepare_guidance(user_id=user_id, conversation_id=conversation_id, zone=zone, user_name=name,
                                     turn_id=uuid.uuid5(trip_id, run), route=route)
     now = ev.situation()
@@ -110,14 +112,17 @@ def _prepare(trip_id: uuid.UUID, step: int | None, route: str | None):
     context = AgentRuntimeContext(
         user_id=user_id, user_name=name, personality=chat_worker._personality(), talk_notes=notes, talk_watch=watch,
         working_memory=memory_manager.view_for(user_id, user_name=name), now=now,
-        turn_boundary=ev.boundary(), mind=ev, guidance=_why(replying, route), zone=zone, turn_id=ev.request_id,
+        turn_boundary=ev.boundary(), mind=ev, guidance=_why(replying, route, left), zone=zone, turn_id=ev.request_id,
         conversation_id=conversation_id)
     return ev, [*history, {"role": "user", "content": prompts.WAKE_TRIGGER}], context, came
 
 
-def _why(replying: uuid.UUID | None, route: str | None) -> str:
-    """Why she's awake, as facts: what this evaluation is, and the reply she's giving beside it."""
-    lines = [("The directions for the trip you're guiding are here (under Now: every step of the way, the lines waiting "
+def _why(replying: uuid.UUID | None, route: str | None, left: str | None = None) -> str:
+    """Why she's awake, as facts: what this evaluation is, and the reply she's giving beside it. ``left``: how they left
+    the way before this one."""
+    lines = [((f"They've left the way you were guiding them on: {left}. No line of yours has told them. New directions "
+               "from where they were then are here" if left else "The directions for the trip you're guiding are here")
+              + " (under Now: every step of the way, the lines waiting "
               "and what was said so far). You're woken for them this once: their phone follows the way by its own GPS "
               "and says what you keep now, step by step, until they arrive. They're on their way already, and lines "
               "reach their phone when the answer you give them in ends: the first steps' own, in a short answer "

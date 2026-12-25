@@ -13,7 +13,9 @@ A trip goes by one of two things (``guided_by``, kept by ``_go_by``):
   (services/trip_route.py). One evaluation writes the lines for the whole route when it arrives, each for a step by its
   number, and the phone says them by its own measured distance. Maps' words are never said, and nothing Maps shows
   starts anything. While the phone can't place itself (``GuidancePlace`` "maps") the same lines go by the Maps step
-  they fit (``_served_now``). ``coming``: that route is being read, so Maps' words wait.
+  they fit (``_served_now``). ``coming``: that route is being read, so Maps' words wait. When the phone says they've
+  left the route, another one is read from where they are and its lines are written the same way: the new way out's is
+  what tells them.
 - **What Maps shows**, on every other trip: as follows.
 
 Code keeps the facts:
@@ -366,9 +368,11 @@ def route_written(trip_id: uuid.UUID, route_id: str, *, ok: bool) -> None:
         db.commit()
 
 
-def placed(user_id: uuid.UUID, *, route: str, step: int, by: str, where: dict | None = None) -> None:
-    """Where on the route the phone is, by its own GPS. The worker looks at once when that changes what it goes by."""
-    if trip_route.placed(user_id, route=route, step=step, by=by, where=where):
+def placed(user_id: uuid.UUID, *, route: str, step: int, by: str, where: dict | None = None,
+           left: str | None = None) -> None:
+    """Where on the route the phone is, by its own GPS. The worker looks at once when that changes what it goes by,
+    and when they've left it: another one is read then."""
+    if trip_route.placed(user_id, route=route, step=step, by=by, where=where, left=left):
         wake()
 
 
@@ -664,7 +668,8 @@ def describe(db, user_id: uuid.UUID, now: datetime, *,
         out += [f'  - For a later step, "{r.step_text}": {_line_words(r, zone)}'
                 for r in by_maps if r.step_seq is None and r.status in UNSAID]
     # What became of the ones before: for writing a whole route, its own are beside their steps instead.
-    before = [r for r in lines if (r.route_id is not None and r.status in SETTLED and not whole)
+    before = [r for r in lines if (r.route_id is not None and r.status in SETTLED
+                                   and not (whole and r.route_id == trip.route_id))
               or (r.step_seq is not None and (by_route or r.step_seq != trip.step_seq)
                   and not (by_route and r.status in UNSAID))]
     before.sort(key=lambda r: r.settled_at or r.created_at)

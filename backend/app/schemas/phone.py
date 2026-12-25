@@ -283,7 +283,8 @@ class GuidancePlace(BaseModel):
     """Where the phone's own GPS puts them on the trip's route, by the route's steps, never a position: sent when
     something about it changes, every few seconds besides (every 15 without a call), and when it can't follow the route
     any more (``by`` "maps": lines go by what Maps shows) or can again. ``step``: the one whose turn was made last (0: the
-    way out). ``where``: for her to read; null while it can't be told."""
+    way out). ``where``: for her to read; null while it can't be told. ``left``: they've left the route, away from its
+    line or walking back along it, so another one is read from where they are; sent until they're back on it."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -291,6 +292,7 @@ class GuidancePlace(BaseModel):
     step: int = Field(ge=0, le=100)
     by: Literal["gps", "maps"]
     where: GuidanceWhere | None = None
+    left: Literal["off", "against"] | None = None
 
 
 class GuidanceOutcome(BaseModel):

@@ -282,7 +282,8 @@ def test_the_phone_gets_the_route_with_every_steps_own_line_and_is_told_when_it_
     trip.report(shows("Maple Way"))
     trip.run()
     assert guidance.for_phone(trip.user)["trip"]["route"]["id"] != route["id"]  # read again: another route
-    assert "38.5" not in now_lines(trip) and "38.5" not in trip.log.read_text()
+    assert "38.5" not in now_lines(trip) and not any("38.5" in json.dumps({k: v for k, v in json.loads(x).items() if k != "at"})
+                                                     for x in trip.log.read_text().splitlines())
 
 
 def test_no_line_for_a_drive_or_for_a_trip_of_unknown_destination(trip, maps):  # noqa: F811

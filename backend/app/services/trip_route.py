@@ -5,8 +5,10 @@ foot is often a bare street name with no left or right: Google's route from wher
   (``reported``, from the phone's navigation reports). A trip they started in Maps themselves has no known
   destination, and that's what she reads: never a guess.
 - The route is read (``keep``, a background thread of workers/guidance.py) when the trip starts and for a new
-  destination. One the phone follows by its own GPS stays, whatever Maps shows: a reading again would only make the
-  phone lose which way they go. On any other trip it's read again when a step that stayed doesn't fit it (a reroute).
+  destination. One the phone follows by its own GPS stays, whatever Maps shows, until the phone says they've left it
+  (``GuidancePlace.left``: away from its line, or walking back along it): then another one is read from where they are,
+  and it says so to her (``left``). Couldn't it be read, the one there was stays and it's tried again while they're off
+  it. On any other trip it's read again when a step that stayed doesn't fit it (a reroute).
 - It can differ from the one Maps is on. Each Maps step is matched to one of its steps by Maps' words
   (``match``: Google's own field for the turn is kept beside them, no reading of words for a left or right). With no
   single fit both are shown and said to differ.
@@ -46,6 +48,7 @@ WINDOW = 3  # how many of the route's coming steps a Maps step is looked for in
 AHEAD = 4  # steps shown to her: the one Maps is at and what follows, or the first ones
 LEAST_LETTERS = 3  # Maps' words shorter than this say too little to find a step by
 OLD_SECONDS = 30  # a place on the route older than this (some 40 m of walking) says nothing of where they are now
+AGAIN_SECONDS = (5, 10, 20, 40)  # another route that couldn't be read is tried again after this long, while they're off it
 FOLLOWED = ("walk",)  # the ways of going whose line the phone gets (the owner's order: walking first)
 MOVING = {"walk": "walking", "drive": "driving", "two_wheeler": "two-wheeler", "bicycle": "cycling",
           "transit": "transit"}
@@ -197,9 +200,10 @@ def way(user_id: uuid.UUID, state: phone_state.PhoneState | None, since: float) 
     return "maps" if lost else "route", route["id"]
 
 
-def placed(user_id: uuid.UUID, *, route: str, step: int, by: str, where: dict | None = None) -> bool:
+def placed(user_id: uuid.UUID, *, route: str, step: int, by: str, where: dict | None = None,
+           left: str | None = None) -> bool:
     """The phone's own word on where on the route they are (``where``: schemas ``GuidanceWhere``; the last one stays
-    while its GPS can't tell). True when what the trip goes by changed."""
+    while its GPS can't tell), and that they've left it. True when what the trip goes by changed, or is to."""
     client = presence._client()
     try:
         if client is None:
@@ -210,11 +214,14 @@ def placed(user_id: uuid.UUID, *, route: str, step: int, by: str, where: dict | 
             place["where"] = {**where, "step": step, "at": now - where["age_s"]}
         elif was is not None and was["route"] == route and "where" in was:
             place["where"] = was["where"]
+        before = was if was is not None and was["route"] == route else {}
+        if left is not None:
+            place["left"] = {"why": left, "at": (before.get("left") or {}).get("at", now)}
         client.set(_place_key(user_id), json.dumps(place), ex=TTL_SECONDS)
     except redis.RedisError:
         log.warning("trip_route: a place on the route couldn't be kept")
         return False
-    return by != (was["by"] if was is not None and was["route"] == route else "gps")
+    return by != before.get("by", "gps") or (left is not None and "left" not in before)
 
 
 def _place(client, user_id: uuid.UUID, route: dict) -> dict | None:
@@ -304,13 +311,26 @@ def _arriving(to: dict, text: str | None) -> bool:
 # --------------------------------------------------------------------------- #
 
 def wanted(user_id: uuid.UUID) -> bool:
-    """A known destination that has no route yet: read at once, not when the step has stayed."""
-    client = presence._client()
+    """A known destination that has no route yet, or whose route they've left: read at once, not when the step has
+    stayed."""
+    client, now = presence._client(), time.time()
     try:
         to, route = _get(client, _to_key(user_id)), _get(client, _route_key(user_id))
+        if not _known(to, now):
+            return False
+        return route is None or route["to_at"] != to["at"] or _left(client, user_id, route, now) is not None
     except redis.RedisError:
         return False
-    return _known(to, time.time()) and (route is None or route["to_at"] != to["at"])
+
+
+def _left(client, user_id: uuid.UUID, route: dict, now: float) -> dict | None:
+    """The phone's word that they've left this route, when another one is to be read now."""
+    place, failed = _place(client, user_id, route), route.get("failed")
+    if place is None or "left" not in place or place["by"] != "gps" or now - place["at"] > OLD_SECONDS:
+        return None
+    if failed and now < failed["at"] + AGAIN_SECONDS[min(failed["tries"], len(AGAIN_SECONDS)) - 1]:
+        return None
+    return {"off_m": place["where"]["off_m"] if "where" in place else None, **place["left"]}
 
 
 def keep(trip_id: uuid.UUID) -> None:
@@ -337,7 +357,10 @@ def _keep(trip_id: uuid.UUID) -> bool:
     to, route = _get(client, _to_key(user_id)), _get(client, _route_key(user_id))
     if not _known(to, time.time()):
         return False
+    left = None
     if route is not None and route["to_at"] == to["at"]:
+        left = _left(client, user_id, route, time.time())
+    if left is None and route is not None and route["to_at"] == to["at"]:
         found = _at(route, seq, text, _place(client, user_id, route))
         if found is not None:
             _keep_at(client, user_id, route, seq, found)
@@ -346,7 +369,7 @@ def _keep(trip_id: uuid.UUID) -> bool:
             return False
         if _lined(route) and _can_follow(to, phone_state.read(user_id)):
             return False  # the phone follows this one: Maps' words don't take it away
-    read = _read(user_id, conversation_id, trip_id, seq, to)
+    read = _read(user_id, conversation_id, trip_id, seq, to, left)
     with SessionLocal() as db:
         trip = db.get(GuidedTrip, trip_id)
         if trip is None or trip.status != "on":
@@ -354,20 +377,30 @@ def _keep(trip_id: uuid.UUID) -> bool:
         revision = trip.revision
     if (now_to := _get(client, _to_key(user_id))) is None or now_to["at"] != to["at"]:
         return True
+    if left is not None and not _lined(read):
+        # The one they left is still the best there is: they may come back to it.
+        tries = (route.get("failed") or {}).get("tries", 0) + 1
+        _edit(client, _route_key(user_id), lambda r: r and (
+            {**r, "failed": {"at": time.time(), "tries": tries, "why": read["why"] or "Google gave no line to follow"}}
+            if r["id"] == route["id"] else r))
+        return False
     found = match(read["steps"], text)
     if found is not None:
         read["at"][str(seq)] = found
     client.set(_route_key(user_id), json.dumps(read), ex=TTL_SECONDS)
     guidance.tell_phone(user_id, trip_id, revision)  # the line it follows is another one, or gone
+    guidance.wake()  # her lines for it are written now
     return True
 
 
-def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, seq: int, to: dict) -> dict:
+def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, seq: int, to: dict,
+          left: dict | None = None) -> dict:
+    """``left``: they left the route before this one, and how."""
     from app.services import guidance, phone_actions
 
     began = time.time()
     read = {"id": uuid.uuid4().hex, "to_at": to["at"], "read_at": began, "step": seq, "steps": [], "at": {}, "why": None, "way_out": None,
-            "metres": None, "seconds": None}
+            "metres": None, "seconds": None, "left": left}
     here = phone_actions.act(user_id, conversation_id, "get_position", {}, quiet=True)
     placed_at = time.time()
     if here.point is None:
@@ -395,7 +428,7 @@ def _read(user_id: uuid.UUID, conversation_id: uuid.UUID, trip_id: uuid.UUID, se
         if not read["steps"] and read["why"] is None:
             read["why"] = "Google gave no route with steps from there"
     guidance.note({"op": "route", "trip": str(trip_id), "step": seq, "ok": bool(read["steps"]),
-                   "steps": len(read["steps"]), "position_ms": round((placed_at - began) * 1000),
+                   "left": left and left["why"], "steps": len(read["steps"]), "position_ms": round((placed_at - began) * 1000),
                    "route_ms": round((time.time() - placed_at) * 1000)})
     return read
 
@@ -502,9 +535,12 @@ def _where(route: dict, to: dict, place: dict, clock) -> str | None:
              else f"; good to about {where['accuracy_m']} m)")
     # By Maps' distance (GPS too poor) her lines go on whatever this says.
     by_gps = place["by"] == "gps"
+    # The way out's line is said wherever they are.
+    unsaid = "None of your lines but step 1's is said" if on == 0 else "None of your lines is said"
     if not where["on_route"]:
         return (f"{when} their phone's GPS had them off the route, about {where['off_m']} m from its line. Which way "
-                "they go there isn't known." + (" None of your lines is said until they're back on it." if by_gps else ""))
+                "they go there isn't known." + (f" {unsaid} until they're back on it." if by_gps else "")
+                + _being_read(route, place, clock))
     made = f"; the turn of step {on + 1} was {where['since_turn_m']} m behind them" if on else ""
     late = " A stop or turning round shows in this only 20 s to a minute later."
     if where["going"] == "with":
@@ -513,7 +549,7 @@ def _where(route: dict, to: dict, place: dict, clock) -> str | None:
     if where["going"] == "against":
         return (f"{when} their phone's GPS had them walking back along the route, the wrong way: {target} was {metres} m "
                 "behind them (its left or right is for someone coming along the route)."
-                + (" None of your lines is said while they walk back." if by_gps else "") + late)
+                + (f" {unsaid} while they walk back." if by_gps else "") + late + _being_read(route, place, clock))
     out = (f"{when} their phone's GPS had them standing still, for at least {where['still_s']} s by then."
            if where["going"] == "stopped" and where["still_s"] is not None
            else f"{when} their phone's GPS couldn't tell whether they walk or stand.")
@@ -524,6 +560,37 @@ def _where(route: dict, to: dict, place: dict, clock) -> str | None:
                 f"{metres} m behind them.")
     return (f"{out} Along the route, {target} is {metres} m on{made}. Which of their directions that is, ahead, behind, "
             "left or right, isn't known until they've walked some 15 s.")
+
+
+def _being_read(route: dict, place: dict, clock) -> str:
+    """What's done about it, once the phone says they've left the route."""
+    if "left" not in place or place["by"] != "gps":
+        return ""
+    if (failed := route.get("failed")) is not None:
+        at = clock(datetime.fromtimestamp(failed["at"], timezone.utc))
+        return (f" New directions from where they are couldn't be read at {at}: {failed['why']}. It's tried again while "
+                "they're off this way.")
+    return " New directions from where they are are being read now; the lines for those are written when they're here."
+
+
+def _after(route: dict, clock) -> str | None:
+    """How they left the route before this one."""
+    if (left := route.get("left")) is None:
+        return None
+    at = clock(datetime.fromtimestamp(left["at"], timezone.utc))
+    if left["why"] == "against":
+        return f"at {at} their phone's GPS had them turned round on it, walking back the way they'd come"
+    far = f", about {left['off_m']} m from its line" if left["off_m"] is not None else ""
+    return f"at {at} their phone's GPS had them off it{far}"
+
+
+def left_before(user_id: uuid.UUID, route_id: str, clock) -> str | None:
+    """How they left the way they were on when this route was read. None: it's the trip's first, or it isn't there."""
+    try:
+        route = _get(presence._client(), _route_key(user_id))
+    except redis.RedisError:
+        return None
+    return _after(route, clock) if route is not None and route["id"] == route_id else None
 
 
 def whereabouts(trip: GuidedTrip, clock) -> list[str]:
@@ -559,7 +626,10 @@ def directions(trip: GuidedTrip, clock, lines: dict[int, list[str]], waiting: se
         return clock(datetime.fromtimestamp(when, timezone.utc))
 
     steps, on = route["steps"], place["step"] if place else 0
-    way_out = f" (from there the route sets off {route['way_out']})" if route["way_out"] and on == 0 else ""
+    way_out = f" (it sets off {route['way_out']}" if route["way_out"] and on == 0 else ""
+    if way_out:
+        way_out += ")" if route["way_out"] in bearing.COMPASS else ", seen from the way they were walking then)"
+    after = f". They'd left the way before this one: {left}" if (left := _after(route, clock)) else ""
     told = _where(route, to, place, clock) if place is not None else None
     if told:
         where = "The way itself"
@@ -577,12 +647,12 @@ def directions(trip: GuidedTrip, clock, lines: dict[int, list[str]], waiting: se
                "step and the distance Maps shows, and Maps' own words stand in for a step without one")
     out = [f"- It goes to {to['name']}, {MOVING.get(to['mode'], to['mode'])} (you sent Maps there at {at(to['at'])}).",
            *([f"- Where they are: {told}"] if told else []),
-           f"- Google's directions, read at {at(route['read_at'])} from where they stood{way_out}. {follows}. {where}:"]
+           f"- Google's directions, read at {at(route['read_at'])} from where they stood{after}. {follows}. {where}:"]
     end = len(steps)  # the destination, numbered after the last step
     shown = range(end + 1) if whole else range(min(on, end), min(on + AHEAD, end + 1))
     for i in shown:
         out.append((f"  - {_step_line(steps, i)}" if i < end else f"  - {end + 1}. {to['name']}: where it ends")
-                   + (" (behind them)" if i < on else ""))
+                   + (way_out if i == 0 else "") + (" (behind them)" if i < on else ""))
         out += [f"    - {line}" for line in lines.get(i, ())]
     if left := end - shown[-1]:
         kept = sum(i > shown[-1] for i in waiting)

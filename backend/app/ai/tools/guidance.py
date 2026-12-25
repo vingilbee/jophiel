@@ -28,7 +28,7 @@ def build_guidance_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, zone
         them each turn as they come to it. For a trip under way in Maps, whoever started it, or one just being
         started; a new destination carries it over. While it's on, you're woken by itself to write its lines (say_at),
         beside whatever you two are talking about: once for the whole way when they're walking somewhere you sent Maps
-        to, else at every new step of the trip. No come_back_to is needed for that.
+        to (and again, with new directions, if they leave it), else at every new step of the trip. No come_back_to is needed for that.
 
         turn: "on" when they want you to guide them; "off" when they don't any more. It also ends by itself when Maps
         shows no trip: they arrived or closed it. Turning it off leaves Maps running.
@@ -74,7 +74,8 @@ def build_guidance_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, zone
         step is behind them, it isn't said at all. They hear it and may not be looking at Maps. When no call is on, it
         reaches them as a notification with a buzz instead.
 
-        step: its number in the directions under Now; the last number is the destination itself.
+        step: its number in the directions under Now; the last number is the destination itself. Step 1 is the way out
+        from where they stood: its line is said at once, whichever way they're going by then.
         text: what you say, as it should be heard.
         metres_before: how far before the step's point (where the turn is) they are when it starts. They keep moving
         while you speak: on foot about 1.4 metres a second. GPS places them to within some metres, so nearer than 10

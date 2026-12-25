@@ -455,8 +455,7 @@ Maps to, one evaluation writes the lines for all of the route's steps as soon as
 route, Maps' words are never said, its steps start no writing, and they don't make a new route be read. The phone reports
 `PUT /api/phone/guidance/place` (route, step, `by` gps / maps), never a position; at `maps` the line she wrote for the route's
 step is served for the Maps step that fits it. "Rerouting..." is never said on any trip: Maps' words are said only for a
-step it gave a distance for (all 7 logged ones had none), no word matching. Off the route or walking back: nothing is said
-until step 4. The backend must be updated before the phone app: an older one refuses `follows_routes`.
+step it gave a distance for (all 7 logged ones had none), no word matching. Off the route or walking back: step 4 below. The backend must be updated before the phone app: an older one refuses `follows_routes`.
 Guidance by GPS, step 3: what she knows when they ask (2026-12-24): the phone's place report also carries `where`
 (`GuidanceWhere`: metres to the next turn and from the last, on or off the route, walking with it / against it /
 standing, the way they last walked, its error and age; never a position), at once when one of those changes, else every
@@ -465,6 +464,14 @@ behind are by the way they last walked, "not known" until they've walked some 15
 to a minute late, and she's told so. On any trip she guides, the compass is never used for left / right / behind
 (`bearing.walked`: only a heading from moving counts). A place older than `trip_route.OLD_SECONDS` (30) gives no metres
 and no direction any more, only that it isn't known now and which turn came next then. The backend before the phone app here too. No migration.
+Guidance by GPS, step 4: off the route (2026-12-24): the phone alone decides they've left it (`RouteFollow.kt` `RouteLeft`,
+every limit in one place: away from the line by more than GPS explains, or walking back, for some seconds; not in a new
+route's first 40 s, not once arrived, never on poor GPS) and says so in its place report (`left`: `off` / `against`, no
+position). Only that reads another route, from where they are (`trip_route._left`), never Maps' words; one that couldn't be
+read leaves the old one and is tried again (`AGAIN_SECONDS`) while they're off it. Its lines are written as a first route's,
+told how they left the one before (`left_before`), and the new way out's line is what tells them: said at once, whichever way
+they walk, cutting in like a turn. The phone begins the new route with its last 30 s of positions (`RouteWalk`, memory
+only), so which way they go is known at once. The backend before the phone app here too. No migration.
 Voice while she guides a trip runs on `mind_model` (terra), without thinking first (`app/ai/chat.voice_model`, the
 owner's choice, 2026-12-24); all other voice stays on `voice_chat_model` (luna).
 
