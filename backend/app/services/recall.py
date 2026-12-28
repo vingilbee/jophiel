@@ -37,7 +37,8 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -205,20 +206,43 @@ class _Search:
         self.coverage: dict = {}
         self.errors: list[str] = []
         self._vector: list[float] | None = None
+        self._talk_vector: list[float] | None = None  # the query with what was said just before it
         self._vector_tried = False
+
+    def similarity(self, vector: list[float]) -> float:
+        """How close a memory is in meaning. With what was said just before, half by the words themselves and half
+        by the words in their talk: "is it open?" alone finds nothing, and the talk alone buries a plain question
+        about something else (measured 2026-12-25 on the 24th's messages: "Who is Ana?" found the music they'd
+        just been changing)."""
+        from app.services.long_term_memory import _cosine
+
+        query = self.query_vector()
+        if not query:
+            return 0.0
+        own = max(0.0, _cosine(query, vector))
+        return (own + max(0.0, _cosine(self._talk_vector, vector))) / 2 if self._talk_vector else own
 
     # -- query embedding, lazily: only when some candidate has a vector to compare with
     def query_vector(self) -> list[float] | None:
         if not self._vector_tried:
             self._vector_tried = True
             try:
-                self._vector = embed(self.req.query) if self.req.query.strip() else None
+                if self.req.query.strip():
+                    self._vector, self._talk_vector = self._embed_both()
             except Exception:  # noqa: BLE001 - an embedding outage never stops recall
                 log.warning("recall: query embedding failed; ranking without meaning", exc_info=True)
                 self._vector = None
             if self._vector is None:
                 self.coverage["ranking"] = "without meaning (no query embedding)"
         return self._vector
+
+    def _embed_both(self) -> tuple[list[float] | None, list[float] | None]:
+        query, around = self.req.query, self.req.around.strip()
+        if not around:
+            return embed(query), None
+        with ThreadPoolExecutor(1) as pool:  # at the same time: someone may be waiting to hear her
+            talk = pool.submit(copy_context().run, embed, f"{around}\n{query}")
+            return embed(query), talk.result()
 
     def label(self, context_id: uuid.UUID | None) -> tuple[str | None, MemoryContext | None]:
         context = self.contexts.get(context_id) if context_id else None
@@ -495,7 +519,7 @@ def _episodes(db: Session, req: RecallRequest, s: _Search) -> list[_Candidate]:
 
 def _rank(req: RecallRequest, s: _Search, candidates: list[_Candidate], named: set[uuid.UUID],
           anchors: set[uuid.UUID], direct: dict[MemoryRef, MemoryRecord], strict: bool = False) -> list[_Candidate]:
-    from app.services.long_term_memory import MIN_SIMILARITY, MIN_WORD_OVERLAP, RECENCY_DAYS, _cosine
+    from app.services.long_term_memory import MIN_SIMILARITY, MIN_WORD_OVERLAP, RECENCY_DAYS
 
     tr = req.time_range
     words = s.query_words
@@ -519,8 +543,7 @@ def _rank(req: RecallRequest, s: _Search, candidates: list[_Candidate], named: s
         matched: list[str] = []
         semantic = 0.0
         if c.vector is not None:
-            vector = s.query_vector()
-            semantic = max(0.0, _cosine(vector, c.vector)) if vector else 0.0
+            semantic = s.similarity(c.vector)
         if r.ref.kind in ("line", "episode"):
             # The scoring the old lookup used, unchanged (long_term_memory.retrieve_for_prompt).
             lexical = len(words & _words(f"{r.content} {c.earlier}")) / max(1, len(words))

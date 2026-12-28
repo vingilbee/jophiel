@@ -109,7 +109,25 @@ interface PlannerCall {
   } | null
 }
 
+/** One line of her picture of what's going on (backend services/scene.py), with everything done to it, newest first. */
+export interface SceneLine {
+  id: string
+  part: 'people' | 'around' | 'ahead' | 'unknown'
+  text: string
+  how: 'told' | 'looked_up' | 'sensed' | 'guessed'
+  since: string
+  seen_at: string
+  until: string | null
+  /** What speaks against it, when something does. */
+  doubt: string | null
+  ended_at: string | null
+  ended_why: string | null
+  changes: { op: string; why: string; at: string; was: string | null; how: SceneLine['how'] | null }[]
+}
+
 export interface MindFeed {
+  /** Null until something was said or her phone source saw a phone. */
+  scene: { updated_at: string | null; name: string | null; her: string[]; lines: SceneLine[]; ended: SceneLine[] } | null
   evaluations: MindEvaluation[]
   continuity: MindContinuity
   thoughts: Thought[]

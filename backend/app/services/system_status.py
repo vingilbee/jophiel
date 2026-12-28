@@ -38,12 +38,13 @@ class Part:
 
 # The seven parts and the worker threads that are them (names from workers/runner.py). Her mind's evaluations run
 # where the words come out (the chat worker: every wake is one evaluation there); its wakes and background thinking
-# are the coordinator's, its background thoughts the mind worker's (the phone's ticks too). The phone's own threads
+# are the coordinator's, its background thoughts the mind worker's (the phone's ticks too), its picture of what's
+# going on the scene worker's. The phone's own threads
 # are the push worker and the guidance worker (a trip she guides); the rest of the phone (its reports, her replies
 # there and their check) runs in the request handlers and her mind's evaluations.
 PARTS: tuple[Part, ...] = (
     Part("mouth", "Mouth", ("chat", "chat-reply"), desktop_only=("agent-events",), configured=(("whatsapp", "whatsapp_enabled"),)),
-    Part("mind", "Mind", ("coordinator", "mind")),
+    Part("mind", "Mind", ("coordinator", "mind", "scene")),
     Part("hands", "Hands", (), desktop_only=("desktop-driver", "game-practice")),
     Part("memory", "Memory", ("memory", "look-back", "recall-embeddings", "photos", "file-deletion")),
     Part("observation", "Observation", ("observation",)),

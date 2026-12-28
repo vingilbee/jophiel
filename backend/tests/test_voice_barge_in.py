@@ -39,7 +39,7 @@ def voice_turn(db_env, monkeypatch):
         for token in REPLY:
             yield {"type": "token", "content": token}
 
-    async def fake_synthesize(text: str, report=None):
+    async def fake_synthesize(text: str, report=None, note=None):
         synthesized.append(text)
         try:
             for _ in range(3):
@@ -112,7 +112,7 @@ def test_a_reply_the_sidecar_did_not_fully_say_is_not_marked_spoken(voice_turn, 
     from app.db.models import ChatMessage
     from app.workers import chat as chat_worker
 
-    async def broken(text: str, report=None):
+    async def broken(text: str, report=None, note=None):
         # services/tts.synthesize when the sidecar fails: the stream just ends, the report says so.
         if failure == "drops-mid-stream":
             yield b"\x00\x00" * 8
@@ -503,7 +503,7 @@ def test_a_wedged_sidecar_finishes_the_turn_as_text_quickly(voice_turn, monkeypa
     HTTP timeout. Now a silent sidecar is given up on and the reply is text."""
     calls: list[str] = []
 
-    async def wedged(text: str, report=None):
+    async def wedged(text: str, report=None, note=None):
         calls.append(text)
         await asyncio.sleep(3600)
         yield b""

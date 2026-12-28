@@ -200,7 +200,7 @@ def voice_socket(monkeypatch):
     cookie = auth.create_session(user)
     headers = {"Cookie": f"{settings.session_cookie_name}={cookie}", "Origin": settings.cors_origins[0]}
 
-    def say(synthesize, sense: dict | None = None) -> list[str]:
+    def say(synthesize, sense: dict | None = None, **said) -> list[str]:
         """Deliver one unprompted message to a live, idle voice session (or one with these senses), with this TTS."""
         monkeypatch.setattr(chat.tts_service, "synthesize", synthesize)
         spoken.clear()
@@ -214,7 +214,7 @@ def voice_socket(monkeypatch):
                 assert time.time() < deadline, "delivery loop never subscribed"
                 time.sleep(0.05)
             publisher.publish(channel, json.dumps({"conversation_id": str(uuid.uuid4()), "text": "Look at this.",
-                                                   "reason": "follow_up", "message_id": message_id}))
+                                                   "reason": "follow_up", "message_id": message_id, **said}))
             _until(ws, "nudge_end", limit=30)
         return spoken, message_id
 
@@ -222,29 +222,29 @@ def voice_socket(monkeypatch):
     publisher.close()
 
 
-async def _speaks(clause, report=None):
+async def _speaks(clause, report=None, note=None):
     yield b"\x00\x00" * 8
 
 
-async def _tts_fails(clause, report=None):
+async def _tts_fails(clause, report=None, note=None):
     raise RuntimeError("TTS sidecar down")
     yield b""  # pragma: no cover
 
 
-async def _tts_silent(clause, report=None):
+async def _tts_silent(clause, report=None, note=None):
     # services/tts.synthesize when the sidecar is down: no error, just no audio.
     return
     yield b""  # pragma: no cover
 
 
-async def _tts_drops_mid_stream(clause, report=None):
+async def _tts_drops_mid_stream(clause, report=None, note=None):
     # services/tts.synthesize when the sidecar connection breaks after the first chunk.
     yield b"\x00\x00" * 8
     if report is not None:
         report.failed = True
 
 
-async def _socket_drops(clause, report=None):
+async def _socket_drops(clause, report=None, note=None):
     yield b"\x00\x00"
     raise WebSocketDisconnect(1006)
 
@@ -272,6 +272,20 @@ def test_speech_that_failed_or_was_cut_off_is_not_marked_spoken(voice_socket, sy
     assert spoken == []
 
 
+def test_what_she_says_first_is_said_the_way_she_meant_it(voice_socket):
+    said = []
+
+    async def speaks(clause, report=None, note=None):
+        said.append((note, clause))
+        yield b"\x00\x00" * 8
+
+    spoken, message_id = voice_socket(speaks, text="So... how did it go?", notes=[
+        {"type": "delivery", "voice": "curious", "at": 0}])
+    assert said == [("curious", "So... how did it go?")] and spoken == [message_id]
+    voice_socket(speaks)
+    assert said[-1] == (None, "Look at this.")
+
+
 def test_synthesize_reports_a_stream_that_breaks_after_the_first_chunk(monkeypatch):
     import asyncio
 
@@ -284,6 +298,7 @@ def test_synthesize_reports_a_stream_that_breaks_after_the_first_chunk(monkeypat
             yield b"\x01\x00" * 64
             raise httpx.ReadError("sidecar went away")
 
+    monkeypatch.setattr(tts.get_settings(), "tts_engine", "local")
     real = httpx.AsyncClient
     monkeypatch.setattr(tts.httpx, "AsyncClient", lambda **kw: real(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=Breaks())), **kw))

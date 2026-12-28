@@ -257,9 +257,7 @@ class AwarenessState:
                 f"{self.entries_today} "
                 f"{'entry' if self.entries_today == 1 else 'entries'}."
             )
-        elif self.days_since_last_log is None:
-            lines.append("- Nothing has ever been logged to the intake diary.")
-        else:
+        elif self.days_since_last_log is not None:  # a diary never used says nothing about now
             lines.append(
                 f"- Nothing logged yet today (last entry "
                 f"{_humanize(self.days_since_last_log * 86400)} ago)."

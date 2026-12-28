@@ -218,6 +218,7 @@ def get_history(
     records: bool = False,
     zone: str | None = None,
     current_message_id: uuid.UUID | None = None,
+    day: bool = False,
 ) -> list[ChatTurn]:
     """Return the conversation's messages, oldest first, one turn per stored message.
 
@@ -234,6 +235,9 @@ def get_history(
     nothing written, failed or cancelled before any words) appear in place as
     ``record`` turns. Both are the app's own lines, never the user's text and
     never words she said.
+
+    ``day`` (with ``records``): the rest of today comes before those messages, words only (``_earlier_today``), so
+    what they told her this morning is still in front of her this afternoon.
     """
     keep = max(2, get_settings().short_term_memory_messages)
     # At least ``keep`` messages, with the window's start held in place for HISTORY_STEP messages (see
@@ -270,6 +274,13 @@ def get_history(
     if job_time is None:
         stmt = stmt.order_by(ChatMessage.created_at.desc()).limit(limit)
     rows = _held_window(list(reversed(list(db.scalars(stmt)))), keep)
+    now = datetime.now(timezone.utc)
+    earlier: list[ChatTurn] = []
+    if day and records and rows:
+        shown_ids = {m.id for m in rows}
+        today = stmt.where(ChatMessage.created_at >= _day_start(now, zone)).limit(DAY_MESSAGES + limit)
+        earlier = _earlier_today([m for m in reversed(list(db.scalars(today))) if m.id not in shown_ids],
+                                 conversation.user_id, zone, now, room=get_settings().day_history_chars)
     # What a stopped reply of hers had already done on their phone (its turn's chat line), so a cut-off turn's
     # taps aren't forgotten: the line is the user's chat, never part of what she said.
     stopped_turns = [m.turn_id for m in rows if m.role == "assistant" and m.status in _STOPPED and m.turn_id]
@@ -285,7 +296,6 @@ def get_history(
     pictured = photos.in_view(rows, step=HISTORY_STEP, current=current_message_id) if records else set()
     history: list[ChatTurn] = []
     kept: list[tuple[datetime, ChatTurn]] = []
-    now = datetime.now(timezone.utc)
     for message in rows:
         # Durable cancellation metadata is not useful model context.
         if message.role == "assistant" and message.status == "cancelled" and not message.content:
@@ -318,11 +328,14 @@ def get_history(
 
     if records and kept:
         history = _with_outcomes(db, conversation.id, kept, zone, now)
+    history = earlier + history
     # A history that opens with anything but a user turn is also rejected. Only
     # possible if the very first thing in a conversation was a nudge.
-    while history and history[0]["role"] != "user":
-        history.pop(0)
-    return history
+    first = next((i for i, turn in enumerate(history) if turn["role"] == "user"), len(history))
+    if earlier and first < len(history):
+        # Its opening record says when the day's first words were said: it stays, her own words before theirs don't.
+        return [earlier[0], *history[max(1, first):]]
+    return history[first:]
 
 
 # The history window's start moves in steps of this many messages, not one exchange at a time.
@@ -340,6 +353,68 @@ def _held_window(rows: list[ChatMessage], keep: int) -> list[ChatMessage]:
     base = ((max(sequences) - keep) // HISTORY_STEP) * HISTORY_STEP
     held = [m for m in rows if m.conversation_sequence > base]
     return held if len(held) >= min(keep, len(rows)) else rows[-keep:]
+
+
+# Her day begins at this hour, not at midnight: at half past twelve at night it's still the same evening.
+DAY_STARTS = 4
+DAY_MESSAGES = 1000  # read at most; ``day_history_chars`` is what decides how many she's shown
+DAY_CHUNK = 4 * HISTORY_STEP  # over that size, the oldest go this many messages at a time (the prompt cache again)
+DAY_GAP = timedelta(minutes=10)  # quiet this long: the app says when they went on
+
+
+def _day_start(now: datetime, zone: str | None) -> datetime:
+    """When today began for them, as ``chat_messages.created_at`` keeps time (UTC, without saying so)."""
+    from app.ai.mind import when as W
+
+    local = now.astimezone(W.zone_of(zone) or timezone.utc)
+    start = local.replace(hour=DAY_STARTS, minute=0, second=0, microsecond=0)
+    if local < start:
+        start -= timedelta(days=1)
+    return start.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _earlier_today(rows: list[ChatMessage], user_id: uuid.UUID, zone: str | None, now: datetime, *,
+                   room: int) -> list[ChatTurn]:
+    """Today's messages from before the ones she has in full: what was said and, after a quiet stretch, when.
+    No line per message (those would weigh more than the words), no pictures, no tool calls.
+
+    A message reads the same here for the rest of the day and new ones only join at the end, so OpenAI's prompt cache
+    keeps serving it (``earlier`` marks these turns for app/ai/chat.py's cache point). Over ``room`` characters the
+    oldest go, DAY_CHUNK at a time."""
+    said: list[tuple[ChatMessage, str]] = []
+    for m in rows:
+        text = m.content if m.role == "user" or m.heard_chars is None else heard_text(m.content, m.heard_chars)
+        if m.image_ids:
+            text = f"{text}\n\n{photos.label(m, [], user_id)}"
+        if m.asset_ids:
+            text = f"{text}\n\n[Attached files: {_file_labels(user_id, m.asset_ids)}]"
+        if text and text.strip():
+            said.append((m, text.strip()))
+    chunks: dict[int, int] = {}
+    for m, text in said:
+        chunk = (m.conversation_sequence or 0) // DAY_CHUNK
+        chunks[chunk] = chunks.get(chunk, 0) + len(text)
+    first, used = None, 0
+    for chunk in sorted(chunks, reverse=True):
+        used += chunks[chunk]
+        if used > room:
+            break
+        first = chunk
+    said = [(m, text) for m, text in said if first is not None and (m.conversation_sequence or 0) // DAY_CHUNK >= first]
+    out: list[ChatTurn] = []
+    last: datetime | None = None
+    for m, text in said:
+        at = _aware(m.created_at)
+        if last is None:
+            out.append({"role": "record", "content": f"{_RECORD} Earlier today, from {_clock(at, zone, now)}: what you "
+                                                     "two said, without the app's line on each message."})
+        elif at - last >= DAY_GAP:
+            out.append({"role": "record", "content": f"{_RECORD} {_clock(at, zone, now)}:"})
+        out.append({"role": m.role, "content": text})
+        last = at
+    if out:
+        out.append({"role": "record", "content": f"{_RECORD} From here on, each message has its own line."})
+    return [{**turn, "earlier": True} for turn in out]
 
 
 _RECORD = "[App record, not part of any message]"

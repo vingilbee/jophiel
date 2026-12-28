@@ -128,7 +128,7 @@ def _plan_out(a: DecisionAttempt, applied: DecisionExecution | None) -> dict[str
 
 
 def _mind(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
-    from app.services import mind_state
+    from app.services import mind_state, scene
 
     evaluations = db.scalars(select(DecisionAttempt).where(DecisionAttempt.user_id == user_id,
                                                            DecisionAttempt.learner == "mind")
@@ -148,6 +148,7 @@ def _mind(db: Session, user_id: uuid.UUID) -> dict[str, Any]:
                              for row in rows] for key, rows in continuity.items()},
         "thoughts": [_thought_out(t) for t in thoughts],
         "plans": [_plan_out(a, applied.get(a.id)) for a in planner],
+        "scene": scene.view(db, user_id),
     }
 
 
