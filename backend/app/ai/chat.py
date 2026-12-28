@@ -62,6 +62,7 @@ from app.ai.tools.phone_control import SCREEN_TOOLS as PHONE_SCREEN_TOOLS
 from app.ai.tools.phone_control import build_phone_control_tools
 from app.ai.tools.screen import build_look_at_screen
 from app.ai import tool_record
+from app.ai.delivery import Notes, words_only
 from app.core.config import get_settings
 from app.services.phone_control import record_line as phone_control_record_line
 
@@ -593,7 +594,8 @@ async def stream_chat(
     context: AgentRuntimeContext,
     on_stage: Callable[[str], None] | None = None,
 ) -> AsyncIterator[dict]:
-    """Stream the orchestrator's reply as token/subagent events.
+    """Stream the orchestrator's reply as token/subagent events. Notes she wrote for her voice come as ``delivery``
+    events between the tokens (``app/ai/delivery.py``), never in them; only what speaks the reply needs them.
 
     ``on_stage(stage, **dims)``, if given, is the caller's timing hook: called with ``"tools_ready"`` once the
     specialists' MCP sessions are up and the model request is about to go out, then with each model call and tool
@@ -644,15 +646,19 @@ async def stream_chat(
 
     task = asyncio.create_task(_drain_orchestrator())
     finished = False
+    notes = Notes()
     try:
         while True:
             item = await queue.get()
             if item is None:
                 finished = True
+                for event in notes.end():
+                    yield event
                 break
             if isinstance(item, tuple):
                 _, text = item
-                yield {"type": "token", "content": text}
+                for event in notes.feed(text):
+                    yield event
             else:
                 kind = item["kind"]
                 if kind == "subagent_start":
@@ -679,4 +685,4 @@ async def complete_chat(
     """Await the full assistant reply as a single string (non-streaming)."""
     async with _orchestrator_for(context) as (agent, specs):
         result = await agent.ainvoke(_build_inputs(messages, context, specs), _run_config(context))
-    return extract_text(result["messages"][-1].content)
+    return words_only(extract_text(result["messages"][-1].content))

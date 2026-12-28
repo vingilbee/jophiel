@@ -13,6 +13,7 @@ from typing import Literal
 
 from langchain_core.tools import BaseTool, tool
 
+from app.ai.delivery import words_only
 from app.services import guidance
 
 
@@ -61,7 +62,8 @@ def build_guidance_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, zone
         line is ready, Maps' own instruction stands in for it, read in your voice at 15 metres.
         """
         return await asyncio.to_thread(
-            guidance.say_at, user_id, words=text, cutting_in=cutting_in, metres=metres_before,
+            guidance.say_at, user_id, words=words_only(text),
+            cutting_in=cutting_in and words_only(cutting_in), metres=metres_before,
             moment="soon" if kind == "heads_up" else "now", step=step, seen=seen)
 
     @tool("say_at")
@@ -91,7 +93,8 @@ def build_guidance_tools(user_id: uuid.UUID, conversation_id: uuid.UUID, *, zone
         answer; they're kept when that answer ends.
         """
         return await asyncio.to_thread(
-            guidance.say_on_route, user_id, words=text, cutting_in=cutting_in, metres=metres_before,
+            guidance.say_on_route, user_id, words=words_only(text),
+            cutting_in=cutting_in and words_only(cutting_in), metres=metres_before,
             moment="soon" if kind == "heads_up" else "now", step=step, route=route)
 
     if step is None:

@@ -12,8 +12,10 @@ loaded would just invite the model to call a tool it doesn't have.
 """
 from __future__ import annotations
 
+from app.ai import delivery
 from app.ai.context import AgentRuntimeContext
 from app.ai.subagents.registry import SubAgentSpec
+from app.core.config import get_settings
 
 _BASE_SYSTEM_PROMPT = """\
 You are Jophiel. Who you are is on the page under "Who you are". This conversation is part of \
@@ -985,6 +987,8 @@ def build_prompt_parts(
         prompt += f"\n{_WHATSAPP_PROMPT}"
     if context.voice:
         prompt += f"\n{_VOICE_PROMPT}"
+    if (context.voice or context.said_aloud) and get_settings().tts_engine == "breeze":
+        prompt += f"\n{delivery.VOICE_PROMPT}"  # the one voice that can be told how to say something
     # Last, so its brevity rules override anything above them.
     if context.nudge:
         prompt += f"\n{_NUDGE_PROMPT.format(directive=context.nudge)}"

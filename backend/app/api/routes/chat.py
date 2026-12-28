@@ -741,7 +741,7 @@ async def chat_ws(websocket: WebSocket) -> None:
         await run_nudge(conversation_id, nudge, state)
 
     async def speak(
-        clauses: asyncio.Queue[str | None],
+        clauses: asyncio.Queue[tuple[str, str | None] | None],
         stop_event: asyncio.Event,
         audio_already_started: bool = False,
         unprompted: bool = False,
@@ -758,6 +758,7 @@ async def chat_ws(websocket: WebSocket) -> None:
         speech_started_at = time.perf_counter()
         first_tts_chunk = True
         complete = True
+        pause = b""  # the breath owed before the next clause
         try:
             # Acknowledge immediately while the model is still producing its
             # first clause. Previously this lived below clauses.get(), which
@@ -777,18 +778,20 @@ async def chat_ws(websocket: WebSocket) -> None:
                     time.perf_counter() - speech_started_at,
                 )
             while True:
-                clause = await clauses.get()
-                if clause is None or stop_event.is_set():
+                queued = await clauses.get()
+                if queued is None or stop_event.is_set():
                     break
+                clause, note = queued
                 if not started:
                     await send_json(audio_start)
                     started = True
                 sent_bytes = 0
                 report = tts_service.SpeechReport()
-                async for pcm in tts_service.synthesize(clause, report):
+                async for pcm in tts_service.synthesize(clause, report, note):
                     if stop_event.is_set():
                         break
-                    await send_bytes(pcm)
+                    await send_bytes(pause + pcm)
+                    pause = b""
                     sent_bytes += len(pcm)
                     if first_tts_chunk:
                         first_tts_chunk = False
@@ -799,11 +802,15 @@ async def chat_ws(websocket: WebSocket) -> None:
                         )
                 if stop_event.is_set():
                     return False
+                if sent_bytes:
+                    pause = tts_service.pause_after(clause)
                 if report.failed or (clause.strip() and sent_bytes == 0):
                     # synthesize() ends quietly when the sidecar is down or drops mid-stream: this clause
                     # wasn't (all) said. Keep going (the rest may still be heard), but the message wasn't
                     # spoken aloud.
                     complete = False
+                if report.unreachable:
+                    break  # the rest would only wait as long for nothing
         except (WebSocketDisconnect, RuntimeError):
             return False
         except Exception:
@@ -872,11 +879,11 @@ async def chat_ws(websocket: WebSocket) -> None:
         )
 
         stop_event = asyncio.Event()
-        clauses: asyncio.Queue[str | None] = asyncio.Queue()
+        clauses: asyncio.Queue[tuple[str, str | None] | None] = asyncio.Queue()
         speaker = (
             asyncio.create_task(speak(clauses, stop_event)) if speak_aloud else None
         )
-        feed, flush = tts_service.clause_chunker()
+        pieces = tts_service.SpokenReply()
 
         reply = ""
         sticker_buffer = ""
@@ -891,8 +898,12 @@ async def chat_ws(websocket: WebSocket) -> None:
                         await send_json(_nudge_frame(frame))
                     if speaker is not None:
                         visible = stickers.spoken_text(frames)
-                        for clause in feed(visible):
-                            clauses.put_nowait(clause)
+                        for piece in pieces.words(visible):
+                            clauses.put_nowait(piece)
+                elif event["type"] == "delivery":
+                    if speaker is not None:
+                        for piece in pieces.delivery(event):
+                            clauses.put_nowait(piece)
                 elif event["type"] == "subagent_start":
                     await send_json({"type": "nudge_subagent_start", "agent": event["agent"]})
                 elif event["type"] == "subagent_token":
@@ -905,8 +916,8 @@ async def chat_ws(websocket: WebSocket) -> None:
             for frame in frames:
                 await send_json(_nudge_frame(frame))
             if speaker is not None:
-                for clause in flush():
-                    clauses.put_nowait(clause)
+                for piece in pieces.end():
+                    clauses.put_nowait(piece)
         except Exception:
             logger.exception("Nudge generation failed.")
 
@@ -1023,10 +1034,9 @@ async def chat_ws(websocket: WebSocket) -> None:
                                  "reason": data.get("reason", "game"), "message_id": data.get("message_id")})
                 await send_json({"type": "nudge_token", "content": data["text"]})
                 if speak_aloud:
-                    clauses: asyncio.Queue[str | None] = asyncio.Queue()
-                    feed, flush = tts_service.clause_chunker()
-                    for clause in [*feed(data["text"]), *flush()]:
-                        clauses.put_nowait(clause)
+                    clauses: asyncio.Queue[tuple[str, str | None] | None] = asyncio.Queue()
+                    for piece in tts_service.SpokenReply.read(data["text"], data.get("notes") or ()):
+                        clauses.put_nowait(piece)
                     clauses.put_nowait(None)
                     spoken = await speak(clauses, asyncio.Event(), unprompted=True)
                     if spoken and message_id:
@@ -1194,7 +1204,7 @@ async def chat_ws(websocket: WebSocket) -> None:
             turn_id=turn_id,
             conversation_id=resolved_id,
         )
-        clauses: asyncio.Queue[str | None] = asyncio.Queue()
+        clauses: asyncio.Queue[tuple[str, str | None] | None] = asyncio.Queue()
         speaker = (
             asyncio.create_task(
                 speak(clauses, stop_event, audio_already_started=audio_already_started)
@@ -1202,7 +1212,7 @@ async def chat_ws(websocket: WebSocket) -> None:
             if voice
             else None
         )
-        feed, flush = tts_service.clause_chunker()
+        pieces = tts_service.SpokenReply()
 
         reply = ""
         stopped = False
@@ -1236,8 +1246,12 @@ async def chat_ws(websocket: WebSocket) -> None:
                         })
                     if speaker is not None:
                         visible = stickers.spoken_text(frames)
-                        for clause in feed(visible):
-                            clauses.put_nowait(clause)
+                        for piece in pieces.words(visible):
+                            clauses.put_nowait(piece)
+                elif event["type"] == "delivery":  # how she says it is for the voice only
+                    if speaker is not None:
+                        for piece in pieces.delivery(event):
+                            clauses.put_nowait(piece)
                 else:
                     await emit_event({
                         **event,
@@ -1253,11 +1267,11 @@ async def chat_ws(websocket: WebSocket) -> None:
                         "message_id": str(assistant_message_id),
                     })
                     if speaker is not None and frame["type"] == "token":
-                        for clause in feed(frame["content"]):
-                            clauses.put_nowait(clause)
+                        for piece in pieces.words(frame["content"]):
+                            clauses.put_nowait(piece)
             if speaker is not None and not stopped:
-                for clause in flush():
-                    clauses.put_nowait(clause)
+                for piece in pieces.end():
+                    clauses.put_nowait(piece)
         except asyncio.CancelledError:
             # Forced interruption while a model/tool is between yields. Treat
             # it like a cooperative stop so accumulated text is still durable.

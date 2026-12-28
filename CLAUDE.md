@@ -502,6 +502,46 @@ picture, steps 3-4). No migration; restart the workers.
 Voice on terra (2026-12-25, the owner's choice after that replay): `voice_chat_model` is `gpt-6.1-terra`, without thinking
 first; specialists on voice turns stay on `chat_model` (luna). Estimated 1.2-1.8 cents a voice turn (luna ~0.15-0.2).
 
+Her picture of what's going on, session 2 (2026-12-25, `PLAN_AWARENESS.md` step 3): migration `e9a4c7b2d5f8` (`scenes`,
+`scene_lines`). **Nothing of hers reads it yet** (step 4, once the owner has watched it a day or two): it runs, and the System
+page's Mind part shows it ("What's going on") with why each line changed. Contract `app/ai/scene.py` (pure), service
+`services/scene.py`, worker `scene` (polls every 2 s, ~12 ms; no hook in the chat or phone code). Her own part is code's, from
+records (call, game, trip, her hands' last step: `phone_control.last_step`), so she can't think she's where they are. The rest
+is at most 12 short lines a small model (`scene_model`, luna) edits by id: people, around, ahead, unknown; each says how she knows it
+(`told` / `looked_up` / `sensed` / `guessed`), since when and until when. Code holds: an edit cites what it was shown, and a claim its
+evidence doesn't carry becomes a guess; a told line is only reworded or ended on their words or something she looked up; on
+anything less (a reading, a time gone by) a rewording is refused and an end only marks it in doubt; movement, music or a
+reading alone is never a line and never doubts their words (she reads the phone herself; a place does); guesses fade first (1 h, sensed 2 h, told 12 h, in
+doubt 1 h; something ahead must say when it stops being ahead, else it fades in 3 h). An update runs once something new settled (4 s after her reply, a phone change that stood 30 s, a game / trip / her
+hands starting or ending, a line's own time coming), never in a turn. Not read: notifications, and what she said on a wake about
+someone else's message. "Forget that" deletes its lines but a request that found only those stays pending for the look back;
+`people.forget` deletes lines naming the person; `memory_reset` scope `working` clears it. Trace `var/scene.jsonl` (numbers only).
+`scripts/awareness_eval.py picture` runs a real day through it, judges the picture at each moment and puts it in the replay's requests.
+Two moments, hers and theirs (2026-12-25, the owner's call: aware of her own surroundings, the base for games and acting on her own): the
+picture reads as "You" and then "{name}'s moment, not yours". Hers is code's only: after `her_part`, `scene.surroundings` says where she is now
+in one form for every kind of place (`app/ai/scene.Here`: place, doing, what it's for, where in it, what's around her), read live and never
+stored or shown to the updater (a phone screen's text goes with her screens' wipe). So far any app on their phone (`place_memory.latest`, her hands
+there in the last 60 s; the goal is her plan's) and what she's thinking over; Minecraft and her desktop next. It never keeps a goal, promise or
+question of hers: memory does, the picture only names the one she's on. No migration of its own.
+
+Her voice is Breeze TTS 2 (2026-12-27, the owner's choice by ear, instead of GPT-SoVITS and OpenAI's): `TTS_ENGINE=breeze`,
+Breeze-TTS-2.cpp's server on the Legion's RTX 5070, reached over Tailscale only (it has no password; its address is in `.env`,
+never here). The voice is saved there as `seed42` (`tts_breeze_*`: guidance 2, seed 42). `services/tts.py`: its replies are cut
+by `sentence_chunker`, whole sentences only, never at a comma (`reply_chunker` picks; the other engines keep `clause_chunker`).
+Round brackets are Breeze's sound effects, so `breeze_text` turns an aside in brackets into commas. The server makes one piece
+at a time (409: asked again, `BREEZE_BUSY_SECONDS`), a connection lost before any sound is asked again, and a laptop that's off
+(`SpeechReport.unreachable`, 3 s) makes the rest of that reply text only. ~0.2-0.3 s to first sound from the Mac at home. Between two pieces `pause_after` adds the breath Breeze leaves out.
+No migration.
+How she sounds (2026-12-27, `app/ai/delivery.py`): in a voice reply she writes notes for her own voice, `[[voice: soft, worried]]`
+(free words, until the next one) and `[[sound: laugh]]` (laugh, sigh, cough, clears throat). The prompt only says her voice can do
+this, and only when Breeze speaks a voice turn; no code or rule picks a feeling. `stream_chat` takes them out of her words
+(`Notes`; a `delivery` event), so nothing stored, shown, pushed or remembered has them; the chat worker says each part with its
+note (`tts.SpokenReply` cuts the reply into pieces with notes). When she speaks first during a call (`AgentRuntimeContext.said_aloud`:
+`presence.voice_live` on a wake, or a message typed during a call) she's told too; a wake's notes wait beside its message in Redis
+(`voice:notes:<message>`, 1 h, each with its place in the text) and go out with the announcement; lost = her usual voice. Trips'
+lines stay in her usual voice (the owner's choice). The wording was measured: with "That voice suits ordinary talk; it does not
+suit everything you say" 3 of 48 everyday replies had a note and 16 of 16 emotional ones; a stronger line silenced them. No migration.
+
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
 
@@ -603,6 +643,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
       /observe          # registry.py: what each kind of observation looks like and its memory rule (pure)
       practice.py       # her practice notes (pure): the trail's steps, the reviewer's prompt and contract, checks, how notes read
       strategy.py       # her strategy (pure): the planner's contract and prompt, her live plan, the strategy reviewer's contract and check
+      scene.py          # her picture of what's going on (pure): the updater's contract and prompt, what of its edits is kept
       place_memory.py   # her picture of a place (pure): the updater's prompt and contract, how a picture reads to her
       /security         # coverage.py: what she could see of a log channel over a window, and why not the rest (pure)
       /recall           # contracts.py: recall requests, typed results, memory references, limits (pure);
@@ -663,6 +704,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
     /services          # business logic (separate from routes; incl. chat.py: conversation/message
                        #   persistence, awareness.py: the agent's sense of the current moment,
                        #   salience.py: whether it's worth speaking first,
+                       #   scene.py: her picture of what's going on (contract app/ai/scene.py), run and shown, not read by her yet,
                        #   desktop_sessions.py: desktop agent ownership + session state machine + plan,
                        #   desktop_link.py: desktop VM pairing codes, device tokens, controller heartbeats,
                        #   capture gate, the machine status controllers report; desktop_relay.py: the relay as the
@@ -756,6 +798,7 @@ Jophiel is a general conversational agent with a persistent identity, personalit
                        #   + game_learning (reflection on ended game sessions), all three when DESKTOP_AGENT_ENABLED;
                        #   learning (raw-capture retention) + practice (her practice notes from her phone hands)
                        #   + look-back (looking back on a chat, the app's or one on the phone)
+                       #   + scene (her picture of what's going on)
                        #   (runner.py starts one thread per queue: `python -m app.workers`)
     main.py             # FastAPI app entrypoint
   /desktop_controller   # desktop agent action contract + controller core (0.12: discovery.py finds the relay by mDNS,

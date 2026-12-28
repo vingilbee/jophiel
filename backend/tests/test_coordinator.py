@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import func, select, update
 
+from app.ai.delivery import Notes
 from app.ai.mind.hard import HardThought
 from app.ai.tools.mind import build_mind_tools
 from app.core.config import get_settings
@@ -67,8 +68,9 @@ def env(db_env, monkeypatch, tmp_path):
             return result
 
         words = await scripts.pop(0)(use, context)
-        for token in ([words] if words else []):
-            yield {"type": "token", "content": token}
+        notes = Notes()  # as app/ai/chat.stream_chat gives her words
+        for event in [*notes.feed(words or ""), *notes.end()]:
+            yield event
 
     async def no_token(db, *, user_id):
         return None
@@ -334,6 +336,30 @@ def test_she_schedules_coming_back_and_is_woken_later_without_a_message(env):
     assert attempts == []  # capture is off in tests; the wake ran as one evaluation (traced below)
     reasons = [json.loads(x)["reason"] for x in env.trace.read_text().splitlines() if '"component": "mind"' in x]
     assert reasons == ["user_message", "user_message", "due"]
+
+
+@pytest.mark.parametrize("call", [True, False])
+def test_on_a_call_she_may_say_how_she_means_what_she_says_first(env, monkeypatch, call):
+    kept = {}
+    monkeypatch.setattr(chat_worker.presence, "voice_live", lambda user_id: call)
+    monkeypatch.setattr(chat_worker, "_keep_notes", lambda mid, notes: kept.update({mid: notes}))
+    message(env, "my interview is on Friday")
+
+    async def note(use, context):
+        await use("come_back_to", what="ask how the interview went", asked_by="me", in_seconds=3600)
+        return "Good luck!"
+
+    async def ask(use, context):
+        assert context.said_aloud is call and not context.voice
+        return "[[voice: curious]] So... [[voice: warm]] how did it go?"
+
+    env.scripts.extend([note, ask])
+    run_job(env)
+    _due(env)
+    drain(env)
+    assert run_job(env)
+    assert messages(env)[-1] == ("assistant", "So... how did it go?")
+    assert [[(n["voice"], n["at"]) for n in notes] for notes in kept.values()] == [[("curious", 0), ("warm", 6)]]
 
 
 def test_a_reconsideration_about_an_item_goes_when_the_item_closes_and_moves_when_rescheduled(env):

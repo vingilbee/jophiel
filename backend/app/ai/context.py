@@ -72,6 +72,9 @@ class AgentRuntimeContext:
     # Changes both the model (a faster one — the user is waiting to *hear* the
     # answer) and the system prompt (spoken replies have to be much shorter).
     voice: bool = False
+    # What she says now is spoken aloud, though it isn't an answer to speech: she wakes while a call is on, or they
+    # typed during one. Only tells her how her voice can carry it (app/ai/delivery.py).
+    said_aloud: bool = False
 
     # The agent's sense of the current moment: local time, how long the user
     # has been here, what they've logged today, which senses are switched on.

@@ -36,6 +36,8 @@ from app.services import recall_references
 from app.services import coordinator, mind_turn, personality, promise_check
 from app.services import agent_say, phone_look, phone_notifications, photos, push
 from app.ai import prompts
+from app.ai import delivery
+from app.services import presence
 from app.services import stickers
 from app.services import tts as tts_service
 from app.services import voice_latency
@@ -287,6 +289,8 @@ async def _generate(job: ChatJob) -> None:
         files=files,
         blender_enabled=settings.blender_tools_enabled and mind.phone_scope is None,
         voice=bool(payload.get("voice", False)),
+        said_aloud=mind.phone_scope is None and (bool(payload.get("speak")) or
+                                                 (follow_up and presence.voice_live(job.user_id))),
         # Their app's senses without its clock (a queued job's snapshot is never the clock): "Now" is read here.
         awareness=mind_turn.fresh_awareness(payload.get("awareness", ""), wake=follow_up,
                                             reported_at=payload.get("awareness_at")),
@@ -336,20 +340,24 @@ async def _generate(job: ChatJob) -> None:
     reply = ""
     # Said aloud: a voice turn, or one typed during a live call (the mic muted, the call still on).
     spoken = context.voice or bool(payload.get("speak"))
-    feed, flush = tts_service.clause_chunker()
+    pieces = tts_service.SpokenReply()
+    notes: list[dict] = []  # a wake's: kept beside its message until a call says it
     audio_started = False
     clauses_spoken = 0
     # End of the reply text spoken so far, so each clause's audio can be
     # labelled with the span of `reply` it speaks (services/heard.py).
     spoken_end = 0
 
+    pause = b""  # the breath owed before the next clause: played with its first sound, so a reply never ends on one
+
     speech_cancelled = False
     speech_failed = False  # the sidecar went silent: the rest of the reply is text only
     # Some clause wasn't fully said (the sidecar errored or sent nothing): the reply wasn't spoken aloud.
     speech_incomplete = False
 
-    async def speak(clause: str) -> None:
+    async def speak(clause: str, note: str | None) -> None:
         nonlocal audio_started, clauses_spoken, speech_cancelled, speech_failed, spoken_end, speech_incomplete
+        nonlocal pause
         # A barge-in must silence the reply now, not after the clause being
         # synthesized finishes: wait for each chunk only while not stopped, and
         # close the sidecar stream so its next request isn't queued behind this one.
@@ -362,14 +370,14 @@ async def _generate(job: ChatJob) -> None:
         segment = clauses_spoken
         clauses_spoken += 1
         text_start = spoken_end
-        spoken_end = heard.raw_end_of_spoken(reply, spoken_end, clause)
+        spoken_end = heard.raw_end_of_spoken(reply, spoken_end, delivery.without_sounds(clause))
         if first:
             mark("first_clause_emitted", clause_chars=len(clause))
             mark("tts_request_started")
         announced = False
         report = tts_service.SpeechReport()
         sent_bytes = 0
-        async with contextlib.aclosing(tts_service.synthesize(clause, report)) as stream:
+        async with contextlib.aclosing(tts_service.synthesize(clause, report, note)) as stream:
             limit = TTS_FIRST_CHUNK_SECONDS
             while True:
                 try:
@@ -377,6 +385,12 @@ async def _generate(job: ChatJob) -> None:
                 except StopAsyncIteration:
                     if report.failed or (clause.strip() and sent_bytes == 0):
                         speech_incomplete = True
+                    if sent_bytes:
+                        pause = tts_service.pause_after(clause)
+                    if report.unreachable:
+                        speech_failed = True
+                        mark("tts_unreachable", clause_index=segment)
+                        logger.warning("Her voice can't be reached on turn %s; finishing as text", turn_id)
                     break
                 except _Stopped:
                     speech_cancelled = True
@@ -405,7 +419,8 @@ async def _generate(job: ChatJob) -> None:
                     publish(turn_id, {"type": "audio_segment", "turn_id": str(turn_id),
                                       "segment": segment, "text_start": text_start,
                                       "text_end": spoken_end})
-                publish(turn_id, {"type": "audio_chunk", "content": base64.b64encode(pcm).decode()})
+                publish(turn_id, {"type": "audio_chunk", "content": base64.b64encode(pause + pcm).decode()})
+                pause = b""
                 sent_bytes += len(pcm)
                 if first_audio:
                     mark("redis_first_audio")
@@ -469,8 +484,15 @@ async def _generate(job: ChatJob) -> None:
                     continue  # a wake's words go out only once it's known she chose to say them (stored below)
                 if spoken:
                     frames, sticker_buffer = stickers.consume_text(sticker_buffer, event["content"])
-                    for clause in feed(stickers.spoken_text(frames)):
-                        await speak(clause)
+                    for piece in pieces.words(stickers.spoken_text(frames)):
+                        await speak(*piece)
+            elif event.get("type") == "delivery":
+                if follow_up:
+                    notes.append({**event, "at": len(reply)})
+                elif spoken:
+                    for piece in pieces.delivery(event):
+                        await speak(*piece)
+                continue  # never on the turn's stream: it's for the voice only
             elif event.get("type") == "subagent_start" and first_subagent:
                 # Delegation adds a whole extra model run; flag the turns
                 # that paid for one so they aren't mistaken for slow plain turns.
@@ -483,8 +505,8 @@ async def _generate(job: ChatJob) -> None:
         stopped = _cancelled(turn_id)
         if spoken and not stopped:
             frames, sticker_buffer = stickers.consume_text(sticker_buffer, "", final=True)
-            for clause in [*feed(stickers.spoken_text(frames)), *flush()]:
-                await speak(clause)
+            for piece in [*pieces.words(stickers.spoken_text(frames)), *pieces.end()]:
+                await speak(*piece)
         if audio_started:
             publish(turn_id, {"type": "audio_end", "turn_id": str(turn_id)})
         mark("generation_done", stopped=stopped, clauses=clauses_spoken,
@@ -591,6 +613,7 @@ async def _generate(job: ChatJob) -> None:
             coordinator.follow_up_outcome(request_id, status=delivered, assistant_message_id=stored)
             if reply and outcome == "completed":
                 # Shown (and spoken on an idle live voice session) by the sockets: already stored above.
+                _keep_notes(assistant_id, notes)
                 coordinator.announce_follow_up(request_id)
         if outcome == "completed":
             # The game may have moved on while she said it: she corrects herself if so.
@@ -873,6 +896,23 @@ def _deliver_worded(job: ChatJob) -> None:
         coordinator.announce_follow_up(request_id)
 
 
+NOTES_SECONDS = 3600  # an announcement that is retried still has them; after that it's her usual voice
+
+
+def _notes_key(message_id: uuid.UUID) -> str:
+    return f"voice:notes:{message_id}"
+
+
+def _keep_notes(message_id: uuid.UUID, notes: list[dict]) -> None:
+    """How she meant a message of her own to sound, beside it: never in it (app/ai/delivery.py)."""
+    r = _redis()
+    if notes and r is not None:
+        try:
+            r.set(_notes_key(message_id), json.dumps(notes), ex=NOTES_SECONDS)
+        except redis.RedisError:
+            logger.warning("Her voice notes for %s were lost; it is said in her usual voice", message_id)
+
+
 def _announce(job: ChatJob, reply: str, message_id: uuid.UUID) -> bool:
     """Tell this user's sockets about something she said on her own, stored by this job: they show it like any
     unprompted message, and speak it only on an idle live voice session. Transport only: she already chose it."""
@@ -893,7 +933,8 @@ def _announce(job: ChatJob, reply: str, message_id: uuid.UUID) -> bool:
                 interrupt = agent_say.interrupts(job.payload["reasons"])
         r.publish(agent_say.channel(job.user_id), json.dumps({
             "conversation_id": str(job.conversation_id), "text": reply, "reason": "follow_up",
-            "message_id": str(message_id), "interrupt": interrupt, "voice_socket_id": voice_socket_id}))
+            "message_id": str(message_id), "interrupt": interrupt, "voice_socket_id": voice_socket_id,
+            "notes": json.loads(r.get(_notes_key(message_id)) or "[]")}))
         return True
     except Exception:
         logger.warning("Follow-up announcement will be retried: %s", message_id)
@@ -969,6 +1010,8 @@ async def _ping() -> None:
         # Her voice from the speech API: its own pool, kept warm too (a cold one cost ~1.9 s to first sound).
         work.append(tts_service._openai_client().get(
             "https://api.openai.com/v1/models", headers={"Authorization": f"Bearer {settings.openai_api_key}"}))
+    if settings.tts_engine == "breeze":
+        work.append(tts_service.ping_breeze())
     async def done(w):
         return await w
 
