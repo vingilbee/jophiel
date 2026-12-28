@@ -3309,6 +3309,58 @@ class PersonWatch(Base):
                                                  onupdate=func.now())
 
 
+class Scene(Base):
+    """Where her picture of what's going on stands (services/scene.py; migration e9a4c7b2d5f8), one row per user.
+    ``read``: the newest message read per conversation (``{conversation_id: conversation_sequence}``); ``phone``: the
+    phone as last read; ``doing``: what she herself was doing then; ``her``: her own part, written by code.
+    ``revision`` moves with every change to the lines: an update made over an older one isn't kept."""
+
+    __tablename__ = "scenes"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    read: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    phone: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    doing: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    her: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    zone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    next_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # the last update
+
+
+class SceneLine(Base):
+    """One line of that picture (app/ai/scene.py): its part, how she knows it, since when, and when something last
+    showed it. ``changes``: everything done to it, oldest first, each with its why and what it rested on, for the
+    System page. An ended line stays a few days for that, never read by her."""
+
+    __tablename__ = "scene_lines"
+    __table_args__ = (
+        CheckConstraint("part IN ('people', 'around', 'ahead', 'unknown')", name="ck_scene_lines_part"),
+        CheckConstraint("how IN ('told', 'looked_up', 'sensed', 'guessed')", name="ck_scene_lines_how"),
+        CheckConstraint("btrim(text) <> ''", name="ck_scene_lines_text"),
+        CheckConstraint("(doubt IS NULL) = (doubted_at IS NULL)", name="ck_scene_lines_doubt"),
+        CheckConstraint("(ended_at IS NULL) = (ended_why IS NULL)", name="ck_scene_lines_ended"),
+        UniqueConstraint("user_id", "number", name="uq_scene_lines_number"),
+        Index("ix_scene_lines_open", "user_id", postgresql_where=text("ended_at IS NULL")),
+        Index("ix_scene_lines_ended", "ended_at", postgresql_where=text("ended_at IS NOT NULL")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    number: Mapped[int] = mapped_column(Integer, nullable=False)  # the updater's id for it (s<number>), never reused
+    part: Mapped[str] = mapped_column(String(8), nullable=False)
+    how: Mapped[str] = mapped_column(String(16), nullable=False)
+    since: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    doubt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    doubted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    changes: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_why: Mapped[str | None] = mapped_column(Text, nullable=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)  # last: it hides ``text()`` above
+
+
 class StrategyReview(Base):
     """One look back of her strategy reviewer at a stretch of play (services/strategy.py; migration d1f4b7a2c9e5):
     how her plans held up against what the screens showed (never the score), the user's strategies she used, and

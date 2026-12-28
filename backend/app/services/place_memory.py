@@ -219,6 +219,26 @@ def read(user_id: uuid.UUID | str, place: str | None, *, surface: str = "phone")
     return None if picture.empty else picture
 
 
+def latest(user_id: uuid.UUID | str, *, within: float, surface: str = "phone",
+           now: float | None = None) -> P.Picture | None:
+    """The picture of the place she used last, when that was less than ``within`` seconds ago."""
+    client, epoch = _client(), _epoch(user_id)
+    if client is None or epoch is None:
+        return None
+    now = time.time() if now is None else now
+    try:
+        places = [p.decode() if isinstance(p, bytes) else p for p in client.smembers(_places_key(user_id, surface))]
+        used = max(((float(_now_part(client, user_id, surface, p, epoch).get("used") or 0), p) for p in places),
+                   default=None)
+        if used is None or now - used[0] >= within:
+            return None
+        with SessionLocal() as db:
+            return _picture(db, client, user_id, surface, used[1], epoch)
+    except Exception:  # noqa: BLE001
+        log.exception("place_memory: reading the place she's in")
+        return None
+
+
 def for_turn(user_id: uuid.UUID | str, *, surface: str = "phone", now: float | None = None) -> str | None:
     """The pictures of the places she used in the last hour, for her moment (None when there are none)."""
     client = _client()

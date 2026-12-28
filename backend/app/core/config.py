@@ -256,7 +256,15 @@ class Settings(BaseSettings):
     # Where her voice comes from (temporary, 2026-12-22: away from the Mac's GPU the CPU sidecar is slow): "local"
     # = the sidecar above, her fine-tuned voice; "openai" = OpenAI's speech API (another voice, 24 kHz PCM, paid per
     # character; reuses `openai_api_key`). gpt-4o-mini-tts is deprecated, shut down 2027-01-06.
-    tts_engine: Literal["local", "openai"] = "local"
+    # "breeze" = Breeze TTS 2 on the owner's GPU laptop (2026-12-27, the owner's choice, by ear): 24 kHz PCM.
+    tts_engine: Literal["local", "openai", "breeze"] = "local"
+    # The Breeze-TTS-2.cpp server (HTTP). It has no password: reached over the owner's private network only.
+    tts_breeze_url: str = "http://localhost:8080"
+    # The voice saved on that server, and how it was tuned: guidance 2 and one seed keep her sounding the same.
+    tts_breeze_voice: str = "seed42"
+    tts_breeze_cfg_scale: float = 2.0
+    tts_breeze_seed: int = 42
+    tts_breeze_instruction: str = "Sweet and gentle, playful, natural conversational American English."
     tts_openai_model: str = "gpt-4o-mini-tts"
     tts_openai_voice: str = "coral"
     # Determine whether Fillers Output enabled or not
@@ -627,6 +635,10 @@ class Settings(BaseSettings):
     # the background, at most once every few seconds per place while she uses it.
     place_memory_model: str = "gpt-6-luna"
     place_memory_reasoning_effort: str | None = None
+    # Her picture of what's going on (services/scene.py): a small model edits its lines, in the background, a few
+    # seconds after something new was said or changed. None: no thinking first.
+    scene_model: str = "gpt-6-luna"
+    scene_reasoning_effort: str | None = "low"
     practice_trail_seconds: int = Field(default=6 * 3600, ge=600)
     # Her planner (services/strategy.py, plan_ahead): one call with no tools before her hands act, always at medium
     # (the user's decision, 2026-11-28).

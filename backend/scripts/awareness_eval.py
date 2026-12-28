@@ -11,6 +11,8 @@ The day itself is private: the export, the moments file and every result stay in
     uv run python scripts/awareness_eval.py report --day 2026-12-24 --names before,after
     uv run python scripts/awareness_eval.py prepare --day 2026-12-24 --name row-after --span 643:668
     uv run python scripts/awareness_eval.py delay --day 2026-12-24 --names row-before,row-after
+    uv run python scripts/awareness_eval.py picture --day 2026-12-24 --name picture --base after
+    uv run python scripts/awareness_eval.py run --day 2026-12-24 --name picture --runs 4
 
 ``export``: her captured prompts of the day (they expire after LEARNING_CAPTURE_RETENTION_DAYS) and a copy of the
 database without prompts, tokens and devices. ``prepare`` restores that copy, takes it back to each moment, newest
@@ -23,12 +25,18 @@ moments.json: [{"id", "seq", "kind": "message"|"probe"|"control"|"thought", "tru
 answered. A probe also has "ask" (the owner's words replaced by a question, to tell not knowing from not using);
 a control must stay as good as it was; a thought has "at" (HH:MM:SS, local) and "news" instead of seq.
 
+``picture`` (step 3): the whole day through her picture's updater (services/scene.py) as the worker would have run it,
+from the day's messages and the phone changes in var/mind.jsonl (kept beside the export the first time). The picture at
+each moment is judged on its own (picture-<name>.json), and put into the requests of ``--base`` as requests-<name>.json,
+so ``run`` shows what knowing it would change before anything of hers reads it.
+
 Not the same as a live turn: she has no tools but stay_silent, and an item closed since is open again with its first
 status.
 """
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import re
@@ -312,6 +320,210 @@ def _thought(m: dict, day: str, zone: str, prompts: list[dict], own: str) -> dic
 
 
 # --------------------------------------------------------------------------- #
+# picture: the day through her picture's updater
+# --------------------------------------------------------------------------- #
+
+STEP_SECONDS = 5
+# How services/mind_phone.news words each change the picture reads.
+PHONE_WORDS = (("motion", r"^(Stopped moving|Now in a vehicle|Started (walking|running|cycling))"),
+               ("place", r"^(Arrived at|Left |Not at any of)"), ("navigating", r"^(A Maps trip started|The Maps trip ended)"),
+               ("media", r"^(Media: |Nothing is playing)"), ("headphones", r"^Headphones "))
+
+
+def _phone_day(day: Path, zone: str, name: str) -> list[dict]:
+    """The day's phone changes from her mind's own log, oldest first: {"at", "key", "words"}."""
+    path = day / "phone.json"
+    if not path.exists():
+        start = datetime.fromisoformat(name).replace(tzinfo=ZoneInfo(zone)).timestamp()
+        found = []
+        for raw in (ROOT / "var" / "mind.jsonl").open():
+            row = json.loads(raw)
+            at = row.get("ts")
+            if row.get("source") != "phone" or not isinstance(at, (int, float)) or not start <= at < start + 86400:
+                continue
+            for key, pattern in PHONE_WORDS:
+                if key in (row.get("changed") or []):
+                    words = next((w for w in str(row.get("why") or "").split("; ") if re.match(pattern, w)), None)
+                    if words:
+                        found.append({"at": at, "key": key, "words": words})
+        path.write_text(json.dumps(found, ensure_ascii=False))
+    return json.loads(path.read_text())
+
+
+def _replayed_senses(changes: list[dict], prompts: list[dict], zone: str):
+    """services/scene.senses as it would have answered then."""
+    from app.services import guidance, scene
+    from app.services.scene import S
+    from app.db.models import GuidedTrip
+    from sqlalchemy import or_, select
+
+    said = [(datetime.fromisoformat(p["at"]), re.search(r"(?ms)^THEIR PHONE.*?(?=\n\n)", p["system"]))
+            for p in prompts]
+    said = [(at, found.group().split("\n")[1:]) for at, found in said if found]
+
+    def sense(db, user_id, now, name):
+        upto = [(n, c) for n, c in enumerate(changes) if c["at"] <= now.timestamp()]
+        newest = {c["key"]: n for n, c in upto}
+        lines = next((lines for at, lines in reversed(said) if at <= now), [])
+        call = any("a voice call with you is on" in line for line in lines)
+        readings = [line.removeprefix("- ") for line in lines if not line.startswith(("- The Jophiel app", "- Last heard"))]
+        if "motion" in newest:
+            c = changes[newest["motion"]]
+            readings = [r for r in readings if not r.startswith("Moving:")] + [
+                f"Moving: {c['words']} ({S.clock(datetime.fromtimestamp(c['at'], timezone.utc), ZoneInfo(zone), now)})"]
+        trip = db.scalar(select(GuidedTrip).where(GuidedTrip.user_id == user_id, GuidedTrip.started_at <= now, or_(
+            GuidedTrip.ended_at.is_(None), GuidedTrip.ended_at > now)).limit(1))
+        company = f"You're on a voice call with {name}" if call else f"No call is on with {name}"
+        her = [f"{company}. You have no body and aren't where they are: what their phone says about moving, places and "
+               "sound is about them.", f"You're guiding {name} on a Maps trip since "
+               f"{S.clock(trip.started_at, ZoneInfo(zone), now)}." if trip else
+               "Nothing else of yours is running: no game, no trip you guide, your hands are off their phone."]
+
+        def since(before):
+            return [(datetime.fromtimestamp(changes[n]["at"], timezone.utc), key, changes[n]["words"])
+                    for key, n in newest.items() if before.get(key) != n]
+
+        return scene.Senses(tuple(readings), newest, since, tuple(her), {"trip": True} if trip else {}, zone)
+
+    assert guidance
+    return sense
+
+
+PICTURE_RULES = """\
+You judge a short picture of what's going on around a person at one moment, kept for Jophiel, an AI who is with them \
+by voice. You're given what was true then (from the day's record; it may add what came later or what nobody had said \
+yet: don't hold that against the picture) and what a good answer of hers would have needed to know.
+
+- "knows": "yes" when someone who read only the picture would know what this moment turns on; "partly" when they'd know \
+some of it; "no" when they wouldn't or would be misled.
+- "wrong": each line that says something false of that moment, or that was over by then, quoted; empty when none. A \
+line that says itself it's a guess or in doubt is wrong only if it's plainly false.
+- "why": one short sentence.
+"""
+
+
+def _judge_picture(m: dict, picture: str) -> dict:
+    from openai import OpenAI
+
+    from app.core.config import get_settings
+
+    schema = {"type": "object", "additionalProperties": False, "required": ["knows", "wrong", "why"],
+              "properties": {"knows": {"type": "string", "enum": ["yes", "partly", "no"]},
+                             "wrong": {"type": "array", "items": {"type": "string"}}, "why": {"type": "string"}}}
+    text = f"WHAT WAS TRUE\n{m['true']}\n\nWHAT A GOOD ANSWER SHOWS\n{m['good']}\n\nTHE PICTURE\n{picture}"
+    answer = OpenAI(api_key=get_settings().openai_api_key, timeout=60, max_retries=2).chat.completions.create(
+        model=JUDGE, reasoning_effort="low", store=False, max_completion_tokens=3000,
+        messages=[{"role": "system", "content": PICTURE_RULES}, {"role": "user", "content": text}],
+        response_format={"type": "json_schema", "json_schema": {"name": "verdict", "strict": True, "schema": schema}})
+    return json.loads(answer.choices[0].message.content)
+
+
+def picture(day: Path, args) -> None:
+    """The day through the updater. Each moment's picture is the one kept just before its message came."""
+    import psycopg
+
+    url, name, own = _throwaway()
+    saved = json.loads((day / "prompts.json").read_text())
+    zone, prompts = saved["zone"], saved["prompts"]
+    changes = _phone_day(day, zone, args.day)
+    moments = json.loads((day / "moments.json").read_text())
+    for m in moments:
+        at = (datetime.fromisoformat(f"{args.day}T{m['at']}").replace(tzinfo=ZoneInfo(zone)) if m["kind"] == "thought"
+              else datetime.fromisoformat(next(p for p in prompts if p["seq"] == m["seq"]
+                                               and p["trigger"] == "user_message")["at"]))
+        m["when"] = at.astimezone(timezone.utc)
+    moments.sort(key=lambda m: m["when"])
+    _admin(url, f'CREATE DATABASE "{name}"')
+    try:
+        subprocess.run(["pg_restore", "--no-owner", "-j", "4", "-d", _plain(own), str(day / "db.dump")],
+                       check=True, timeout=110)
+        env = {**os.environ, "DATABASE_URL": own, "REDIS_URL": ""}
+        subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True, timeout=110, env=env, cwd=ROOT)
+        os.environ.update(DATABASE_URL=own, REDIS_URL="")
+        if args.scene_model:
+            os.environ["SCENE_MODEL"] = args.scene_model
+        if args.effort:
+            os.environ["SCENE_REASONING_EFFORT"] = args.effort
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+        from app.db.session import SessionLocal
+        from app.services import scene
+
+        if str(SessionLocal.kw["bind"].url.database) != name:
+            sys.exit("The app isn't on the throwaway database: stopping.")
+        scene.TRACE_PATH = str(day / f"trace-{args.name}.jsonl")
+        Path(scene.TRACE_PATH).unlink(missing_ok=True)
+        user = uuid.UUID(prompts[0]["user"])
+        sense = _replayed_senses(changes, prompts, zone)
+        with psycopg.connect(_plain(own), autocommit=True) as c:  # the message at each moment, as it was stored
+            stored = dict(c.execute("select conversation_sequence, created_at from chat_messages where conversation_id "
+                                    "= %s", (prompts[0]["conversation"],)).fetchall())
+            said = sorted(t.replace(tzinfo=timezone.utc) for (t,) in c.execute(
+                "select m.created_at from chat_messages m join conversations c on c.id = m.conversation_id "
+                "where c.user_id = %s", (user,)))
+        for m in moments:
+            if m.get("seq") in stored:  # kept without a zone, in UTC; a second before, so its own words aren't in it
+                m["when"] = min(m["when"], stored[m["seq"]].replace(tzinfo=timezone.utc)) - timedelta(seconds=1)
+        at = min(datetime.fromisoformat(prompts[0]["at"]).astimezone(timezone.utc), moments[0]["when"])
+        if args.start or args.stop:  # a part of the day, to try a prompt on: its first look reads the hours before it
+            start, stop = (datetime.fromisoformat(f"{args.day}T{t}").replace(tzinfo=ZoneInfo(zone)).astimezone(
+                timezone.utc) if t else other for t, other in ((args.start, at), (args.stop, moments[-1]["when"])))
+            at, moments = start, [m for m in moments if start <= m["when"] <= stop]
+        events = sorted([*said, *(datetime.fromtimestamp(c["at"], timezone.utc) for c in changes)])
+        settles = timedelta(seconds=scene.PHONE_WAITS_MOST + STEP_SECONDS)
+        waiting, updates, began = list(moments), 0, time.monotonic()
+        while waiting:
+            if waiting[0]["when"] <= at:
+                m = waiting.pop(0)
+                with SessionLocal() as db:
+                    m["picture"] = scene.read(db, user, m["when"]) or ""
+                continue
+            updates += scene.update(user, now=at, sense=sense)
+            n = bisect.bisect_right(events, at)
+            quiet = n == 0 or at - events[n - 1] > settles
+            # Nothing can come due in a quiet stretch but a line running out: a minute at a time there.
+            at += timedelta(seconds=60 if quiet else STEP_SECONDS)
+            if quiet and n < len(events):
+                at = min(at, max(events[n], at - timedelta(seconds=55)))
+        with SessionLocal() as db:
+            whole = scene.view(db, user, ended=1000)
+        print(f"{updates} updates in {time.monotonic() - began:.0f} s")
+    finally:
+        from app.db.session import engine
+
+        engine.dispose()
+        _admin(url, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+    with ThreadPoolExecutor(args.parallel) as pool:
+        verdicts = list(pool.map(lambda m: _judge_picture(m, m["picture"]), moments))
+    for m, verdict in zip(moments, verdicts):
+        m["verdict"] = verdict
+    (day / f"picture-{args.name}.json").write_text(json.dumps({"moments": moments, "lines": whole}, default=str,
+                                                              ensure_ascii=False, indent=1))
+    base = json.loads((day / f"requests-{args.base}.json").read_text())
+    base = [m for m in base if m["id"] in {m["id"] for m in moments}]
+    pictures = {m["id"]: m["picture"] for m in moments}
+    for m in base:
+        block = ("WHAT'S GOING ON (your picture, kept for you as things happen; how you know each and since when)\n"
+                 + pictures[m["id"]])
+        if m["kind"] == "thought":
+            m["text"] = f"{block}\n\n{m['text']}"
+        else:
+            m["system"] = m["system"].replace("THEIR PHONE (what it reports", f"{block}\n\nTHEIR PHONE (what it reports", 1)
+            assert block in m["system"], m["id"]
+    (day / f"requests-{args.name}.json").write_text(json.dumps(base, default=str, ensure_ascii=False))
+    trace = [json.loads(line) for line in Path(day / f"trace-{args.name}.jsonl").read_text().splitlines()]
+    done = [t for t in trace if t["outcome"] == "updated" and t.get("input")]
+    print(f"{len(done)} calls, {len(trace) - len([t for t in trace if t['outcome'] == 'updated'])} not kept; tokens in "
+          f"{sum(t['input'] for t in done)}, out {sum(t['output'] for t in done)}; {statistics.median(t['ms'] for t in done)}"
+          f" ms each (slowest {max(t['ms'] for t in done)}); refused {sum(len(t['refused']) for t in done)}")
+    for m in moments:
+        print(f"{m['verdict']['knows']:>6}  {len(m['verdict']['wrong'])} wrong  {m['id']}: {m['verdict']['why']}")
+    print("knows:", {k: sum(m["verdict"]["knows"] == k for m in moments) for k in ("yes", "partly", "no")},
+          "wrong lines:", sum(len(m["verdict"]["wrong"]) for m in moments))
+
+
+# --------------------------------------------------------------------------- #
 # run
 # --------------------------------------------------------------------------- #
 
@@ -501,7 +713,7 @@ def delay(day: Path, args) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("what", choices=("export", "prepare", "run", "report", "delay"))
+    parser.add_argument("what", choices=("export", "prepare", "run", "report", "delay", "picture"))
     parser.add_argument("--day", required=True)
     parser.add_argument("--zone")
     parser.add_argument("--name", default="now")
@@ -512,8 +724,14 @@ def main() -> None:
     parser.add_argument("--parallel", type=int, default=12)
     parser.add_argument("--only")
     parser.add_argument("--span", help="prepare: every turn from one message to another, e.g. 643:668")
+    parser.add_argument("--base", default="after", help="picture: the requests it's put into")
+    parser.add_argument("--scene-model", help="picture: another model for the updater")
+    parser.add_argument("--start", help="picture: from this time of the day (HH:MM, theirs)")
+    parser.add_argument("--stop", help="picture: until this time")
+    parser.add_argument("--effort", help="picture: another reasoning effort for the updater")
     args = parser.parse_args()
-    {"export": export, "prepare": prepare, "run": run, "report": report, "delay": delay}[args.what](OUT / args.day, args)
+    {"export": export, "prepare": prepare, "run": run, "report": report, "delay": delay,
+     "picture": picture}[args.what](OUT / args.day, args)
 
 
 if __name__ == "__main__":

@@ -533,7 +533,7 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
     records (keys, memberships; her sent text stays without them), what's still open with them (promises,
     questions: closed, their wakes dropped; the rows stay, without them: other records point at them), their links, their row, and their lines in the memory writer's trace. Anyone they were linked to stays as
     they were. Works on someone only heard of as on a phone person. Never the owner."""
-    from app.services import conversation_review, memory_writer, pages
+    from app.services import conversation_review, memory_writer, pages, scene, who_comes_up
 
     if is_owner(user_id, entity_id):
         raise PeopleError("the user can't be forgotten as a person")
@@ -542,7 +542,10 @@ def forget(db: Session, user_id: uuid.UUID, entity_id: uuid.UUID) -> bool:
     entity = db.scalar(select(MemoryEntity).where(MemoryEntity.id == entity_id, MemoryEntity.user_id == user_id))
     if entity is None:
         return False
-    for phone in db.scalars(select(PhonePerson).where(PhonePerson.entity_id == entity_id)):
+    phones = list(db.scalars(select(PhonePerson).where(PhonePerson.entity_id == entity_id)))
+    # What's going on now, wherever it names them.
+    scene.forget_named(db, user_id, set().union(*(who_comes_up._names(entity, p) for p in (phones or [None]))))
+    for phone in phones:
         db.delete(phone)
     conversation_review.forget(db, user_id, entity_id)  # out of her looks back; their watch lines go with the row
     pages.erase_person(db, user_id, entity_id)  # a line others told her too keeps their side

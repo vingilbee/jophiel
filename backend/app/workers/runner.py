@@ -136,6 +136,9 @@ def run(stop: threading.Event | None = None) -> None:
         # Her picture of a place (services/place_memory.py): updated from her screenshots a few seconds after they come
         # back, while she uses it. One small model call per update, so its own thread.
         worker_specs.append(("place-memory", learning.place_memory_once, "macrovision:place-memory:wakeups", 1.0))
+        # Her picture of what's going on (services/scene.py): polls for something new that settled, then one small
+        # model call edits the picture. Its own thread, so a slow call never holds up her mind or a reply.
+        worker_specs.append(("scene", learning.scene_once, "macrovision:scene:wakeups", 2.0))
         # What sources report (conversation, deliveries, games), captured once.
         worker_specs.append(("observation", observation.run_once, "macrovision:observation:wakeups", 1.0))
         # Background thinking her mind started, and the durable wake events that bring her back (finished

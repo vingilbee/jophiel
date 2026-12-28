@@ -33,6 +33,7 @@ export const PARTS: PartAnatomy[] = [
     id: 'mind', label: 'Mind', fluor: 'mCherry', color: '#FF5C8A', x: 800, y: 500, r: 64, labelSide: 'below',
     role: 'Decides everything she does: every message or finished thought wakes it, and in one evaluation she answers, stays silent, recalls, starts thinking, notes what stays open and chooses when to come back.',
     subs: [
+      { id: 'scene', label: 'What’s going on' },
       { id: 'evaluations', label: 'Evaluations' },
       { id: 'continuity', label: 'What she keeps' },
       { id: 'hard', label: 'Hard thoughts' },

@@ -15,6 +15,7 @@ import { PeopleKnown } from './PeopleKnown'
 import { PersonLinks } from './PersonLinks'
 import { PlaceLayouts } from './PlaceLayouts'
 import { PracticeNotes } from './PracticeNotes'
+import { ScenePicture } from './ScenePicture'
 import { Entry, Facts, LinkButton, Timeline } from './log'
 import { ago, join, words } from './format'
 import { NodeGlyph } from './NodeGlyph'
@@ -28,7 +29,7 @@ const REFRESH_MS = 10_000
 /** Which sub-parts have a section on their part's page (the rest are named, not linked: no record of their own yet). */
 const LINKED: Record<PartId, string[]> = {
   mouth: ['text'],
-  mind: ['evaluations', 'continuity', 'hard', 'quick', 'planner', 'look-backs'],
+  mind: ['scene', 'evaluations', 'continuity', 'hard', 'quick', 'planner', 'look-backs'],
   hands: ['desktop', 'goal', 'skills', 'pack'],
   memory: ['facts', 'working'],
   observation: ['conversation', 'game', 'desktop', 'security', 'deliveries'],
@@ -369,6 +370,11 @@ function sectionsFor(part: keyof PartFeeds, data: PartFeeds[keyof PartFeeds], tr
       }
       const c = f.continuity
       return [
+        {
+          id: 'scene', sub: 'scene', title: 'What’s going on',
+          hint: 'Her picture of the moment, each line with how she knows it and why it changed. Your words beat a sensor: when the phone disagrees, the line stays and is marked in doubt. Nothing of hers reads it yet.',
+          body: <ScenePicture scene={f.scene} />,
+        },
         {
           id: 'evaluations', sub: 'evaluations', title: 'Evaluations',
           hint: 'Each time something woke her (their message, thinking she started that finished, a thought of hers, something she chose to come back to): what memory gave her, the tools she used, and whether she spoke. Trace follows it through every part.',

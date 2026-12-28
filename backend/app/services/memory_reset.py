@@ -21,7 +21,7 @@ from app.db.models import (
     MemoryEvidence, MemoryJob, MemoryManagerState, Observation, ObservationBinding, ObservationProcessing,
     ObservationSource, MemoryEventEmbedding, RecallReceipt, RecallReconstruction, RecallReconstructionSource,
     PageLine, RecallReference, WorkingItem, PhonePerson,
-    ConversationReview, MemoryWrite, PersonWatch, PhoneConversation, PhoneOutbound,
+    ConversationReview, MemoryWrite, PersonWatch, PhoneConversation, PhoneOutbound, Scene, SceneLine,
 )
 
 
@@ -64,7 +64,8 @@ SCOPES: dict[str, tuple[type, ...]] = {
     # Working memory (docs/COLUMBINA_MEMORY_SESSION1_SPEC.md 4.8): links, events, items, state, then contexts.
     # Game sessions stay; only their goal link is cleared first. Other scopes leave working memory alone:
     # deleting conversations or game experiences removes their evidence links, never the goals.
-    "working": (MemoryEvidence, MemoryEvent, WorkingItem, MemoryManagerState, MemoryContext),
+    # Her picture of what's going on (services/scene.py) goes too: it's built again from the last hours' talk.
+    "working": (MemoryEvidence, MemoryEvent, WorkingItem, MemoryManagerState, MemoryContext, SceneLine, Scene),
     # Observation (docs/COLUMBINA_MEMORY_SESSION2_SPEC.md §12): the stream, its receipts and bindings, and
     # source state; capture then starts again from now, so nothing already seen comes back.
     "observation": (ObservationBinding, ObservationProcessing, Observation, ObservationSource),

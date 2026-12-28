@@ -10,7 +10,8 @@
 - ``look_back_once`` (2026-12-19): looking back on a chat, her memories and then her notes
   (services/chat_look_back.run_once).
 - ``strategy_once`` (2026-11-28): her strategy review of a stretch of play the place review handed on
-  (services/strategy.run_once)."""
+  (services/strategy.run_once).
+- ``scene_once`` (2026-12-25): her picture of what's going on (services/scene.run_once)."""
 from __future__ import annotations
 
 import logging
@@ -65,5 +66,11 @@ def place_memory_once() -> bool:
     return place_memory.run_once()
 
 
+def scene_once() -> bool:
+    from app.services import scene
+
+    return scene.run_once()
+
+
 __all__ = ["run_once", "trajectory_once", "practice_once", "strategy_once", "place_memory_once",
-           "look_back_once"]
+           "look_back_once", "scene_once"]

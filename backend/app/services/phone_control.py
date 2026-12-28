@@ -542,6 +542,22 @@ def left_at(user_id: uuid.UUID | str, *, now: float | None = None) -> tuple[floa
         return kept[0], kept[2], kept[3]
 
 
+def last_step(user_id: uuid.UUID | str, *, now: float | None = None) -> tuple[float, str | None] | None:
+    """Her hands' newest step on the phone in any turn, the one under way included (when, the app in front), within
+    ``RECENT_SECONDS``; same memory and wipe as her screens."""
+    now = time.time() if now is None else now
+    epoch = _epoch(user_id)
+    off = _control_off(user_id)
+    with _lock:
+        if off or epoch is None:
+            return None
+        turns = _steps.get(str(user_id)) or {}
+        marks = [mark for turn, stamps in (_stamps.get(str(user_id)) or {}).items()
+                 if turn in turns and turns[turn][1] == epoch for mark in stamps]
+    newest = max(marks, key=lambda mark: mark[0], default=None)
+    return newest if newest is not None and now - newest[0] < RECENT_SECONDS else None
+
+
 def _ago(seconds: float) -> str:
     minutes = int(seconds // 60)
     return "just now" if minutes < 1 else f"{minutes} min ago"

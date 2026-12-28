@@ -19,7 +19,8 @@ the owner's separate privacy switch (``people.forget``).
   meant: "the argument with my brother" is "He fell out with Daniel", and what it was about. What she still wonders
   about them is read too: her watch lines (one let go is taken off the list: it was only a thing to find out), her
   open questions, the questions a look back just handed to memory (dropped, never asked), and how she describes the
-  people involved ("someone they lent money to": the description goes, the person stays). No word has to match. An id it
+  people involved ("someone they lent money to": the description goes, the person stays), and her picture of what's
+  going on (services/scene.py: its lines are deleted, not kept). No word has to match. An id it
   wasn't shown is ignored; when it can't answer or finds nothing, the request stays pending, is shown on the System page, and the
   look back over that chat tries again.
 - **A shared line** (two people's sides): someone else's request takes only their side out (services/pages.py).
@@ -38,7 +39,8 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.models import (
-    ChatMessage, EpisodicMemory, MemoryEntity, MemoryLetGoRequest, MindThought, PageLine, PersonWatch, WorkingItem,
+    ChatMessage, EpisodicMemory, MemoryEntity, MemoryLetGoRequest, MindThought, PageLine, PersonWatch, SceneLine,
+    WorkingItem,
 )
 
 log = logging.getLogger(__name__)
@@ -48,6 +50,7 @@ CLOSE_SHOWN = 25  # ...and of the episodes, and of the lines on anyone else's pa
 PLANS_SHOWN = 25
 QUESTIONS_SHOWN = 25
 PEOPLE_SHOWN = 25
+SCENE_SHOWN = 40  # lines of her picture of what's going on, the newest, ended ones too
 CHAT_SHOWN = 14  # messages up to the request
 LET_GO_REASON = "they asked you to let it go"
 LINK_BASES = ("owner", "seen")  # links a request reaches through (never ``claimed``)
@@ -147,8 +150,8 @@ def allowed(db: Session, user_id: uuid.UUID, asker: uuid.UUID, record) -> bool:
     who = tellers(db, user_id, asker)
     if who is None:
         return True
-    if isinstance(record, Described):
-        return False  # whose people they are: the owner's
+    if isinstance(record, (Described, SceneLine)):
+        return False  # whose people they are, and what's going on around them: the owner's
     if isinstance(record, (WatchLine, NewQuestion)) or _her_question(record):
         return record.person_id in who  # what she wonders about them
     if isinstance(record, WorkingItem):
@@ -188,6 +191,13 @@ def mark(db: Session, record, *, by: uuid.UUID, source: dict, now: datetime | No
             return None
         record.entity.relation = None if record.entity.name else "someone they know"
         return record
+    if isinstance(record, SceneLine):
+        from app.services import scene
+
+        if record in db.deleted or db.get(SceneLine, record.id) is None:
+            return None
+        scene.remove(db, record)  # what's going on now, not a memory: gone, with its record
+        return record
     if isinstance(record, NewQuestion):
         if record.thought.status == "dropped":
             return None
@@ -214,7 +224,9 @@ def _ref(record) -> dict:
 
 
 def matched(request: MemoryLetGoRequest, records: list) -> None:
-    """What the request now covers, added to it (a pending request becomes matched)."""
+    """What the request now covers, added to it (a pending request becomes matched). A line of what's going on now isn't
+    a memory: with only that found, the request stays pending, so the look back still honours it."""
+    records = [r for r in records if not isinstance(r, SceneLine)]
     if not records:
         return
     have = {(m["kind"], m["id"]) for m in request.matched or []}
@@ -299,6 +311,8 @@ def _candidates(db: Session, user_id: uuid.UUID, asker: uuid.UUID, about: str, w
         out += db.scalars(select(WorkingItem).where(
             WorkingItem.user_id == user_id, WorkingItem.kind == "plan", WorkingItem.closed_at.is_(None),
             WorkingItem.let_go_at.is_(None)).order_by(WorkingItem.updated_at.desc()).limit(PLANS_SHOWN))
+        out += db.scalars(select(SceneLine).where(SceneLine.user_id == user_id)
+                          .order_by(SceneLine.number.desc()).limit(SCENE_SHOWN))
         out += _descriptions(db, user_id, {e for r in out if (e := getattr(r, "entity_id", None))})
     return out + _wondering(db, user_id, who)
 
@@ -340,6 +354,9 @@ def _label(db: Session, record, who: set[uuid.UUID] | None) -> str:
 
     if isinstance(record, Described):
         return f"how she describes {record.entity.name or 'someone'}: {record.entity.relation}"
+    if isinstance(record, SceneLine):
+        earlier = "; ".join(dict.fromkeys(c["was"] for c in record.changes or [] if c.get("was")))
+        return f"what's going on around the user: {record.text}" + (f" (worded before: {earlier})" if earlier else "")
     if isinstance(record, WatchLine):
         return f"about {on(record.person_id)}, something she's still trying to understand: {record.text}"
     if isinstance(record, NewQuestion):
@@ -436,6 +453,7 @@ def request(db: Session, user_id: uuid.UUID, *, asked_by: uuid.UUID, words: str,
     covers = [r for r in covers if allowed(db, user_id, asked_by, r)]
     already = [r for r in covers if getattr(r, "let_go_at", None) is not None]
     let = [gone for r in covers if (gone := mark(db, r, by=asked_by, source=source, now=now)) is not None]
+    let = [r for r in let if not isinstance(r, SceneLine)]  # gone from her picture: not one of the memories let go
     matched(row, [*already, *let])
     db.flush()
     if row.status == "pending":
