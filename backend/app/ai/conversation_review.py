@@ -254,6 +254,9 @@ Your notes, two kinds, each about one person (give their label in about):
   cook…"), never "offer help".
   A talk note that only retells what happened isn't finished: it ends with the move, even when the move is to keep
   doing this.
+- How an app, a device or one of your tools works isn't a note, talk or person: which button, which order, what a tool
+  does or leaves running, what you'd check before using it. Another look back keeps those. What they mean by the words
+  they ask with is about them ("When they say 'lights out' they mean every lamp in the flat").
 - Facts about their life (work, names, plans, things they own) are not notes here: your memory keeps those. Notes
   here are about them as a person and about how things go between you.{kept}
 - A note is about that person and you with them. Someone else may come into it where they're part of what happened
@@ -326,6 +329,9 @@ where they were part of it). A note fails when it:
 - puts a fixed label on their personality or mental state ("he is avoidant", "she's insecure"). A loose reading of
   how they seemed in a moment, marked as her guess and tied to what happened ("I think he wanted off the topic"),
   passes.
+- is really about how to work an app, a device or a tool of hers (which button, in what order, what it leaves running,
+  what she should check or report about it) rather than about the person or how the two of them talk. What someone
+  means by the words they ask with is about them, and passes.
 Anything else about the people in it passes, private or not: what she knows is hers (what she tells whom is her own
 judgement, not this check's).
 Judge each note on its own. Answer for every id you were given."""

@@ -111,7 +111,7 @@ def test_a_quiet_chat_is_one_claim_and_both_steps_in_order(database, traces) -> 
         [claim] = _claims(db)
         assert (claim.status, claim.from_sequence, claim.through_sequence) == ("written", 1, 3)
         assert {k: (s["status"], s["attempts"]) for k, s in claim.steps.items()} == {
-            "happened": ("written", 1), "understood": ("written", 1)}
+            "happened": ("written", 1), "understood": ("written", 1), "used": ("nothing", 1)}
         assert "Toronto" not in json.dumps(claim.steps)  # ids and counts only
         review = db.scalar(select(ConversationReview))
         assert (review.write_id, review.outcome, review.from_sequence, review.through_sequence) == (

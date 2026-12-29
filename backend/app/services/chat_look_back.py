@@ -47,7 +47,7 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal
 from app.services import conversation_review as review_service
-from app.services import look_back, memory_writer, phone_review, photos
+from app.services import look_back, memory_writer, phone_review, photos, tool_lessons
 from app.services.look_back import Changed, Done, Gone
 
 STRETCH_MAX = 80  # messages looked back on at once
@@ -472,12 +472,37 @@ def _understood_failed(row: MemoryWrite, status: str, error: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Step 3: what she learned about her own tools
+# --------------------------------------------------------------------------- #
+
+USED = "used"
+
+
+def used(db: Session, row: MemoryWrite, now: datetime, *, lessons=None) -> Done:
+    """Only a stretch of the app chat in which she used one of them (services/tool_lessons.py)."""
+    if row.conversation_id is None:
+        return Done(status="nothing")
+    messages = reading(db, row).messages
+    seen = tool_lessons.talk(db, row, messages)
+    if seen is None:
+        return Done(status="nothing")
+    record = {**tool_lessons.review(db, row.user_id, seen, messages[-1].at, model=lessons), "write_id": str(row.id)}
+    return Done(status="written", result={"calls": record["calls"], "changes": len(record["changes"])},
+                trace=lambda: tool_lessons._trace(record))
+
+
+def _used_failed(row: MemoryWrite, status: str, error: str) -> None:
+    tool_lessons._trace({"at": datetime.now(timezone.utc).isoformat(), "user_id": str(row.user_id),
+                         "write_id": str(row.id), "outcome": f"{status}: {error}"})
+
+
+# --------------------------------------------------------------------------- #
 # The kind
 # --------------------------------------------------------------------------- #
 
 
 def _finished(row: MemoryWrite) -> None:
-    """Both steps are done with these messages: they leave the phone's trail."""
+    """Every step is done with these messages: they leave the phone's trail."""
     if row.phone_conversation_id is None:
         return
     client = phone_review._client()
@@ -485,17 +510,18 @@ def _finished(row: MemoryWrite) -> None:
         phone_review.release(client, row.user_id, row.phone_conversation_id, list(row.events or []))
 
 
-def kind(*, due=due, model=None, judge=None, policy=None) -> look_back.Kind:
+def kind(*, due=due, model=None, judge=None, policy=None, lessons=None) -> look_back.Kind:
     """A chat as the shell runs it (the models given: scripted in tests)."""
     return look_back.Kind(
         due=due, private=lambda row: row.phone_conversation_id is not None, finished=_finished,
         steps=(look_back.Step(HAPPENED, functools.partial(happened, model=model), _happened_failed),
-               look_back.Step(UNDERSTOOD, functools.partial(understood, judge=judge, policy=policy), _understood_failed)))
+               look_back.Step(UNDERSTOOD, functools.partial(understood, judge=judge, policy=policy), _understood_failed),
+               look_back.Step(USED, functools.partial(used, lessons=lessons), _used_failed)))
 
 
-def run_once(*, now: datetime | None = None, due=due, model=None, judge=None, policy=None) -> bool:
+def run_once(*, now: datetime | None = None, due=due, model=None, judge=None, policy=None, lessons=None) -> bool:
     """Look back on one stretch of a chat. True when something was attempted."""
-    return look_back.run_once(kind(due=due, model=model, judge=judge, policy=policy), now=now)
+    return look_back.run_once(kind(due=due, model=model, judge=judge, policy=policy, lessons=lessons), now=now)
 
 
-__all__ = ["ready", "due", "reading", "understanding", "happened", "understood", "kind", "run_once"]
+__all__ = ["ready", "due", "reading", "understanding", "happened", "understood", "used", "kind", "run_once"]

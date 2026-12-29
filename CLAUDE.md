@@ -542,6 +542,17 @@ note (`tts.SpokenReply` cuts the reply into pieces with notes). When she speaks 
 lines stay in her usual voice (the owner's choice). The wording was measured: with "That voice suits ordinary talk; it does not
 suit everything you say" 3 of 48 everyday replies had a note and 16 of 16 emotional ones; a stronger line silenced them. No migration.
 
+Lessons about her own tools (2026-12-27): looking back on a chat has a third step, `used` (`services/tool_lessons.py`, contract
+`app/ai/tool_lessons.py`), because what she understood of people was filling up with it (7 of her 10 talk notes on the owner). Only
+on a stretch of the app chat in which she used `phone_action`, `guide_trip`, `say_at`, `get_route`, `search_places` or `where_am_i`:
+one text-only call (`conversation_review_model`) over the talk with her calls between the messages. At most 12 lessons, kept as
+`practice_notes` of surface `tools` (apart from her hands' notes, surface `phone`), `to_try` until another day bears them out (code
+decides), in her standing prompt; the same thing again `holds`, its words stay. The conversation reviewer and its policy check refuse
+how an app or tool works. A look back never spends its attempts while the OpenAI account is out of credit (`look_back._no_credit`).
+Trace `var/tool_lessons.jsonl`; tests write no real review traces (`tests/conftest.py`). No migration.
+`scripts/know_people_eval.py` (a test, nothing of hers uses it): learning a person in two steps, what she noticed after each talk and
+one page thought over once a day, on a real week beside the page of today; private results in `var/know_people_eval/`.
+
 ## Overview
 Jophiel is a general conversational agent with a persistent identity, personality, memory, and one mind that decides what she does. The primary product experience is natural text and voice conversation across everyday topics, including social exchanges, reflection, curiosity, disagreement, and practical collaboration. Her behavior should follow the conversation rather than defaulting to an assistant task, advice, or a deliverable.
 

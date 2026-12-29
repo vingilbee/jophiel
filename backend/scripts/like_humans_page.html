@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Which one feels human</title>
+<meta name="claude:search" content="A blind reading test: eight short text chats, each in four mixed versions, shown as phone message bubbles. The reader puts the four in order from most to least like a person and copies the result. A ranking or taste-test page.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#17121f);--ink:light-dark(#22182e,#f3edf8);--soft:light-dark(#6a5d78,#b3a6c2);--top:light-dark(#ffd23f,#4a3a00);--them:light-dark(#eee9f3,#2c2438);--her:light-dark(#5b2a86,#7a43ab);--line:light-dark(#d9d0e2,#3d3249);--pick:light-dark(#ffd23f,#ffd23f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 Nunito,system-ui,sans-serif;overflow-x:clip}
+header{background:var(--top);padding:28px max(5vw,16px)}
+header p{max-width:62ch;margin:10px 0 0}
+h1{font-size:clamp(32px,6vw,46px);line-height:1.05;margin:0;font-weight:800}
+main{padding:8px max(5vw,16px) 120px}
+section{padding:28px 0;border-bottom:1px solid var(--line)}
+h2{font-size:24px;line-height:1.15;margin:0 0 4px}
+section>p{color:var(--soft);margin:0 0 16px;max-width:65ch}
+.four{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:28px 22px;align-items:start}
+h3{font-size:16px;margin:0 0 8px}
+.talk{display:flex;flex-direction:column;gap:5px}
+.talk p{margin:0;padding:8px 12px;border-radius:16px;max-width:86%;overflow-wrap:anywhere;white-space:pre-wrap}
+.actor{background:var(--them);align-self:flex-start}
+.her{background:var(--her);color:#fff;align-self:flex-end}
+.none{color:var(--soft);align-self:flex-end;font-style:italic}
+.rank{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:12px}
+button{font:600 16px Nunito,system-ui,sans-serif;min-height:44px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--ink);cursor:pointer}
+button[aria-pressed=true]{background:var(--pick);color:#22182e;border-color:var(--pick)}
+button:focus-visible{outline:3px solid var(--her);outline-offset:2px}
+footer{position:fixed;inset:auto 0 0;background:var(--bg);border-top:1px solid var(--line);padding:10px max(5vw,16px);display:flex;gap:14px;align-items:center;justify-content:space-between}
+footer button{padding:0 18px;background:var(--her);color:#fff;border:0}
+#out{width:100%;font:16px/1.4 monospace;margin-top:20px;padding:10px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--ink)}
+</style></head><body>
+<header><h1>Which one feels human?</h1>
+<p>Eight moments, four chats each. Every chat starts with the same message; Jophiel (purple) is different in each. Put the four in order: 1 feels most like a person, 4 the least. If two feel the same, give them the same number.</p></header>
+<main id="main"></main>
+<footer><span id="left"></span><button id="copy">Copy my answers</button></footer>
+<script id="data" type="application/json">__DATA__</script>
+<script>{
+const data=JSON.parse(document.getElementById('data').textContent),main=document.getElementById('main'),KEY='ranks-__ID__';
+let ranks={};try{ranks=JSON.parse(localStorage.getItem(KEY))||{}}catch{}
+// Bold as her app shows it; everything else is plain text.
+const bold=(e,text)=>{text.split(/\*\*(.+?)\*\*/).forEach((t,i)=>{if(t)e.append(i%2?el('strong','',t):t)});return e};
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const answers=()=>data.map((s,i)=>`${i+1}: `+s.chats.map((_,j)=>ranks[`${i}-${j}`]||'?').join(' ')).join('\n');
+const count=()=>{const n=data.filter((s,i)=>s.chats.every((_,j)=>ranks[`${i}-${j}`])).length;document.getElementById('left').textContent=`${n} of ${data.length} done`;out.value=answers()};
+const out=el('textarea');out.id='out';out.rows=data.length;out.readOnly=true;out.setAttribute('aria-label','Your answers');
+data.forEach((s,i)=>{
+  const sec=el('section');sec.append(el('h2','',`${i+1}. ${s.title}`),el('p','',s.now));
+  const four=el('div','four');
+  s.chats.forEach((c,j)=>{
+    const box=el('div'),talk=el('div','talk'),row=el('div','rank');box.append(el('h3','',`Chat ${'abcd'[j]}`));
+    c.forEach(([who,text])=>talk.append(text?bold(el('p',who),text):el('p','none','(she says nothing)')));
+    [1,2,3,4].forEach(n=>{const b=el('button','',n);b.id=`r-${i}-${j}-${n}`;b.setAttribute('aria-label',`Chat ${'abcd'[j]}: place ${n}`);
+      b.setAttribute('aria-pressed',ranks[`${i}-${j}`]===n);
+      b.onclick=()=>{ranks[`${i}-${j}`]=n;for(const x of row.children)x.setAttribute('aria-pressed',x===b);try{localStorage.setItem(KEY,JSON.stringify(ranks))}catch{}count()};
+      row.append(b)});
+    box.append(talk,row);four.append(box)});
+  sec.append(four);main.append(sec)});
+main.append(out);count();
+document.getElementById('copy').onclick=async e=>{try{await navigator.clipboard.writeText(answers());e.target.textContent='Copied'}catch{out.focus();out.select();e.target.textContent='Copy it from the box'}};
+}</script></body></html>

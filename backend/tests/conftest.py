@@ -8,6 +8,8 @@ runs her mind scripts the model (``tests/chat_turn_support.py``): nothing here c
 """
 from __future__ import annotations
 
+import os
+
 import pytest
 from sqlalchemy import create_engine
 
@@ -102,3 +104,13 @@ def _no_memory_model(monkeypatch):
         raise RuntimeError("tests don't call a model provider")
 
     monkeypatch.setattr(long_term_memory, "_client", none)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_traces(tmp_path, monkeypatch):
+    """What looking back leaves in ``var/`` is read to judge how she does on real chats: a test's never goes there."""
+    from app.services import conversation_review, memory_writer, practice, strategy, tool_lessons
+
+    for module, name in ((conversation_review, "TRACE_PATH"), (memory_writer, "TRACE_PATH"), (practice, "TRACE_PATH"),
+                         (strategy, "PLAN_TRACE"), (strategy, "REVIEW_TRACE"), (tool_lessons, "TRACE_PATH")):
+        monkeypatch.setattr(module, name, str(tmp_path / os.path.basename(getattr(module, name))))
