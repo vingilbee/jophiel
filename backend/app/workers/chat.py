@@ -725,10 +725,12 @@ def _phone_recent(user_id: uuid.UUID, turn_id: uuid.UUID | None, zone: str | Non
 
 
 def _talk_learning(user_id: uuid.UUID) -> tuple[str | None, str | None]:
-    """Her notes and watch lines from looking back over her conversations; never fails a turn."""
+    """Her notes (on them, and on her own tools) and watch lines from looking back over her conversations; never fails
+    a turn."""
     try:
-        from app.services import conversation_review
-        return conversation_review.for_turn(user_id)
+        from app.services import conversation_review, tool_lessons
+        notes, watch = conversation_review.for_turn(user_id)
+        return "\n\n".join(p for p in (notes, tool_lessons.for_turn(user_id)) if p) or None, watch
     except Exception:  # noqa: BLE001
         logger.exception("Reading her conversation notes failed")
         return None, None

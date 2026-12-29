@@ -8,6 +8,8 @@ services/chat_look_back.py); nothing here knows about any of them.
   alone (a lease, attempts and a backoff of its own), so what an earlier one kept is never kept twice.
 - **Never lost**: a step that fails ``MAX_ATTEMPTS`` times (or can't ever succeed: ``Gone``) ends ``failed`` with its
   error, and the next one still runs. The claim ends ``failed`` when any step did, and the System page shows it.
+- **No credit isn't a failure**: while the account behind the models is empty, a step waits and is asked again; none of
+  its attempts are spent (2026-12-24: two talks were lost that way in an hour).
 - **Private stretches** (``Kind.private``): only the kind of error is kept or logged, never its text: a model's
   validation error repeats the input it was given.
 """
@@ -31,6 +33,7 @@ log = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 5  # per step
 LEASE = timedelta(minutes=15)  # one attempt at one step
+NO_CREDIT = timedelta(minutes=15)  # the account is out of credit: asked again this often, for as long as it takes
 
 
 class Gone(Exception):
@@ -111,6 +114,17 @@ def backoff(attempts: int) -> timedelta:
     return timedelta(minutes=min(60, 2 ** attempts))
 
 
+def _no_credit(exc: BaseException | None) -> bool:
+    """The provider says the account is out of credit (by its error's own code, whoever wrapped it)."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if {getattr(exc, "code", None), getattr(exc, "type", None)} & {"insufficient_quota", "credit_balance_exhausted"}:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _errors(steps: dict, also: str | None = None) -> str | None:
     """Every step's error that still stands, for the System page."""
     found = [f"{name}: {s['error']}" for name, s in steps.items() if s.get("error")]
@@ -127,19 +141,21 @@ def attempt(db: Session, kind: Kind, write_id: uuid.UUID, now: datetime) -> str 
     names = [s.name for s in kind.steps]
     step = kind.steps[names.index(row.step)] if row.step in names else kind.steps[0]
     attempts, steps = row.attempts, dict(row.steps or {})
-    done, error, final = None, None, True
+    done, error, final, unpaid = None, None, True, False
     try:
         done = step.run(db, row, now)
     except Exception as exc:  # noqa: BLE001 - retried, then failed and shown
         db.rollback()
-        final = isinstance(exc, Gone) or attempts >= MAX_ATTEMPTS
+        unpaid = _no_credit(exc)
+        final = isinstance(exc, Gone) or (attempts >= MAX_ATTEMPTS and not unpaid)
         # ``Gone`` and ``Changed`` are raised here in our own words; anything else may repeat what it was handed.
         own_words = isinstance(exc, (Gone, Changed)) or not kind.private(row)
         error = type(exc).__name__ + (f": {str(exc)[:500]}" if own_words else "")
         log.warning("look back: %s of %s failed (try %d): %s", step.name, write_id, attempts, error,
                     exc_info=own_words and not isinstance(exc, (Gone, Changed)))
     if not final:
-        values = {"status": "pending", "step": step.name, "next_attempt_at": now + backoff(attempts),
+        values = {"status": "pending", "step": step.name, "next_attempt_at": now + (NO_CREDIT if unpaid else backoff(attempts)),
+                  **({"attempts": attempts - 1} if unpaid else {}),
                   "last_error": _errors(steps, f"{step.name}: {error}")}
         outcome = "retry"
     else:
