@@ -13,7 +13,7 @@ She's alive every tick, aware of time, and adapts and learns from her own experi
 ![React](https://img.shields.io/badge/React-Vite-61DAFB?logo=react&logoColor=black)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Redis-4169E1?logo=postgresql&logoColor=white)
 
-[Meet her](#meet-her) · [How that happened](#how-that-happened) · [The five loops](#the-five-loops-her-harness) · [What she can do](#what-she-can-do) · [System page](#the-system-page) · [Demo](#demo)
+[Meet her](#meet-her) · [How that happened](#how-that-happened) · [The five loops](#the-five-loops-her-harness) · [What she can do](#what-she-can-do) · [System page](#the-system-page)
 
 </div>
 
@@ -289,14 +289,6 @@ Zoom into a part to open its own page. Here is Learning:
 ![The Learning page: its workers, hand-offs, and her assessments of what went wrong](readme/learning-page.png)
 
 Each part page shows what the part is for, the workers running it and when each last checked in, and what it recently handed off. Learning also lists its **assessments**: after a correction, a complaint or a failure, she works out what happened and which part of her caused it, citing the exact messages and turns as evidence. Each one is marked "supported" or "unresolved", and what's still unknown is written as an open question. You can add a note to correct her reading.
-
----
-
-## Demo
-
-Jophiel playing Minecraft while I talk to her from the Android app.
-
-[![Watch the demo on YouTube](https://img.youtube.com/vi/bzyFEabfshg/hqdefault.jpg)](https://youtu.be/bzyFEabfshg)
 
 ---
 
